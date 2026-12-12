@@ -23,9 +23,12 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,35 +42,95 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TextField
+import com.pico.spatial.ui.platform.ability.UpperLimbRenderMode
+import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
+import com.pico.spatial.ui.platform.containers.OpenStageResult
+import com.pico.spatial.ui.platform.containers.StageStyle
 import com.spatialworkbench.agentworkbench.input.InputSourceModality
 import com.spatialworkbench.agentworkbench.input.KeyModifier
 import com.spatialworkbench.agentworkbench.input.NormalizedPoint
 import com.spatialworkbench.agentworkbench.input.PointerAction
 import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.input.RemoteInputEvent
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerForm
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerId
-import com.spatialworkbench.agentworkbench.workspace.WorkspaceReducer
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 @Composable
 fun HomePage() {
-    var state by remember { mutableStateOf(WorkspaceState.initial()) }
+    val state by SpatialWorkspaceStore.state.collectAsState()
+    val navigator = LocalSpatialNavigator.current
+    val coroutineScope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_DESTROY) {
+                coroutineScope.launch(Dispatchers.Main.immediate) {
+                    navigator.closeStage()
+                    SpatialWorkspaceStore.dispatch(WorkspaceAction.ExitStage)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val dispatch: (WorkspaceAction) -> Unit = { action ->
-        state = WorkspaceReducer.reduce(state, action)
+        when (action) {
+            is WorkspaceAction.EnterStage -> {
+                val previousMode = state.activeStageMode
+                SpatialWorkspaceStore.dispatch(action)
+                val style = when (action.mode) {
+                    StageImmersionMode.MIXED -> StageStyle.Mixed
+                    StageImmersionMode.PROGRESSIVE -> StageStyle.Progressive
+                    StageImmersionMode.FULL -> StageStyle.Full
+                }
+                coroutineScope.launch {
+                    if (previousMode != null && previousMode != action.mode) {
+                        navigator.closeStage()
+                    }
+                    val result = navigator.openStage(
+                        id = WorkspaceContainerId.IMMERSIVE_STAGE,
+                        style = style,
+                        upperLimbRenderMode = UpperLimbRenderMode.Visible,
+                    )
+                    if (result !is OpenStageResult.Allowed) {
+                        SpatialWorkspaceStore.dispatch(WorkspaceAction.ExitStage)
+                    }
+                }
+            }
+
+            WorkspaceAction.ExitStage -> {
+                SpatialWorkspaceStore.dispatch(action)
+                coroutineScope.launch {
+                    navigator.closeStage()
+                }
+            }
+
+            else -> {
+                SpatialWorkspaceStore.dispatch(action)
+            }
+        }
     }
 
     Column(
@@ -174,7 +237,7 @@ private fun HeaderBar(
             Button(
                 onClick = {
                     dispatch(
-                        if (state.isInImmersiveSpace) {
+                        if (state.activeStageMode == StageImmersionMode.MIXED) {
                             WorkspaceAction.ExitStage
                         } else {
                             WorkspaceAction.EnterStage(StageImmersionMode.MIXED)
@@ -182,7 +245,21 @@ private fun HeaderBar(
                     )
                 },
             ) {
-                Text(if (state.isInImmersiveSpace) "Exit Stage" else "Stage Slot")
+                Text(if (state.activeStageMode == StageImmersionMode.MIXED) "Exit MR" else "MR Space")
+            }
+
+            Button(
+                onClick = {
+                    dispatch(
+                        if (state.activeStageMode == StageImmersionMode.FULL) {
+                            WorkspaceAction.ExitStage
+                        } else {
+                            WorkspaceAction.EnterStage(StageImmersionMode.FULL)
+                        },
+                    )
+                },
+            ) {
+                Text(if (state.activeStageMode == StageImmersionMode.FULL) "Exit VR" else "VR Space")
             }
 
             Button(onClick = { dispatch(WorkspaceAction.ToggleVirtualKeybar) }) {
@@ -460,12 +537,8 @@ private fun RemoteSurfacePanel(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = "Remote Surface Loopback",
                     color = PicoTheme.colorScheme.labelPrimary,
@@ -477,7 +550,7 @@ private fun RemoteSurfacePanel(
                     style = PicoTheme.typography.labelSmall,
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = {
                         val next = if (surface.activeButton == PointerButton.PRIMARY) {

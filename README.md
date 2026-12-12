@@ -1,14 +1,11 @@
-# Pico Space Pro 开源项目
+# Spatial Workbench
 
-这是一个社区维护的 Pico Space Pro 相关开源项目索引。
+Spatial Workbench 是面向 Pico Space Pro 的非官方开源多包仓库，用于开发和维护应用、工具及共享库。
 
-## 项目列表
+| 目录 | 用途 |
+| --- | --- |
+| [apps/](apps/) | 应用 |
+| [tools/](tools/) | 开发和调试工具 |
+| [packages/](packages/) | 可复用的库和模块 |
 
-暂无已登记的项目。
-
-## 新增项目
-
-1. 在 GitHub 创建独立仓库，为项目添加 README 和适用的开源许可证。
-2. 在此仓库提交 Pull Request，在项目列表添加仓库链接和一句话用途说明。
-
-本索引仓库采用 [MIT 许可证](LICENSE)。各项目仓库的许可证以其自身声明为准。
+仓库采用 [MIT 许可证](LICENSE)。

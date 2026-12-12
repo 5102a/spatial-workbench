@@ -42,6 +42,8 @@ def links(text):
 
 
 def reachable(source, url, files, directories):
+    if re.match(r"^(?:[a-z]|file):", url, re.IGNORECASE):
+        return False
     if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:|^//", url):
         return True
     target = unquote(re.split(r"[?#]", url, 1)[0])

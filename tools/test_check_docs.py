@@ -33,7 +33,8 @@ class DocsTest(unittest.TestCase):
         for link in ("[broken](missing.md)", "[case](Apps/README.md)",
                      "[case](tools/readme.md)", "![image](missing.png)",
                      "[escape](../README.md)", "[ref]: missing.md",
-                     "[file](LICENSE/)"):
+                     "[file](LICENSE/)", "[drive](C:/sample.md)",
+                     "[local](file:///sample.md)"):
             with self.subTest(link=link):
                 (self.root / "README.md").write_text("\n" + link, encoding="utf-8")
                 errors = check(self.root)

@@ -4,10 +4,10 @@
 
 ## 从分支开始
 
-从最新的默认分支 `main` 创建短期分支。外部贡献者可先 fork 仓库，将 fork 的主线同步后克隆到本地。在已同步的 `main` 上运行 `git switch -c docs/app-example`，就能开始下面的练习。
+外部贡献者可先 fork 仓库并同步主线。在仓库根目录从最新的 `main` 开始，用 Python 3.12 或更高版本运行 `python tools/check_conventions.py --create-branch docs/app-example`。它检查短名，通过后才调用 Git 创建并切换分支。
 
-- 一个分支解决一个问题。按工作类型命名为 `类型/英文小写短语`，单词用连字符连接，不加作者或工具前缀。修正链接大小写用 `fix/link-case`，更新分支命名说明用 `docs/branch-naming`。
-- 避免 `fix/123`、`docs/Update_ALL` 或含个人信息的名字。编号可放在 PR 描述中。已推送的历史用新提交修正。
+- 分支短名为 `类型/主题`，恰好一个 ASCII 斜杠 `/`，不加作者或工具前缀。类型用 `docs`、`fix`、`feat`、`test` 或 `ci`。主题由小写英文字母和数字组成，至少含一个字母，词间用单个连字符。
+- 修正链接大小写用 `fix/link-case`，更新命名说明用 `docs/branch-naming`。`fix/link/case`、`fix/123`、`docs/Update_ALL` 均不合格。不要把个人信息写进名称。
 
 ## 在本地试一次
 
@@ -31,11 +31,25 @@
 
 ## 提交与合入
 
-1. 在根目录运行 `python tools/check_docs.py` 和 `python -B tools/test_check_docs.py`。只暂存有权分享的本次改动，用 `git diff --cached` 核对差异。
-2. 提交标题用 `type(scope): summary`，范围可省。分支和提交类型可用 `docs`（文档）、`fix`（修复）、`feat`（功能）、`test`（测试）、`ci`（工作流）。写清变化，例如 `fix(tools): 拒绝大小写错误的文件路径`，避免 `fix: 修改问题`。正文按需说明原因与风险。破坏性改动在冒号前加 `!` 并说明影响。
-3. 用 `git commit` 提交，推送到自己可写的远端，向本仓库 `main` 提 PR。治理改动与功能改动分开，工作流用 `ci:`，贡献规则用 `docs(contributing):`。平台合并消息和机器人生成的标题可保留原格式。
-4. 在 PR 写明目的、实际命令、结果、未测项和撤销方法。失败时附最小复现、退出码和脱敏输出。按审查意见修订，等检查通过、分歧解决后由维护者合入。
+1. 只暂存有权分享的本次改动，用 `git diff --cached` 核对差异。一个 PR 解决一个问题，治理与功能改动分开。
+2. 提交标题用 `type(scope): summary`。类型与分支可用类型相同，范围可省，写括号时范围不能为空。破坏性改动在冒号前加 `!`。冒号后用一个空格再写中英文摘要，例如 `fix(tools): 拒绝大小写错误的文件路径`。改工作流的提交用 `ci:`，改本指南的提交用 `docs(contributing):`，两者分开提交。
+3. 提交后运行下列检查，再推送分支，向本仓库 `main` 提 PR。写明目的、验证结果、未测项和撤销方法。失败时附最小复现、退出码和脱敏输出。按审查意见修订，等检查通过、分歧解决后由维护者合入。
 
-[只读 CI](.github/workflows/docs.yml) 的 `docs` 任务用 `python3` 运行上述两条 Python 命令。外部 PR 可能需要等待批准。分支和提交命名由审查者核对，当前没有自动命名检查或强制合入门禁。
+### 本地检查
+
+在完整克隆的根目录运行。先确认 `origin/main` 对应最新目标主线，必要时同步该引用。离线检查本身不会抓取远端。
+
+```sh
+python tools/check_docs.py
+python -B tools/test_check_docs.py
+python -I tools/check_conventions.py
+python -B tools/test_check_conventions.py
+```
+
+[规范检查器](tools/check_conventions.py)检查当前工作分支短名和 `origin/main..HEAD` 中的每个非合并提交，包括机器人提交。只有多父提交免检标题。缺失基线或历史不完整时检查失败。修正未推送的错误标题后再检查，不要改写已共享的历史。
+
+文件检查以共同祖先到已提交的分支头为准。它检查 README 成对变更、Python 缓存文件、Python 语法、模块和函数名及模块顶层直接赋值的常量名。改动 `tools/check_*.py` 时同一 PR 也要更新对应的 `test_check_*.py`。检查通过返回 0，发现问题返回 1。
+
+[只读 CI](.github/workflows/docs.yml) 目前运行前两条文档检查。外部 PR 可能需要等待批准。分支保护未开启。审查者判断改动范围、摘要是否清楚、两版内容是否一致，以及测试和恢复证据是否充分。
 
 普通问题可在 Issues 中说明目标、环境、复现步骤、预期和实际结果。疑似漏洞请先阅读[安全报告指南](SECURITY.md)，不要公开细节。讨论时请遵守[行为准则](CODE_OF_CONDUCT.md)。

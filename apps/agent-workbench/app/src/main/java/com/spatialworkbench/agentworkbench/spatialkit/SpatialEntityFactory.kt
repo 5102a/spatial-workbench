@@ -20,8 +20,7 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Reusable PICO Spatial SDK 6.3 3D entity, collider/interaction, and backdrop builder kit.
- * Designed to stay app-agnostic so future apps and VR/MR scenes can reuse it directly.
+ * Reusable PICO Spatial SDK 6.3 3D entity, collider/interaction, and themed backdrop builder kit.
  */
 object SpatialEntityFactory {
     fun createBoxMesh(size: Vector3, name: String): MeshResource {
@@ -89,33 +88,42 @@ object SpatialEntityFactory {
         }
     }
 
-    fun applyEntityVisualState(
-        entity: Entity,
-        material: UnlitMaterial,
-        selected: Boolean,
-    ) {
+    fun applyMaterial(entity: Entity, material: UnlitMaterial, visible: Boolean = true) {
         entity.components[ModelComponent::class.java]?.apply {
+            isVisible = visible
             if (materials.size == 0) {
                 materials.add(material)
             } else if (materials[0] != material) {
                 materials[0] = material
             }
         }
+    }
+
+    fun applyEntityVisualState(
+        entity: Entity,
+        material: UnlitMaterial,
+        selected: Boolean,
+    ) {
+        applyMaterial(entity, material, visible = true)
         val s = SpatialScenePalette.scaleFor(selected)
         entity.components[TransformComponent::class.java]?.scaleVector = Vector3(s, s, s)
     }
 
     /**
-     * Builds an atmospheric architectural studio backdrop for StageStyle.Full / Progressive VR
-     * so immersive mode has spatial depth and framing rather than a blank black void.
+     * Builds a themed 3D studio backdrop with stateful app-health beacon props on left/right pillars
+     * and an architectural horizon trim bar.
      */
-    fun createStudioBackdrop(
+    fun createThemedStudioBackdrop(
         wallMesh: MeshResource,
         floorMesh: MeshResource,
         pillarMesh: MeshResource,
+        trimMesh: MeshResource,
+        beaconMesh: MeshResource,
         wallMaterial: UnlitMaterial,
         floorMaterial: UnlitMaterial,
-        accentMaterial: UnlitMaterial,
+        pillarMaterial: UnlitMaterial,
+        trimMaterial: UnlitMaterial,
+        beaconMaterial: UnlitMaterial,
     ): Entity {
         val root = Entity().apply { setName("spatial_studio_backdrop") }
 
@@ -127,19 +135,34 @@ object SpatialEntityFactory {
             setName("backdrop_floor_deck")
             components[TransformComponent::class.java]?.setPosition(Vector3(0f, 0.02f, -1.6f))
         }
-        val leftPillar = ModelEntity(pillarMesh, accentMaterial).apply {
-            setName("backdrop_left_pillar")
-            components[TransformComponent::class.java]?.setPosition(Vector3(-2.1f, 1.45f, -2.5f))
+        val horizonTrim = ModelEntity(trimMesh, trimMaterial).apply {
+            setName("backdrop_horizon_trim")
+            components[TransformComponent::class.java]?.setPosition(Vector3(0f, 2.55f, -3.1f))
         }
-        val rightPillar = ModelEntity(pillarMesh, accentMaterial).apply {
+        val leftPillar = ModelEntity(pillarMesh, pillarMaterial).apply {
+            setName("backdrop_left_pillar")
+            components[TransformComponent::class.java]?.setPosition(Vector3(-1.95f, 1.35f, -2.45f))
+        }
+        val rightPillar = ModelEntity(pillarMesh, pillarMaterial).apply {
             setName("backdrop_right_pillar")
-            components[TransformComponent::class.java]?.setPosition(Vector3(2.1f, 1.45f, -2.5f))
+            components[TransformComponent::class.java]?.setPosition(Vector3(1.95f, 1.35f, -2.45f))
+        }
+        val leftBeacon = ModelEntity(beaconMesh, beaconMaterial).apply {
+            setName("backdrop_left_beacon")
+            components[TransformComponent::class.java]?.setPosition(Vector3(-1.95f, 2.28f, -2.35f))
+        }
+        val rightBeacon = ModelEntity(beaconMesh, beaconMaterial).apply {
+            setName("backdrop_right_beacon")
+            components[TransformComponent::class.java]?.setPosition(Vector3(1.95f, 2.28f, -2.35f))
         }
 
         root.addChild(backWall)
         root.addChild(floorDeck)
+        root.addChild(horizonTrim)
         root.addChild(leftPillar)
         root.addChild(rightPillar)
+        root.addChild(leftBeacon)
+        root.addChild(rightBeacon)
         return root
     }
 

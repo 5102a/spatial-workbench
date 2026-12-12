@@ -1,5 +1,6 @@
 package com.spatialworkbench.agentworkbench.content
 
+import android.os.Bundle
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -127,6 +128,28 @@ fun HomePage() {
                 }
             }
 
+            is WorkspaceAction.OpenAuxWindow -> {
+                SpatialWorkspaceStore.dispatch(action)
+                val baseId = action.containerId.substringBefore(":")
+                val tag = action.containerId.substringAfter(":", missingDelimiterValue = baseId)
+                val title = if (baseId == WorkspaceContainerId.AUX_LOG_PLANAR) {
+                    "Stream Surface"
+                } else {
+                    "3D Volume"
+                }
+                navigator.openWindowContainer(
+                    baseId,
+                    tag,
+                    Bundle().apply { putString("STREAM_TITLE", title) },
+                )
+            }
+
+            is WorkspaceAction.CloseAuxWindow -> {
+                SpatialWorkspaceStore.dispatch(action)
+                val baseId = action.containerId.substringBefore(":")
+                navigator.closeWindowContainer(baseId)
+            }
+
             else -> {
                 SpatialWorkspaceStore.dispatch(action)
             }
@@ -179,10 +202,9 @@ private fun HeaderBar(
     state: WorkspaceState,
     dispatch: (WorkspaceAction) -> Unit,
 ) {
-    Row(
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
@@ -197,7 +219,11 @@ private fun HeaderBar(
             )
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             val hasAuxLog = WorkspaceContainerId.AUX_LOG_PLANAR in state.openWindowIds
             Button(
                 onClick = {
@@ -213,7 +239,7 @@ private fun HeaderBar(
                     )
                 },
             ) {
-                Text(if (hasAuxLog) "Close Aux" else "Planar Slot")
+                Text(if (hasAuxLog) "Close Stream" else "Stream Win")
             }
 
             val hasVolume = WorkspaceContainerId.ASSET_PREVIEW_VOLUMETRIC in state.openWindowIds
@@ -231,7 +257,7 @@ private fun HeaderBar(
                     )
                 },
             ) {
-                Text(if (hasVolume) "Close 3D" else "Volume Slot")
+                Text(if (hasVolume) "Close Volume" else "3D Volume")
             }
 
             Button(
@@ -260,6 +286,10 @@ private fun HeaderBar(
                 },
             ) {
                 Text(if (state.activeStageMode == StageImmersionMode.FULL) "Exit VR" else "VR Space")
+            }
+
+            Button(onClick = { dispatch(WorkspaceAction.CycleBackdropTheme) }) {
+                Text("Theme: ${state.backdropTheme.displayName}")
             }
 
             Button(onClick = { dispatch(WorkspaceAction.ToggleVirtualKeybar) }) {

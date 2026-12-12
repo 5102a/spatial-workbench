@@ -3,6 +3,7 @@ package com.spatialworkbench.agentworkbench.spatialkit
 import com.spatialworkbench.agentworkbench.workspace.AgentSession
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
+import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -14,10 +15,24 @@ enum class SpatialVisualState {
     ERROR,
 }
 
-enum class SpatialBackdropTheme {
-    MR_PASSTHROUGH,
-    STUDIO_TWILIGHT,
-    COMMAND_DARK,
+enum class AppHealthState {
+    NOMINAL,
+    ACTIVE_WORK,
+    ATTENTION_NEEDED,
+    INTERRUPTED,
+}
+
+enum class SpatialBackdropTheme(val displayName: String) {
+    MR_PASSTHROUGH("MR Room"),
+    STUDIO_TWILIGHT("Twilight Studio"),
+    CYBER_OPS("Cyber Ops"),
+    WARM_ATELIER("Warm Atelier");
+
+    fun nextVirtualTheme(): SpatialBackdropTheme = when (this) {
+        MR_PASSTHROUGH, WARM_ATELIER -> STUDIO_TWILIGHT
+        STUDIO_TWILIGHT -> CYBER_OPS
+        CYBER_OPS -> WARM_ATELIER
+    }
 }
 
 enum class MrSurfaceKind {
@@ -45,6 +60,57 @@ data class SpatialAnchorBinding(
     val surfaceKind: MrSurfaceKind,
 )
 
+data class SpatialThemeColors(
+    val wall: SpatialColorRgba,
+    val floor: SpatialColorRgba,
+    val pillar: SpatialColorRgba,
+    val trim: SpatialColorRgba,
+)
+
+data class AppRuntimeSummary(
+    val health: AppHealthState,
+    val visualState: SpatialVisualState,
+    val runningAgents: Int,
+    val pendingApprovals: Int,
+    val openContainers: Int,
+    val remoteHits: Int,
+    val theme: SpatialBackdropTheme,
+) {
+    companion object {
+        fun from(state: WorkspaceState): AppRuntimeSummary {
+            val running = state.agents.count { it.status == AgentSessionStatus.RUNNING }
+            val pending = state.agents.count { it.status == AgentSessionStatus.AWAITING_APPROVAL }
+            val interrupted = state.surfaceState.committedLines.lastOrNull()?.startsWith("^C") == true
+            val health = when {
+                interrupted -> AppHealthState.INTERRUPTED
+                pending > 0 -> AppHealthState.ATTENTION_NEEDED
+                running > 0 -> AppHealthState.ACTIVE_WORK
+                else -> AppHealthState.NOMINAL
+            }
+            val visual = when (health) {
+                AppHealthState.NOMINAL -> SpatialVisualState.IDLE
+                AppHealthState.ACTIVE_WORK -> SpatialVisualState.RUNNING
+                AppHealthState.ATTENTION_NEEDED -> SpatialVisualState.ATTENTION
+                AppHealthState.INTERRUPTED -> SpatialVisualState.ERROR
+            }
+            val effectiveTheme = if (state.activeStageMode == StageImmersionMode.MIXED || state.activeStageMode == null) {
+                SpatialBackdropTheme.MR_PASSTHROUGH
+            } else {
+                state.backdropTheme
+            }
+            return AppRuntimeSummary(
+                health = health,
+                visualState = visual,
+                runningAgents = running,
+                pendingApprovals = pending,
+                openContainers = state.openWindowIds.size + if (state.isInImmersiveSpace) 1 else 0,
+                remoteHits = state.surfaceState.hitCount,
+                theme = effectiveTheme,
+            )
+        }
+    }
+}
+
 data class SpatialObjectSpec(
     val id: String,
     val entityName: String,
@@ -71,15 +137,46 @@ object SpatialScenePalette {
 
     fun scaleFor(selected: Boolean): Float = if (selected) 1.18f else 1.0f
 
-    fun backdropFor(stageMode: StageImmersionMode?): SpatialBackdropTheme = when (stageMode) {
-        StageImmersionMode.FULL -> SpatialBackdropTheme.STUDIO_TWILIGHT
-        StageImmersionMode.PROGRESSIVE -> SpatialBackdropTheme.COMMAND_DARK
+    fun themeColors(theme: SpatialBackdropTheme): SpatialThemeColors = when (theme) {
+        SpatialBackdropTheme.STUDIO_TWILIGHT, SpatialBackdropTheme.MR_PASSTHROUGH -> SpatialThemeColors(
+            wall = SpatialColorRgba(0.08f, 0.11f, 0.17f, 1f),
+            floor = SpatialColorRgba(0.05f, 0.08f, 0.13f, 1f),
+            pillar = SpatialColorRgba(0.16f, 0.24f, 0.38f, 1f),
+            trim = SpatialColorRgba(0.24f, 0.36f, 0.54f, 1f),
+        )
+
+        SpatialBackdropTheme.CYBER_OPS -> SpatialThemeColors(
+            wall = SpatialColorRgba(0.04f, 0.05f, 0.12f, 1f),
+            floor = SpatialColorRgba(0.03f, 0.04f, 0.09f, 1f),
+            pillar = SpatialColorRgba(0.22f, 0.12f, 0.42f, 1f),
+            trim = SpatialColorRgba(0.12f, 0.72f, 0.88f, 1f),
+        )
+
+        SpatialBackdropTheme.WARM_ATELIER -> SpatialThemeColors(
+            wall = SpatialColorRgba(0.20f, 0.16f, 0.13f, 1f),
+            floor = SpatialColorRgba(0.14f, 0.10f, 0.08f, 1f),
+            pillar = SpatialColorRgba(0.36f, 0.27f, 0.20f, 1f),
+            trim = SpatialColorRgba(0.76f, 0.56f, 0.32f, 1f),
+        )
+    }
+
+    fun backdropFor(
+        stageMode: StageImmersionMode?,
+        preferredTheme: SpatialBackdropTheme = SpatialBackdropTheme.STUDIO_TWILIGHT,
+    ): SpatialBackdropTheme = when (stageMode) {
+        StageImmersionMode.FULL, StageImmersionMode.PROGRESSIVE ->
+            if (preferredTheme == SpatialBackdropTheme.MR_PASSTHROUGH) {
+                SpatialBackdropTheme.STUDIO_TWILIGHT
+            } else {
+                preferredTheme
+            }
         StageImmersionMode.MIXED, null -> SpatialBackdropTheme.MR_PASSTHROUGH
     }
 }
 
 object SpatialSceneLayout {
     const val ENTITY_NAME_PREFIX = "agent_node_"
+    const val PROP_THEME_TOTEM = "prop_theme_totem"
 
     fun entityNameFor(agentId: String): String = "$ENTITY_NAME_PREFIX$agentId"
 
@@ -98,10 +195,6 @@ object SpatialSceneLayout {
         AgentSessionStatus.COMPLETED -> SpatialVisualState.IDLE
     }
 
-    /**
-     * Arranges N stateful 3D objects around the primary planar workspace so they frame
-     * the user's workspace cleanly (left flank, upper beacon, right flank for 3 items).
-     */
     fun arrangeWorkbenchNodes(
         agents: List<AgentSession>,
         activeAgentId: String,
@@ -118,7 +211,7 @@ object SpatialSceneLayout {
             val position = if (count == 3) {
                 when (index) {
                     0 -> SpatialVec3(-1.02f, 1.46f, -1.38f)
-                    1 -> SpatialVec3(0.0f, 2.08f, -1.48f)
+                    1 -> SpatialVec3(0.0f, 2.02f, -1.48f)
                     else -> SpatialVec3(1.02f, 1.46f, -1.38f)
                 }
             } else {

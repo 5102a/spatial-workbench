@@ -21,10 +21,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.core.ecs.Entity
-import com.pico.spatial.core.ecs.ModelComponent
 import com.pico.spatial.core.ecs.TransformComponent
 import com.pico.spatial.core.ecs.resource.MeshResource
 import com.pico.spatial.core.ecs.resource.UnlitMaterial
+import com.pico.spatial.core.math.EulerAngles
 import com.pico.spatial.core.math.Vector3
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.PicoTheme
@@ -33,8 +33,9 @@ import com.pico.spatial.ui.foundation.content.SpatialView
 import com.pico.spatial.ui.foundation.gesture.detectSpatialTapGesture
 import com.pico.spatial.ui.foundation.material.backgroundMaterial
 import com.pico.spatial.ui.platform.Material
+import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
+import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
-import com.spatialworkbench.agentworkbench.spatialkit.SpatialColorRgba
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialEntityFactory
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSceneLayout
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialScenePalette
@@ -43,6 +44,8 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 
+private const val APP_STATUS_BANNER_ID = "app_status_banner"
+
 @Composable
 fun AgentSpaceStage() {
     val context = LocalContext.current
@@ -50,7 +53,8 @@ fun AgentSpaceStage() {
     val specs = remember(state.agents, state.activeAgentId) {
         SpatialSceneLayout.arrangeWorkbenchNodes(state.agents, state.activeAgentId)
     }
-    val backdropTheme = SpatialScenePalette.backdropFor(state.activeStageMode)
+    val appSummary = remember(state) { AppRuntimeSummary.from(state) }
+    val activeTheme = SpatialScenePalette.backdropFor(state.activeStageMode, state.backdropTheme)
 
     val sceneHolder = remember { StageSceneResources() }
     DisposableEffect(Unit) {
@@ -66,16 +70,41 @@ fun AgentSpaceStage() {
                     val agentId = SpatialSceneLayout.agentIdFromEntityName(tappedName)
                     if (agentId != null) {
                         SpatialWorkspaceStore.dispatch(WorkspaceAction.SelectAgent(agentId))
+                    } else if (tappedName == SpatialSceneLayout.PROP_THEME_TOTEM) {
+                        SpatialWorkspaceStore.dispatch(WorkspaceAction.CycleBackdropTheme)
                     }
                 }
             },
         initial = { content, attachments ->
             sceneHolder.ensureResources()
-            val backdrop = sceneHolder.createBackdrop()
+            val backdrop = sceneHolder.createBackdrop(activeTheme, appSummary.visualState)
             content.addEntity(backdrop)
 
+            // Interactive USDZ 3D model prop placed as a stateful workbench totem.
+            runCatching {
+                Entity.loadSuspend(uriString = "asset://box.usdz")
+            }.getOrNull()?.apply {
+                setName(SpatialSceneLayout.PROP_THEME_TOTEM)
+                components[TransformComponent::class.java]?.apply {
+                    setPosition(Vector3(-1.32f, 0.92f, -1.42f))
+                    setEulerAngles(EulerAngles(20f, 35f, 0f))
+                    scaleVector = Vector3(0.45f, 0.45f, 0.45f)
+                }
+                SpatialEntityFactory.attachInteractiveBox(this, Vector3(0.24f, 0.24f, 0.24f))
+                sceneHolder.totemEntity = this
+                content.addEntity(this)
+            }
+
+            // Overhead app-state telemetry & theme control panel in the background.
+            attachments.entity(id = APP_STATUS_BANNER_ID)?.apply {
+                components[TransformComponent::class.java]?.setPosition(
+                    Vector3(0f, 2.46f, -1.68f),
+                )
+                content.addEntity(this)
+            }
+
             specs.forEach { spec ->
-                val mat = sceneHolder.materialFor(spec.visualState)
+                val mat = sceneHolder.statusMaterial(spec.visualState)
                 val entity = SpatialEntityFactory.createStatefulCubeEntity(
                     spec = spec,
                     mesh = sceneHolder.nodeMesh!!,
@@ -93,20 +122,49 @@ fun AgentSpaceStage() {
             }
         },
         update = { _, _ ->
-            val showVirtualBackdrop = backdropTheme != SpatialBackdropTheme.MR_PASSTHROUGH
-            sceneHolder.backdropEntities.forEach { child ->
-                child.components[ModelComponent::class.java]?.isVisible = showVirtualBackdrop
+            val showVirtualRoom = activeTheme != SpatialBackdropTheme.MR_PASSTHROUGH
+            val themeMats = sceneHolder.themeMaterials(activeTheme)
+            val appBeaconMat = sceneHolder.statusMaterial(appSummary.visualState)
+
+            sceneHolder.backWall?.let { SpatialEntityFactory.applyMaterial(it, themeMats.wall, showVirtualRoom) }
+            sceneHolder.floorDeck?.let { SpatialEntityFactory.applyMaterial(it, themeMats.floor, showVirtualRoom) }
+            sceneHolder.horizonTrim?.let { SpatialEntityFactory.applyMaterial(it, themeMats.trim, showVirtualRoom) }
+            sceneHolder.leftPillar?.let { SpatialEntityFactory.applyMaterial(it, themeMats.pillar, showVirtualRoom) }
+            sceneHolder.rightPillar?.let { SpatialEntityFactory.applyMaterial(it, themeMats.pillar, showVirtualRoom) }
+
+            // App-state beacon caps remain visible in BOTH MR and VR so app health is always ambient.
+            sceneHolder.leftBeacon?.let { SpatialEntityFactory.applyMaterial(it, appBeaconMat, visible = true) }
+            sceneHolder.rightBeacon?.let { SpatialEntityFactory.applyMaterial(it, appBeaconMat, visible = true) }
+
+            // Reactive USDZ 3D totem orientation/scale tracks live AppHealthState.
+            sceneHolder.totemEntity?.components?.get(TransformComponent::class.java)?.apply {
+                val totemScale = when (appSummary.health) {
+                    AppHealthState.ATTENTION_NEEDED, AppHealthState.INTERRUPTED -> 0.56f
+                    AppHealthState.ACTIVE_WORK -> 0.50f
+                    AppHealthState.NOMINAL -> 0.44f
+                }
+                scaleVector = Vector3(totemScale, totemScale, totemScale)
             }
+
             specs.forEach { spec ->
                 val entity = sceneHolder.agentEntities[spec.id] ?: return@forEach
                 SpatialEntityFactory.applyEntityVisualState(
                     entity = entity,
-                    material = sceneHolder.materialFor(spec.visualState),
+                    material = sceneHolder.statusMaterial(spec.visualState),
                     selected = spec.selected,
                 )
             }
         },
         attachments = {
+            AttachmentPanel(id = APP_STATUS_BANNER_ID) {
+                AppBackdropStatusPanel(
+                    summary = appSummary,
+                    onCycleTheme = {
+                        SpatialWorkspaceStore.dispatch(WorkspaceAction.CycleBackdropTheme)
+                    },
+                )
+            }
+
             specs.forEach { spec ->
                 val agent = state.agents.firstOrNull { it.id == spec.id }
                 AttachmentPanel(id = badgeId(spec.id)) {
@@ -128,6 +186,45 @@ fun AgentSpaceStage() {
             }
         },
     )
+}
+
+@Composable
+private fun AppBackdropStatusPanel(
+    summary: AppRuntimeSummary,
+    onCycleTheme: () -> Unit,
+) {
+    val healthTint = when (summary.health) {
+        AppHealthState.NOMINAL -> Color(0xFF5B8FD1)
+        AppHealthState.ACTIVE_WORK -> Color(0xFF23D19E)
+        AppHealthState.ATTENTION_NEEDED -> Color(0xFFF5A629)
+        AppHealthState.INTERRUPTED -> Color(0xFFEB4752)
+    }
+    Row(
+        modifier = Modifier
+            .size(width = 760.dp, height = 96.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .backgroundMaterial(true, Material.Regular)
+            .background(healthTint.copy(alpha = 0.22f))
+            .padding(horizontal = 22.dp, vertical = 14.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = "App Status · ${summary.health.name} · Theme: ${summary.theme.displayName}",
+                color = PicoTheme.colorScheme.labelPrimary,
+                style = PicoTheme.typography.titleSmall,
+            )
+            Text(
+                text = "Running ${summary.runningAgents} · Pending ${summary.pendingApprovals} · Containers ${summary.openContainers} · Hits ${summary.remoteHits}",
+                color = PicoTheme.colorScheme.labelSecondary,
+                style = PicoTheme.typography.labelMedium,
+            )
+        }
+        Button(onClick = onCycleTheme) {
+            Text("Next Theme")
+        }
+    }
 }
 
 @Composable
@@ -156,16 +253,11 @@ private fun SpatialStatusPill(
         verticalArrangement = Arrangement.SpaceBetween,
         horizontalAlignment = Alignment.Start,
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = "$label · $statusText",
-                color = PicoTheme.colorScheme.labelPrimary,
-                style = PicoTheme.typography.titleSmall,
-            )
-        }
+        Text(
+            text = "$label · $statusText",
+            color = PicoTheme.colorScheme.labelPrimary,
+            style = PicoTheme.typography.titleSmall,
+        )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = onFocus) {
                 Text(if (selected) "Focused" else "Focus")
@@ -181,19 +273,40 @@ private fun SpatialStatusPill(
 
 private fun badgeId(agentId: String): String = "agent_badge_$agentId"
 
+private data class ThemeMaterialSet(
+    val wall: UnlitMaterial,
+    val floor: UnlitMaterial,
+    val pillar: UnlitMaterial,
+    val trim: UnlitMaterial,
+) {
+    fun close() {
+        wall.close()
+        floor.close()
+        pillar.close()
+        trim.close()
+    }
+}
+
 private class StageSceneResources {
     var nodeMesh: MeshResource? = null
     private var wallMesh: MeshResource? = null
     private var floorMesh: MeshResource? = null
     private var pillarMesh: MeshResource? = null
+    private var trimMesh: MeshResource? = null
+    private var beaconMesh: MeshResource? = null
 
-    private val materials = mutableMapOf<SpatialVisualState, UnlitMaterial>()
-    private var wallMaterial: UnlitMaterial? = null
-    private var floorMaterial: UnlitMaterial? = null
-    private var accentMaterial: UnlitMaterial? = null
+    private val statusMaterials = mutableMapOf<SpatialVisualState, UnlitMaterial>()
+    private val themeMaterialMap = mutableMapOf<SpatialBackdropTheme, ThemeMaterialSet>()
 
     val agentEntities = mutableMapOf<String, Entity>()
-    val backdropEntities = mutableListOf<Entity>()
+    var totemEntity: Entity? = null
+    var backWall: Entity? = null
+    var floorDeck: Entity? = null
+    var horizonTrim: Entity? = null
+    var leftPillar: Entity? = null
+    var rightPillar: Entity? = null
+    var leftBeacon: Entity? = null
+    var rightBeacon: Entity? = null
 
     fun ensureResources() {
         if (nodeMesh == null) {
@@ -201,69 +314,90 @@ private class StageSceneResources {
                 .also { it.toGlobal() }
         }
         if (wallMesh == null) {
-            wallMesh = SpatialEntityFactory.createBoxMesh(Vector3(6.2f, 3.6f, 0.08f), "studio_back_wall")
+            wallMesh = SpatialEntityFactory.createBoxMesh(Vector3(7.4f, 4.2f, 0.08f), "studio_back_wall")
                 .also { it.toGlobal() }
         }
         if (floorMesh == null) {
-            floorMesh = SpatialEntityFactory.createBoxMesh(Vector3(6.2f, 0.04f, 4.4f), "studio_floor_deck")
+            floorMesh = SpatialEntityFactory.createBoxMesh(Vector3(7.4f, 0.04f, 4.8f), "studio_floor_deck")
                 .also { it.toGlobal() }
         }
         if (pillarMesh == null) {
-            pillarMesh = SpatialEntityFactory.createBoxMesh(Vector3(0.14f, 2.8f, 0.14f), "studio_pillar")
+            pillarMesh = SpatialEntityFactory.createBoxMesh(Vector3(0.16f, 2.3f, 0.16f), "studio_pillar")
+                .also { it.toGlobal() }
+        }
+        if (trimMesh == null) {
+            trimMesh = SpatialEntityFactory.createBoxMesh(Vector3(6.8f, 0.09f, 0.10f), "studio_horizon_trim")
+                .also { it.toGlobal() }
+        }
+        if (beaconMesh == null) {
+            beaconMesh = SpatialEntityFactory.createBoxMesh(Vector3(0.22f, 0.22f, 0.22f), "studio_health_beacon")
                 .also { it.toGlobal() }
         }
         SpatialVisualState.entries.forEach { visualState ->
-            if (visualState !in materials) {
-                materials[visualState] = SpatialEntityFactory
+            if (visualState !in statusMaterials) {
+                statusMaterials[visualState] = SpatialEntityFactory
                     .createUnlitMaterial(SpatialScenePalette.colorFor(visualState))
                     .also { it.toGlobal() }
             }
         }
-        if (wallMaterial == null) {
-            wallMaterial = SpatialEntityFactory
-                .createUnlitMaterial(SpatialColorRgba(0.08f, 0.11f, 0.17f, 1f))
-                .also { it.toGlobal() }
-        }
-        if (floorMaterial == null) {
-            floorMaterial = SpatialEntityFactory
-                .createUnlitMaterial(SpatialColorRgba(0.06f, 0.08f, 0.13f, 1f))
-                .also { it.toGlobal() }
-        }
-        if (accentMaterial == null) {
-            accentMaterial = SpatialEntityFactory
-                .createUnlitMaterial(SpatialColorRgba(0.16f, 0.24f, 0.38f, 1f))
-                .also { it.toGlobal() }
+        SpatialBackdropTheme.entries.forEach { theme ->
+            if (theme !in themeMaterialMap) {
+                val colors = SpatialScenePalette.themeColors(theme)
+                themeMaterialMap[theme] = ThemeMaterialSet(
+                    wall = SpatialEntityFactory.createUnlitMaterial(colors.wall).also { it.toGlobal() },
+                    floor = SpatialEntityFactory.createUnlitMaterial(colors.floor).also { it.toGlobal() },
+                    pillar = SpatialEntityFactory.createUnlitMaterial(colors.pillar).also { it.toGlobal() },
+                    trim = SpatialEntityFactory.createUnlitMaterial(colors.trim).also { it.toGlobal() },
+                )
+            }
         }
     }
 
-    fun createBackdrop(): Entity {
-        val root = SpatialEntityFactory.createStudioBackdrop(
+    fun createBackdrop(
+        theme: SpatialBackdropTheme,
+        appVisualState: SpatialVisualState,
+    ): Entity {
+        val themeMats = themeMaterials(theme)
+        val root = SpatialEntityFactory.createThemedStudioBackdrop(
             wallMesh = wallMesh!!,
             floorMesh = floorMesh!!,
             pillarMesh = pillarMesh!!,
-            wallMaterial = wallMaterial!!,
-            floorMaterial = floorMaterial!!,
-            accentMaterial = accentMaterial!!,
+            trimMesh = trimMesh!!,
+            beaconMesh = beaconMesh!!,
+            wallMaterial = themeMats.wall,
+            floorMaterial = themeMats.floor,
+            pillarMaterial = themeMats.pillar,
+            trimMaterial = themeMats.trim,
+            beaconMaterial = statusMaterial(appVisualState),
         )
-        backdropEntities.clear()
-        listOf(
-            "backdrop_back_wall",
-            "backdrop_floor_deck",
-            "backdrop_left_pillar",
-            "backdrop_right_pillar",
-        ).forEach { name ->
-            root.findEntity(name)?.let { backdropEntities.add(it) }
-        }
+        backWall = root.findEntity("backdrop_back_wall")
+        floorDeck = root.findEntity("backdrop_floor_deck")
+        horizonTrim = root.findEntity("backdrop_horizon_trim")
+        leftPillar = root.findEntity("backdrop_left_pillar")
+        rightPillar = root.findEntity("backdrop_right_pillar")
+        leftBeacon = root.findEntity("backdrop_left_beacon")
+        rightBeacon = root.findEntity("backdrop_right_beacon")
         return root
     }
 
-    fun materialFor(visualState: SpatialVisualState): UnlitMaterial {
-        return materials.getValue(visualState)
+    fun statusMaterial(visualState: SpatialVisualState): UnlitMaterial {
+        return statusMaterials.getValue(visualState)
+    }
+
+    fun themeMaterials(theme: SpatialBackdropTheme): ThemeMaterialSet {
+        return themeMaterialMap.getValue(theme)
     }
 
     fun close() {
         agentEntities.clear()
-        backdropEntities.clear()
+        totemEntity = null
+        backWall = null
+        floorDeck = null
+        horizonTrim = null
+        leftPillar = null
+        rightPillar = null
+        leftBeacon = null
+        rightBeacon = null
         nodeMesh?.close()
         nodeMesh = null
         wallMesh?.close()
@@ -272,13 +406,13 @@ private class StageSceneResources {
         floorMesh = null
         pillarMesh?.close()
         pillarMesh = null
-        materials.values.forEach { it.close() }
-        materials.clear()
-        wallMaterial?.close()
-        wallMaterial = null
-        floorMaterial?.close()
-        floorMaterial = null
-        accentMaterial?.close()
-        accentMaterial = null
+        trimMesh?.close()
+        trimMesh = null
+        beaconMesh?.close()
+        beaconMesh = null
+        statusMaterials.values.forEach { it.close() }
+        statusMaterials.clear()
+        themeMaterialMap.values.forEach { it.close() }
+        themeMaterialMap.clear()
     }
 }

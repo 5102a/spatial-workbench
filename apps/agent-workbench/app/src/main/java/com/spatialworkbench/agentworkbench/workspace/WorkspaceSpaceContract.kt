@@ -6,6 +6,7 @@ import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.input.RemoteInputEvent
 import com.spatialworkbench.agentworkbench.input.SurfaceInputReducer
 import com.spatialworkbench.agentworkbench.input.SurfaceLoopbackState
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
 
 object WorkspaceContainerId {
     const val MAIN_PLANAR = "workbench_main_planar"
@@ -46,6 +47,7 @@ data class WorkspaceState(
     val agents: List<AgentSession>,
     val openWindowIds: Set<String> = setOf(WorkspaceContainerId.MAIN_PLANAR),
     val activeStageMode: StageImmersionMode? = null,
+    val backdropTheme: SpatialBackdropTheme = SpatialBackdropTheme.STUDIO_TWILIGHT,
     val promptDraft: String = "",
     val conversationLog: List<String> = listOf(
         "[System] Planar workbench ready. Supports hand gesture, mouse, and virtual/hardware keyboard.",
@@ -111,6 +113,8 @@ sealed interface WorkspaceAction {
     data class CloseAuxWindow(val containerId: String) : WorkspaceAction
     data class EnterStage(val mode: StageImmersionMode) : WorkspaceAction
     data object ExitStage : WorkspaceAction
+    data class SetBackdropTheme(val theme: SpatialBackdropTheme) : WorkspaceAction
+    data object CycleBackdropTheme : WorkspaceAction
     data class UpdatePromptDraft(val text: String) : WorkspaceAction
     data class SubmitPrompt(
         val modality: InputSourceModality = InputSourceModality.VIRTUAL_KEYBOARD,
@@ -198,6 +202,21 @@ object WorkspaceReducer {
                 state.copy(
                     activeStageMode = null,
                     lastEvent = "Exited Stage; returned to Shared Space",
+                )
+            }
+
+            is WorkspaceAction.SetBackdropTheme -> {
+                state.copy(
+                    backdropTheme = action.theme,
+                    lastEvent = "Backdrop theme: ${action.theme.displayName}",
+                )
+            }
+
+            WorkspaceAction.CycleBackdropTheme -> {
+                val next = state.backdropTheme.nextVirtualTheme()
+                state.copy(
+                    backdropTheme = next,
+                    lastEvent = "Backdrop theme: ${next.displayName}",
                 )
             }
 

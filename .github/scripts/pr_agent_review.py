@@ -571,7 +571,7 @@ def main(phase):
         receipt["reason"] = "incomplete_evidence"
     if receipt["reason"] != "reviewed":
         receipt.update(status="pending", findings=[])
-        if not manual and len(receipt["agents"]) == 1 and findings:
+        if not manual and receipt["agents"] and findings:
             receipt["evidence"] = dict(agents=receipt["agents"], findings=findings)
     save(receipt)
 

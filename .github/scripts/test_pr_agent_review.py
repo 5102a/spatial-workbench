@@ -215,6 +215,21 @@ class CloudReview(unittest.TestCase):
             self.assertNotIn(value, result)
         return json.loads(result)
 
+    def test_final_lookup_failure_preserves_both_reviews_without_authority(self):
+        def fail_after_reviews(host, path, *rest):
+            if len(self.calls) == 2 and host == "api.github.com" and path.endswith("/pulls/43"):
+                raise TimeoutError()
+            return self.checked_stub(host, path, *rest)
+
+        self.network.side_effect = fail_after_reviews
+        other = dict(self.issue, trigger="第二项并发重试")
+        out = self.review(self.response(self.issue), self.response(other))
+        self.assertEqual((out["status"], out["reason"], out["findings"]), ("pending", "timeout", []))
+        self.assertNotIn("proposal", out)
+        self.assertEqual(len(out["agents"]), 2)
+        self.assertEqual(out["evidence"]["agents"], out["agents"])
+        self.assertEqual(len(out["evidence"]["findings"]), 2)
+
     def test_clean_explicit_alias_and_blind_roles(self):
         out = self.review(self.response(), self.response(model="beta-real"),
                           PR_REVIEW_SECONDARY_MODEL="beta", PR_REVIEW_SECONDARY_EFFORT="medium",

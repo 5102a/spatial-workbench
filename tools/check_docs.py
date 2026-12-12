@@ -76,7 +76,12 @@ def check(root):
     errors = [f"Missing file: {name}" for name in REQUIRED if name not in files]
     for name in sorted(files):
         if name.lower().endswith(".md"):
-            for line, url in links((root / name).read_text(encoding="utf-8")):
+            try:
+                text = (root / name).read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                errors.append(f"{name}: invalid UTF-8")
+                continue
+            for line, url in links(text):
                 if not reachable(name, url, files, directories):
                     errors.append(f"{name}:{line}: invalid local path: {url}")
     return errors

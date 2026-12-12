@@ -41,6 +41,18 @@ class DocsTest(unittest.TestCase):
                 self.assertEqual(len(errors), 1)
                 self.assertIn("README.md:2", errors[0])
 
+    def test_truncated_utf8_and_recovery(self):
+        doc = self.root / "apps/README.md"
+        original = "[tools](../tools/) 示例".encode("utf-8")
+        doc.write_bytes(original[:-1])
+        errors = check(self.root)
+        self.assertIn("apps/README.md: invalid UTF-8", errors)
+        self.assertEqual(doc.read_bytes(), original[:-1])
+
+        doc.write_bytes(original)
+        self.assertEqual(check(self.root), [])
+        self.assertEqual(doc.read_bytes(), original)
+
     def test_structure_even_without_links(self):
         (self.root / "apps/README.md").unlink()
         (self.root / "apps").rmdir()

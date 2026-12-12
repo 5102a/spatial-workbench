@@ -14,6 +14,8 @@ The checks are static. A pending result requires a maintainer to investigate. Co
 
 For example, each of the two reviewers reports a different issue on the same line. The summary counts two issues, and both appear in one inline discussion.
 
+A reply confirming a fix and the status of the discussion are recorded separately. The discussion stays open until GitHub marks it as resolved.
+
 ### Adjust the roles
 
 Edit the [role definitions](../.github/scripts/pr-review-roles.json) in a separate change. Keep the repository identifier and the three keys above. Change each role’s display name and focus as needed. Reviews use the base revision, so a PR cannot change its own review rules.
@@ -33,6 +35,8 @@ GitHub Actions 发布一份汇总。两名评审各自阅读可见差异，每�
 以上均为静态检查。结果待定时，由维护者补充核查。评论不计作投票。
 
 例如，两名评审在同一行各指出一个不同的问题。汇总计作两项，两个问题显示在同一条行内讨论中。
+
+确认修复的回复和讨论状态分别记录。只有 GitHub 将讨论标记为已解决，讨论才算关闭。
 
 ### 调整角色
 

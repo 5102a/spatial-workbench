@@ -6,7 +6,7 @@
 
 从最新的默认分支 `main` 创建短期分支。外部贡献者可先 fork 仓库，将 fork 的主线同步后克隆到本地。在已同步的 `main` 上运行 `git switch -c docs/app-example`，就能开始下面的练习。
 
-- 一个分支解决一个问题。分支名用 `类型/英文小写短语`，单词用连字符连接，例如 `fix/link-case`。Codex 分支保留前缀，例如 `codex/docs/contribution-conventions`。
+- 一个分支解决一个问题。按工作类型命名为 `类型/英文小写短语`，单词用连字符连接，不加作者或工具前缀。修正链接大小写用 `fix/link-case`，更新分支命名说明用 `docs/branch-naming`。
 - 避免 `fix/123`、`docs/Update_ALL` 或含个人信息的名字。编号可放在 PR 描述中。已推送的历史用新提交修正。
 
 ## 在本地试一次

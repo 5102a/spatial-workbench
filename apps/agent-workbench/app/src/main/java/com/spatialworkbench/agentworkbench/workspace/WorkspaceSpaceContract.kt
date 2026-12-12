@@ -1,5 +1,12 @@
 ﻿package com.spatialworkbench.agentworkbench.workspace
 
+import com.spatialworkbench.agentworkbench.input.InputSourceModality
+import com.spatialworkbench.agentworkbench.input.KeyModifier
+import com.spatialworkbench.agentworkbench.input.PointerButton
+import com.spatialworkbench.agentworkbench.input.RemoteInputEvent
+import com.spatialworkbench.agentworkbench.input.SurfaceInputReducer
+import com.spatialworkbench.agentworkbench.input.SurfaceLoopbackState
+
 object WorkspaceContainerId {
     const val MAIN_PLANAR = "workbench_main_planar"
     const val AUX_LOG_PLANAR = "workbench_aux_log_planar"
@@ -39,6 +46,12 @@ data class WorkspaceState(
     val agents: List<AgentSession>,
     val openWindowIds: Set<String> = setOf(WorkspaceContainerId.MAIN_PLANAR),
     val activeStageMode: StageImmersionMode? = null,
+    val promptDraft: String = "",
+    val conversationLog: List<String> = listOf(
+        "[System] Planar workbench ready. Supports hand gesture, mouse, and virtual/hardware keyboard.",
+    ),
+    val virtualKeybarVisible: Boolean = true,
+    val surfaceState: SurfaceLoopbackState = SurfaceLoopbackState.initial(),
     val lastEvent: String = "Shared Space (Planar) ready",
 ) {
     val isInImmersiveSpace: Boolean
@@ -98,9 +111,19 @@ sealed interface WorkspaceAction {
     data class CloseAuxWindow(val containerId: String) : WorkspaceAction
     data class EnterStage(val mode: StageImmersionMode) : WorkspaceAction
     data object ExitStage : WorkspaceAction
+    data class UpdatePromptDraft(val text: String) : WorkspaceAction
+    data class SubmitPrompt(
+        val modality: InputSourceModality = InputSourceModality.VIRTUAL_KEYBOARD,
+    ) : WorkspaceAction
+    data object ToggleVirtualKeybar : WorkspaceAction
+    data class ToggleVirtualModifier(val modifier: KeyModifier) : WorkspaceAction
+    data class SetPointerButton(val button: PointerButton) : WorkspaceAction
+    data class DispatchSurfaceInput(val event: RemoteInputEvent) : WorkspaceAction
 }
 
 object WorkspaceReducer {
+    private const val MAX_CONVERSATION_ITEMS = 16
+
     fun reduce(state: WorkspaceState, action: WorkspaceAction): WorkspaceState {
         return when (action) {
             is WorkspaceAction.SelectAgent -> {
@@ -129,6 +152,10 @@ object WorkspaceReducer {
                 }
                 state.copy(
                     agents = updated,
+                    conversationLog = appendLog(
+                        state.conversationLog,
+                        "[Approve] ${current.name} authorized to run.",
+                    ),
                     lastEvent = "Approved action for ${current.name}",
                 )
             }
@@ -173,6 +200,76 @@ object WorkspaceReducer {
                     lastEvent = "Exited Stage; returned to Shared Space",
                 )
             }
+
+            is WorkspaceAction.UpdatePromptDraft -> {
+                state.copy(promptDraft = action.text)
+            }
+
+            is WorkspaceAction.SubmitPrompt -> {
+                val prompt = state.promptDraft.trim()
+                if (prompt.isEmpty()) {
+                    return state.copy(lastEvent = "Ignored empty prompt")
+                }
+                val current = state.activeAgent
+                val updatedAgents = state.agents.map { agent ->
+                    if (agent.id == current.id) {
+                        agent.copy(
+                            status = AgentSessionStatus.RUNNING,
+                            summary = "Last command: $prompt",
+                        )
+                    } else {
+                        agent
+                    }
+                }
+                val entry = "[You -> ${current.name} | ${action.modality.name}] $prompt"
+                state.copy(
+                    agents = updatedAgents,
+                    promptDraft = "",
+                    conversationLog = appendLog(state.conversationLog, entry),
+                    lastEvent = "Sent prompt to ${current.name}",
+                )
+            }
+
+            WorkspaceAction.ToggleVirtualKeybar -> {
+                val visible = !state.virtualKeybarVisible
+                state.copy(
+                    virtualKeybarVisible = visible,
+                    lastEvent = if (visible) "Virtual keybar shown" else "Virtual keybar hidden",
+                )
+            }
+
+            is WorkspaceAction.ToggleVirtualModifier -> {
+                val currentMods = state.surfaceState.stickyModifiers
+                val nextMods = if (action.modifier in currentMods) {
+                    currentMods - action.modifier
+                } else {
+                    currentMods + action.modifier
+                }
+                state.copy(
+                    surfaceState = state.surfaceState.copy(stickyModifiers = nextMods),
+                    lastEvent = "Sticky modifiers: ${if (nextMods.isEmpty()) "none" else nextMods.joinToString("+")}",
+                )
+            }
+
+            is WorkspaceAction.SetPointerButton -> {
+                state.copy(
+                    surfaceState = state.surfaceState.copy(activeButton = action.button),
+                    lastEvent = "Pointer click mode: ${action.button.name}",
+                )
+            }
+
+            is WorkspaceAction.DispatchSurfaceInput -> {
+                val nextSurface = SurfaceInputReducer.reduce(state.surfaceState, action.event)
+                state.copy(
+                    surfaceState = nextSurface,
+                    lastEvent = nextSurface.eventLog.lastOrNull() ?: state.lastEvent,
+                )
+            }
         }
+    }
+
+    private fun appendLog(log: List<String>, entry: String): List<String> {
+        val next = log + entry
+        return if (next.size > MAX_CONVERSATION_ITEMS) next.takeLast(MAX_CONVERSATION_ITEMS) else next
     }
 }

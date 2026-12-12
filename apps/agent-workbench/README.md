@@ -6,7 +6,10 @@ Native PICO OS 6 Spatial SDK (Kotlin + Jetpack Compose) AI Agent workbench for P
 
 ## Architecture and Extensibility
 
-This app starts with a **Planar** `DefaultWindowContainer` in Shared Space so the workbench can run side-by-side with other windows and remain readable at any distance. The container state machine in [WorkspaceSpaceContract.kt](app/src/main/java/com/spatialworkbench/agentworkbench/workspace/WorkspaceSpaceContract.kt) models PICO OS 6's non-exclusive container rules so future phases can register additional `WindowContainer` (`Planar` / `Volumetric`) and `Stage` (`Mixed` / `Progressive` / `Full`) entries in [Main.kt](app/src/main/java/com/spatialworkbench/agentworkbench/Main.kt) without rewriting the core workspace.
+This app starts with a **Planar** `DefaultWindowContainer` in Shared Space so the workbench can run side-by-side with other windows and remain readable at any distance.
+
+- **Extensible Space Containers**: [WorkspaceSpaceContract.kt](app/src/main/java/com/spatialworkbench/agentworkbench/workspace/WorkspaceSpaceContract.kt) models PICO OS 6's non-exclusive container rules so future phases can register additional `WindowContainer` (`Planar` / `Volumetric`) and `Stage` (`Mixed` / `Progressive` / `Full`) entries in [Main.kt](app/src/main/java/com/spatialworkbench/agentworkbench/Main.kt) without rewriting the core workspace.
+- **Unified Multimodal Input (Gesture / Mouse / Keyboard)**: [InputBridgeContract.kt](app/src/main/java/com/spatialworkbench/agentworkbench/input/InputBridgeContract.kt) and [HomePage.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/HomePage.kt) combine native PICO Spatial UI `TextField` input (virtual & hardware keyboard + shortcuts), a virtual control keybar (`Ctrl`, `Ctrl+C`, `Tab`, `Esc`, `Enter`), and an interactive **Remote Surface Loopback** canvas that normalizes hand-gesture / mouse clicks, drags, and scroll events into deterministic wire lines ready for WebSocket / WebRTC host forwarding.
 
 ## Prerequisites
 
@@ -44,5 +47,5 @@ pico-cli app launch com.spatialworkbench.agentworkbench --device <DEVICE_ID>
 
 ## Verification Boundary
 
-- Host JVM unit tests (`WorkspaceReducerTest`) and debug APK compilation verify Kotlin logic and PICO Spatial SDK 6.3.4 build integration.
-- Real-device visual comfort, gaze/pinch ergonomics, Spatial Mesh, and MR passthrough remain hardware-verified items on Pico Space Pro.
+- Host JVM unit tests (`WorkspaceReducerTest` and `InputBridgeContractTest`) and debug APK compilation verify container coexistence rules, normalized pointer/keyboard input routing, and PICO Spatial SDK 6.3.4 build integration.
+- Real-device visual comfort, gaze/pinch ergonomics, virtual keyboard input, Spatial Mesh, and MR passthrough remain hardware-verified items on Pico Space Pro.

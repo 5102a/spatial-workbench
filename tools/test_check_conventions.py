@@ -165,6 +165,69 @@ class RepositoryTest(unittest.TestCase):
                      "README.zh-CN.md", "test_check_docs.py"):
             self.assertIn(kind, "\n".join(errors))
 
+    def test_protected_isolation_and_prefix(self):
+        Path("docs").mkdir()
+        Path("docs/control-partition.md").write_text("# partition\n", encoding="utf-8")
+        bad_prefix = self.commit("docs: update partition")
+        self.assertIn("protected path", "\n".join(check("docs/partition", self.base, bad_prefix)))
+
+        git("reset", "-q", "--hard", self.base)
+        Path("docs").mkdir(exist_ok=True)
+        Path("docs/control-partition.md").write_text("# partition\n", encoding="utf-8")
+        Path("apps/demo").mkdir(parents=True)
+        Path("apps/demo/Main.kt").write_text("fun main() {}\n", encoding="utf-8")
+        mixed = self.commit("ci: mixed change")
+        self.assertIn("Separate protected governance", "\n".join(check("ci/mixed", self.base, mixed)))
+
+        git("reset", "-q", "--hard", self.base)
+        Path(".github").mkdir(exist_ok=True)
+        Path(".github/CODEOWNERS").write_text("* @5102a\n", encoding="utf-8")
+        Path("docs").mkdir(exist_ok=True)
+        Path("docs/control-partition.md").write_text("# partition\n", encoding="utf-8")
+        good = self.commit("ci: add governance baseline")
+        self.assertEqual(check("ci/governance", self.base, good), [])
+
+    def test_kotlin_and_python_anti_tampering(self):
+        Path("apps/agent/src/test/kotlin").mkdir(parents=True)
+        kt_test = Path("apps/agent/src/test/kotlin/AgentStateTest.kt")
+        kt_test.write_text(
+            "class AgentStateTest {\n"
+            "  fun keeps_state() {\n"
+            "    assertEquals(1, 1)\n"
+            "    assertTrue(true)\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        baseline = self.commit("feat: add kotlin unit test")
+        self.assertEqual(check("feat/agent", self.base, baseline), [])
+
+        Path("apps/agent/Main.kt").write_text(
+            "@" + "Suppress(\"UNUSED\")\nfun run() {}\n",
+            encoding="utf-8",
+        )
+        kt_test.write_text(
+            "class AgentStateTest {\n"
+            "  @" + "Ignore\n"
+            "  fun keeps_state() {\n"
+            "    assertEquals(1, 1)\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        tampered = self.commit("fix: weaken checks")
+        errors = "\n".join(check("fix/agent", baseline, tampered))
+        self.assertIn("kotlin_suppress", errors)
+        self.assertIn("junit_skip", errors)
+        self.assertIn("net assertion decrease", errors)
+
+    def test_secret_detection_in_added_code(self):
+        Path("apps/agent").mkdir(parents=True)
+        token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+        Path("apps/agent/config.py").write_text(f"TOKEN = '{token}'\n", encoding="utf-8")
+        leaked = self.commit("feat: add config")
+        self.assertIn("github_pat", "\n".join(check("feat/config", self.base, leaked)))
+
 
 if __name__ == "__main__":
     unittest.main()

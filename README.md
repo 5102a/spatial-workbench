@@ -20,4 +20,6 @@ python tools/check_docs.py
 | [packages/](packages/README.md) | 应用和工具可以复用的库与模块 |
 | [tools/](tools/README.md) | 开发、调试和仓库维护工具 |
 
+参与讨论请阅读[行为准则](CODE_OF_CONDUCT.md)。疑似漏洞请先看[安全报告指南](SECURITY.md)，不要公开复现细节。
+
 仓库采用 [MIT 许可证](LICENSE)。

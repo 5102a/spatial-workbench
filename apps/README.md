@@ -1,17 +1,19 @@
-# 应用
+# Apps
 
-每个面向用户的独立应用放在自己的子目录。这里还没有应用。开发辅助程序放在[工具目录](../tools/README.md)，可复用逻辑放在[共享库目录](../packages/README.md)。
+English · [简体中文](README.zh-CN.md)
 
-## 有了应用后如何验证
+There are no apps here yet. Give each user-facing app its own directory. Put development utilities in [tools](../tools/README.md) and reusable code in [packages](../packages/README.md).
 
-在应用自己的 README 中列出入口、所需权限及用途、环境和可重复的操作步骤。按实际形态选择验证，几种形态可以同时适用。
+## What to verify when an app exists
 
-| 何时适用 | 记录什么 |
+In the app's README, describe how to start it, what environment it needs, which permissions it requests and why, and how to reproduce the results. Use every row that applies.
+
+| When | What to verify and record |
 | --- | --- |
-| 有了可运行代码 | 在干净检出中按说明运行，用合成输入走通主要操作。需要编译或打包时，记录工具链、构建命令和产物位置。 |
-| 依赖浏览器、运行时或系统版本 | 列出目标环境与实测组合，在每个组合记录版本、操作、预期、结果和未测项。 |
-| 依赖空间交互、传感器或设备权限 | 补充设备型号、系统与运行时版本，在真机验证输入、权限拒绝和中断恢复。模拟器结果单列。 |
-| 交付可安装包 | 记录包标识和版本。渠道要求签名时核对签名来源与最终包。验证全新安装、启动、权限和卸载后的数据残留。 |
-| 保存数据或设置 | 从空环境写入合成样例。在隔离副本中模拟写入中断或文件损坏，验证重启后能识别错误、恢复有效数据，并逐项核对内容。 |
+| The app runs | Start from a clean checkout and exercise the main workflow with synthetic inputs. If a build or packaging step is needed, record the toolchain, commands, and output location. |
+| Behavior depends on a browser, runtime, or OS | List target and tested combinations separately. For each, record versions, steps, expected and actual results, and any gaps. |
+| The app uses spatial input, sensors, or device permissions | Record the device model, OS, and runtime. Test input, denied permissions, and recovery after interruptions on real hardware. Report simulator results separately. |
+| An installable package is available | Record the package ID and version. If the distribution channel requires signing, verify the signing identity and final package. Test a clean install, launch, permissions, and what remains after uninstalling. |
+| The app stores data or settings | Start with synthetic data in a clean environment. Interrupt a write or damage a file in an isolated copy. After a restart, verify error detection and compare the recovered data with the original. |
 
-目前没有可运行的应用、安装包或应用数据，真机、签名、安装卸载和应用数据恢复均不适用。请勿从项目名称推断设备支持。
+There is no runnable app, package, or app data to test yet. Hardware, signing, installation, removal, and data recovery checks do not apply. The project name alone does not imply device support.

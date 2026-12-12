@@ -13,18 +13,19 @@
 
 在干净的仓库根目录用 Python 3.12 或更高版本运行 `python tools/check_docs.py`，确认起点通过。如果只有 `python3` 命令，相应替换 `python`。
 
-1. 打开 [apps/README.md](apps/README.md)，在末尾另起一段加入下面这行。示例中的色卡应用是虚构的。
+1. 打开 [apps/README.zh-CN.md](apps/README.zh-CN.md)，在末尾另起一段加入下面这行。示例中的色卡应用是虚构的。
 2. 再运行一次检查，应显示 `OK: layout and local Markdown paths`。
 3. 试着把新增链接中的 `packages` 改成 `Packages`。检查应返回 1，指出文件、行号和错误路径。在大小写不敏感的系统上也应如此。
 4. 改回小写并复查。只想练习时，删掉自己添加的段落和空行，用 `git diff` 确认恢复原状。无需提交练习内容。
 
 ```md
-例如，色卡应用可放在这里，多个程序共用的颜色转换函数可放入[共享库](../packages/README.md)。
+例如，色卡应用可放在这里，多个程序共用的颜色转换函数可放入[共享库](../packages/README.zh-CN.md)。
 ```
 
 ## 写文档或工具
 
-- [应用](apps/README.md)放用户直接运行的程序，[共享库](packages/README.md)放可复用模块，[工具](tools/README.md)放开发和维护脚本。用 UTF-8 写文档，从当前文件所在目录写相对链接，逐级匹配大小写。新增目标文件也要提交。
+- 修改 README 时，在同一个 PR 中同步更新同目录的英文版 `README.md` 和简体中文版 `README.zh-CN.md`，核对语言切换、命令和限制说明。
+- [应用](apps/README.zh-CN.md)放用户直接运行的程序，[共享库](packages/README.zh-CN.md)放可复用模块，[工具](tools/README.zh-CN.md)放开发和维护脚本。用 UTF-8 写文档，从当前文件所在目录写相对链接，逐级匹配大小写。新增目标文件也要提交。
 - 小工具优先用 Python 标准库。模块和函数用 `snake_case`，常量用大写下划线。参照 [check_docs.py](tools/check_docs.py)，让 `check(root)` 只读并返回问题列表，由命令行入口输出结果，成功退出 0，发现问题或读取失败退出 1。
 - 改动检查规则时，在 [test_check_docs.py](tools/test_check_docs.py) 补一个应通过和一个应拒绝的样例。用 `TemporaryDirectory` 隔离合成数据，确保失败也会清理。涉及损坏或中断时，验证原输入未被改写，恢复后核对内容并重跑。不要用真实账号、设备标识或令牌做测试，也不要提交缓存、生成物或私人数据。
 

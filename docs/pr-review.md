@@ -12,7 +12,7 @@ GitHub Actions publishes one summary. Two reviewers independently read the visib
 
 The checks are static. A pending result requires a maintainer to investigate. Comments do not count as votes.
 
-Each of the two roles reports one different issue on the same line. The summary counts two issues in one discussion.
+For example, each of the two reviewers reports a different issue on the same line. The summary counts two issues, and both appear in one inline discussion.
 
 ### Adjust the roles
 
@@ -32,7 +32,7 @@ GitHub Actions 发布一份汇总。两名评审各自阅读可见差异，每�
 
 以上均为静态检查。结果待定时，由维护者补充核查。评论不计作投票。
 
-例如，两名评审分别指出同一行的一个不同问题。汇总列出两个问题，它们共用一条行内讨论。
+例如，两名评审在同一行各指出一个不同的问题。汇总计作两项，两个问题显示在同一条行内讨论中。
 
 ### 调整角色
 

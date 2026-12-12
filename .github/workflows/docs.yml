@@ -19,3 +19,20 @@ jobs:
         run: python3 tools/check_docs.py
       - name: Test valid and invalid documentation
         run: python3 -B tools/test_check_docs.py
+
+  conventions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check PR metadata and Git objects using the base revision
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git show "$BASE_SHA:tools/check_conventions.py" > "$RUNNER_TEMP/check_conventions.py"
+          python3 -I "$RUNNER_TEMP/check_conventions.py" --pr
+      - name: Test the proposed checker in temporary Git repositories
+        run: python3 -B tools/test_check_conventions.py

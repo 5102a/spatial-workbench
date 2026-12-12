@@ -18,12 +18,12 @@ class NamesTest(unittest.TestCase):
         for name in ("", "main", "fix", "fix/", "fix/123", "fix/1-2", "fix/A", "fix/中文",
                      "fix/a_b", "fix/a b", "fix/a/b", "fix//x", "fix/-a", "fix/a-",
                      "fix/a--b", "fix／a", "unknown/a", "bot/docs/x", "origin/fix/x",
-                     "refs/heads/fix/x", "fix/a\n"):
+                     "refs/heads/fix/x", "fix/topic\u00a0", "fix/a\n"):
             with self.subTest(name=name):
                 self.assertFalse(valid_branch(name))
 
     def test_commit_title(self):
-        for title in ("fix: resolve links", "docs(apps): 更新说明", "feat!: new API",
+        for title in ("fix: #123", "fix: resolve links", "docs(apps): 更新说明", "feat!: new API",
                       "test(docs)!: cover cases", "ci: run tests"):
             self.assertTrue(valid_title(title), title)
         for title in ("", "unknown: x", "Fix: x", "fix(): x", "fix( ): x", "fix(: x",
@@ -96,6 +96,14 @@ class RepositoryTest(unittest.TestCase):
         good = self.commit("docs(contributing): update guide")
         self.assertEqual(check("docs/guide", second, good), [])
 
+    def test_raw_first_line(self):
+        for message in ("fix: \nbody", "fix: title\u00a0", "fix: \u00a0"):
+            with self.subTest(message=message):
+                git("commit", "-q", "--allow-empty", "--cleanup=verbatim", "-m", message)
+                head = git("rev-parse", "HEAD").strip()
+                self.assertTrue(check("fix/title", self.base, head))
+                self.base = head
+
     def test_multiple_commits_and_diverged_base(self):
         bad = self.commit("not conventional")
         head = self.commit("fix: second change")
@@ -114,6 +122,36 @@ class RepositoryTest(unittest.TestCase):
         head = self.commit("feat: example")
         self.assertEqual(check("feat/example", self.base, head), [])
 
+
+    def test_checker_removal_and_rename(self):
+        Path("tools").mkdir()
+        tool = Path("tools/check_sample.py")
+        test = Path("tools/test_check_sample.py")
+        tool.touch()
+        test.touch()
+        start = self.commit("feat: add checker")
+        tool.unlink()
+        removed = self.commit("fix: remove checker")
+        self.assertTrue(check("fix/remove", start, removed))
+        test.unlink()
+        both = self.commit("test: remove obsolete test")
+        self.assertEqual(check("fix/remove", start, both), [])
+
+        tool.touch()
+        test.touch()
+        again = self.commit("feat: restore checker")
+        tool.rename("tools/check_other.py")
+        renamed = self.commit("fix: rename checker")
+        self.assertTrue(check("fix/rename", again, renamed))
+        test.rename("tools/test_check_other.py")
+        end = self.commit("test: rename test")
+        self.assertEqual(check("fix/rename", again, end), [])
+
+    def test_nested_helpers_are_not_checkers(self):
+        folder = Path("tools/check_helpers")
+        folder.mkdir(parents=True)
+        (folder / "util.py").touch()
+        self.assertEqual(check("feat/helper", self.base, self.commit("feat: helper")), [])
 
     def test_changed_files(self):
         Path("tools").mkdir()

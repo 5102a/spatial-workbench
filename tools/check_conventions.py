@@ -11,7 +11,7 @@ import sys
 
 TYPES = r"(?:feat|fix|docs|test|ci)"
 BRANCH = re.compile(TYPES + r"/([a-z0-9]+(?:-[a-z0-9]+)*)")
-TITLE = re.compile(TYPES + r"(?:\([^\s()]+(?: [^\s()]+)*\))?!?: \S[^\r\n]*")
+TITLE = re.compile(TYPES + r"(?:\([^\s()]+(?: [^\s()]+)*\))?!?: \S(?:[^\r\n]*\S)?")
 SNAKE = re.compile(r"_*[a-z][a-z0-9]*(?:_[a-z0-9]+)*_?")
 CONSTANT = re.compile(r"_*[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*")
 PREFIXES = {".github/workflows": "ci", "CONTRIBUTING.md": "docs(contributing)"}
@@ -20,6 +20,7 @@ PREFIXES = {".github/workflows": "ci", "CONTRIBUTING.md": "docs(contributing)"}
 def git(*args):
     result = subprocess.run(
         ["git", "--no-replace-objects", *args], capture_output=True,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if result.returncode:
@@ -81,14 +82,14 @@ def file_errors(base, head):
             peer = str(path.with_name(other))
             if peer not in changed or (peer in present) != (name in present):
                 yield f"Update both README versions: {peer!r}"
+        if path.parent == PurePosixPath("tools") and path.match("check_*.py"):
+            test = str(path.with_name("test_" + path.name))
+            if test not in changed or (test in present) != (name in present):
+                yield f"Update the matching tests: {test!r}"
         if name not in present:
             continue
         if "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
             yield f"{name!r}: remove Python cache files"
-        if name.startswith("tools/check_") and path.suffix == ".py":
-            test = str(path.with_name("test_" + path.name))
-            if test not in changed or test not in present:
-                yield f"Update the matching tests: {test!r}"
         if path.suffix == ".py":
             yield from python_errors(path, git("show", f"{head}:{name}"))
 

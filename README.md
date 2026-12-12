@@ -1,25 +1,31 @@
 # Spatial Workbench
 
-面向 Pico Space Pro 的**非官方、实验性**开源多包仓库。目前只有目录说明和文档检查工具，没有可安装的应用、已发布的库或经过验证的设备兼容清单。
+English · [简体中文](README.zh-CN.md)
 
-## 第一次贡献
+Spatial Workbench is an **unofficial, experimental** open-source monorepo for Pico Space Pro. It currently contains documentation and a tool for checking it. There are no installable apps or published libraries. Device compatibility is unverified.
 
-想先做个小改动？选一份目录说明，补一个能帮助读者判断代码归属的例子。按[贡献指南](CONTRIBUTING.md)在本地演练，再决定是否提交。
+## Check your first change
 
-在仓库根目录使用 Python 3.12 或更高版本运行以下命令。只用标准库，无需联网、账号或设备。
+From the repository root, run the following command with Python 3.12 or later. Use `python3` if needed. The check is read-only and uses only the standard library. You don't need a network connection, an account, or a device.
 
 ```sh
 python tools/check_docs.py
 ```
 
-看到 `OK: layout and local Markdown paths` 表示必需文件和本地链接路径通过检查。[工具说明](tools/README.md)列出了检查范围、排错办法和测试命令。
+`OK: layout and local Markdown paths` means the required files and local link paths passed. See [Tools](tools/README.md) for troubleshooting, tests, and what the checker skips.
 
-| 路径 | 放什么 |
+| Directory | What belongs here |
 | --- | --- |
-| [apps/](apps/README.md) | 用户直接运行的应用 |
-| [packages/](packages/README.md) | 应用和工具可以复用的库与模块 |
-| [tools/](tools/README.md) | 开发、调试和仓库维护工具 |
+| [apps/](apps/README.md) | Apps people run directly |
+| [packages/](packages/README.md) | Libraries and modules shared by apps and tools |
+| [tools/](tools/README.md) | Development, debugging, and maintenance tools |
 
-参与讨论请阅读[行为准则](CODE_OF_CONDUCT.md)。疑似漏洞请先看[安全报告指南](SECURITY.md)，不要公开复现细节。
+For a small first contribution, add an example that clarifies where code belongs. For instance, a fictional color palette app belongs in `apps/`, while a color converter shared by several programs belongs in `packages/`. Update both README versions together. Run the check again and then `python -B tools/test_check_docs.py`. Open a focused pull request against `main` and describe what you tested. The [contributing guide (Chinese)](CONTRIBUTING.md) includes a practice exercise.
 
-仓库采用 [MIT 许可证](LICENSE)。
+## Questions and security
+
+Use GitHub Issues for ordinary questions. Remove personal data and credentials from examples and logs. Please follow the [code of conduct (Chinese)](CODE_OF_CONDUCT.md).
+
+**Keep suspected vulnerabilities private.** Check the repository's Security tab for “Report a vulnerability”. If that option is missing, there is no confirmed private channel here. You can ask in Issues how to contact a maintainer privately, without disclosing any details. See [security reporting (Chinese)](SECURITY.md).
+
+[MIT License](LICENSE)

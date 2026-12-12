@@ -1,7 +1,9 @@
-# 共享库
+# Shared libraries
 
-这里存放可由[应用](../apps/README.md)或[工具](../tools/README.md)复用的库和模块。仅有一个使用方的内部实现可以先留在原处。当前没有已发布的库。
+English · [简体中文](README.zh-CN.md)
 
-在每个库的子目录说明用途、公开接口、依赖和适用的运行时。给一个最小调用示例，写出合成输入、预期输出和错误示例。例如，假设有一个颜色转换库，可以说明纯红色如何转换，以及越界输入如何处理。
+Use this directory for libraries and modules shared by [apps](../apps/README.md) and [tools](../tools/README.md). Code used in only one place can stay with its caller. No libraries have been published yet.
 
-有了实现后，从使用方运行示例和相关测试。需要构建或分发时，再从干净环境构建并用实际产物验证导入。对照当前公开接口，检查首次调用的返回值、无效输入的错误行为，以及出错后再次调用的结果。
+In each library's directory, document its purpose, public API, dependencies, and supported runtimes. Give a minimal example with synthetic input, the expected output, and an error case. For example, a color conversion library could show how it converts pure red and handles an out-of-range value.
+
+Once the library exists, run the example and tests from a consumer's perspective. If a build or distribution step is needed, build in a clean environment and import the resulting artifact. Check the first call's return value, the error for invalid input, and the next call after an error against the documented API.

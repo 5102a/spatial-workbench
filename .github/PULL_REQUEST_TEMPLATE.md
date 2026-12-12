@@ -10,6 +10,8 @@
 
 - `python tools/check_docs.py`
 - `python -B tools/test_check_docs.py`
+- `python -I tools/check_conventions.py`（完整克隆，已同步 `origin/main`）
+- `python -B tools/test_check_conventions.py`
 
 ## 风险与恢复
 

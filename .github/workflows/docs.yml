@@ -21,7 +21,7 @@ jobs:
         run: python3 -B tools/test_check_docs.py
 
       - name: Test PR reviewer offline
-        run: python3 -I -B -m unittest discover -s .github/scripts -p test_pr_agent_review.py
+        run: python3 -I -B -m unittest discover -s .github/scripts -p "test_pr_agent_*.py"
 
   conventions:
     runs-on: ubuntu-24.04

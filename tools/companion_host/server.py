@@ -30,10 +30,10 @@ from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 try:
     from PIL import Image, ImageDraw, ImageGrab
-except ImportError:  # pragma: no cover - fallback when Pillow is absent
-    Image = None  # type: ignore[assignment]
-    ImageDraw = None  # type: ignore[assignment]
-    ImageGrab = None  # type: ignore[assignment]
+except ImportError:
+    HAS_PILLOW = False
+else:
+    HAS_PILLOW = True
 
 
 MINIMAL_JPEG = bytes.fromhex(
@@ -100,9 +100,9 @@ class CompanionState:
             return {"ok": True, "ack": wire, "count": self.input_count, "mode": self.input_mode}
 
     def _inject_native_input(self, payload: dict[str, Any]) -> None:
-        if os.name != "nt":
+        if sys.platform != "win32":
             return
-        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        user32 = ctypes.windll.user32
         if payload.get("type") == "pointer":
             width = user32.GetSystemMetrics(0)
             height = user32.GetSystemMetrics(1)
@@ -173,10 +173,10 @@ class CompanionState:
             pending = sum(1 for a in self.agents if a["status"] == "AWAITING_APPROVAL")
             mode = self.frame_mode
 
-        if Image is None or ImageDraw is None:
+        if not HAS_PILLOW:
             return MINIMAL_JPEG
 
-        if mode == "desktop" and ImageGrab is not None:
+        if mode == "desktop":
             try:
                 img = ImageGrab.grab().convert("RGB")
                 img.thumbnail((960, 540))

@@ -3,6 +3,7 @@ package com.spatialworkbench.agentworkbench
 import com.spatialworkbench.agentworkbench.i18n.AppLanguage
 import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
 import com.spatialworkbench.agentworkbench.i18n.WorkbenchLocalizer
+import com.spatialworkbench.agentworkbench.input.InputSourceModality
 import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
@@ -105,6 +106,31 @@ class WorkbenchStringsTest {
             zh.containerLabel("${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-2"),
             en.containerLabel("${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-2"),
         )
+    }
+
+    @Test
+    fun languageChangeTranslatesOnlyThePromptHeaderAndKeepsInputIntact() {
+        val prompt = "Coder | HARDWARE_KEYBOARD] 你好\n[Approve] Coder authorized to run."
+        val draft = WorkspaceState.initial().copy(activeAgentId = "coder", promptDraft = prompt)
+        val chinese = WorkspaceReducer.reduce(draft, WorkspaceAction.SetLanguage(AppLanguage.ZH_CN))
+        assertEquals(prompt, chinese.promptDraft)
+        val sent = WorkspaceReducer.reduce(chinese, WorkspaceAction.SubmitPrompt(InputSourceModality.HARDWARE_KEYBOARD))
+        val entry = sent.conversationLog.last()
+        assertEquals("[你 -> 开发助手 | 实体键盘] $prompt", WorkbenchLocalizer.zhCn.localizeLogEntry(entry))
+        val english = WorkspaceReducer.reduce(sent, WorkspaceAction.CycleLanguage("zh"))
+        assertEquals(sent.conversationLog, english.conversationLog)
+        assertEquals("[You -> Coder | HARDWARE_KEYBOARD] $prompt", WorkbenchLocalizer.enUs.localizeLogEntry(entry))
+    }
+
+    @Test
+    fun inputControlEventsUseLocalizedLabels() {
+        val zh = WorkbenchLocalizer.zhCn
+        val state = WorkspaceState.initial()
+        val click = WorkspaceReducer.reduce(state, WorkspaceAction.SetPointerButton(PointerButton.SECONDARY))
+        assertEquals("点击模式：右键", zh.localizeLastEvent(click.lastEvent))
+        assertEquals("粘滞修饰键：无", zh.localizeLastEvent("Sticky modifiers: none"))
+        assertEquals("粘滞修饰键：CTRL+ALT", zh.localizeLastEvent("Sticky modifiers: CTRL+ALT"))
+        assertEquals("PTR CLICK PRIMARY", zh.localizeLastEvent("PTR CLICK PRIMARY"))
     }
 
     @Test

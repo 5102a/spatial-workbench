@@ -5,8 +5,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -92,6 +95,7 @@ fun HomePage() {
     val coroutineScope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
 
+    var preferencesRestored by remember { mutableStateOf(false) }
     // Restore persisted preferences, 360° environment packs, custom layout, & MR anchors on launch.
     LaunchedEffect(Unit) {
         val restored = WorkspacePrefsStore.load(context)
@@ -111,21 +115,24 @@ fun HomePage() {
         SpatialWorkspaceStore.dispatch(
             WorkspaceAction.RestoreMrAnchors(restored.mrAnchors, hardwareAvailable = false),
         )
+        preferencesRestored = true
     }
 
     // Persist preferences whenever user updates language, 360° env pack, custom layout, or MR anchors.
-    LaunchedEffect(
-        state.language,
-        state.backdropTheme,
-        state.activeEnvironmentPackId,
-        state.environmentPacks,
-        state.customLayout,
-        state.activePreset,
-        state.cinemaState.theaterDimming,
-        state.cinemaState.audioDuckingEnabled,
-        state.mrAnchors.bindings,
-    ) {
-        WorkspacePrefsStore.save(context, state)
+    if (preferencesRestored) {
+        LaunchedEffect(
+            state.language,
+            state.backdropTheme,
+            state.activeEnvironmentPackId,
+            state.environmentPacks,
+            state.customLayout,
+            state.activePreset,
+            state.cinemaState.theaterDimming,
+            state.cinemaState.audioDuckingEnabled,
+            state.mrAnchors.bindings,
+        ) {
+            WorkspacePrefsStore.save(context, state)
+        }
     }
 
     // Live Agent Bus sync loop when connected to Companion Host (P3).
@@ -323,6 +330,21 @@ fun HomePage() {
 }
 
 @Composable
+private fun HeaderActions(content: @Composable (Modifier) -> Unit) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        // Bound each action before the scrolling row gives its children unbounded width.
+        val buttonModifier = Modifier.widthIn(max = maxWidth)
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            content(buttonModifier)
+        }
+    }
+}
+
+@Composable
 private fun HeaderBar(
     state: WorkspaceState,
     strings: WorkbenchStrings,
@@ -347,13 +369,10 @@ private fun HeaderBar(
         }
 
         // Row 1: Pluggable Spatial Modules (Cinema, Stream, Visual Dashboard, 3D Volume, DevTools)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        HeaderActions { buttonModifier ->
             val hasCinema = WorkspaceContainerId.CINEMA_PLAYER_PLANAR in state.openWindowIds
             Button(
+                modifier = buttonModifier,
                 onClick = {
                     dispatch(
                         if (hasCinema) {
@@ -372,6 +391,7 @@ private fun HeaderBar(
 
             val hasAuxLog = WorkspaceContainerId.AUX_LOG_PLANAR in state.openWindowIds
             Button(
+                modifier = buttonModifier,
                 onClick = {
                     dispatch(
                         if (hasAuxLog) {
@@ -390,6 +410,7 @@ private fun HeaderBar(
 
             val hasDashboard = WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR in state.openWindowIds
             Button(
+                modifier = buttonModifier,
                 onClick = {
                     dispatch(
                         if (hasDashboard) {
@@ -408,6 +429,7 @@ private fun HeaderBar(
 
             val hasVolume = WorkspaceContainerId.ASSET_PREVIEW_VOLUMETRIC in state.openWindowIds
             Button(
+                modifier = buttonModifier,
                 onClick = {
                     dispatch(
                         if (hasVolume) {
@@ -426,6 +448,7 @@ private fun HeaderBar(
 
             val hasDevTools = WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR in state.openWindowIds
             Button(
+                modifier = buttonModifier,
                 onClick = {
                     dispatch(
                         if (hasDevTools) {
@@ -442,18 +465,15 @@ private fun HeaderBar(
                 Text(if (hasDevTools) strings.closeDevToolsWindow else strings.openDevToolsWindow)
             }
 
-            Button(onClick = onToggleCompanion) {
+            Button(modifier = buttonModifier, onClick = onToggleCompanion) {
                 Text(if (state.companionState.connected) strings.disconnectHostButton else strings.connectHostButton)
             }
         }
 
         // Row 2: Spatial Stage, Theme, Virtual Keybar, and Bilingual Switcher
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        HeaderActions { buttonModifier ->
             Button(
+                modifier = buttonModifier,
                 onClick = {
                     dispatch(
                         if (state.activeStageMode == StageImmersionMode.MIXED) {
@@ -468,6 +488,7 @@ private fun HeaderBar(
             }
 
             Button(
+                modifier = buttonModifier,
                 onClick = {
                     dispatch(
                         if (state.activeStageMode == StageImmersionMode.FULL) {
@@ -481,19 +502,19 @@ private fun HeaderBar(
                 Text(if (state.activeStageMode == StageImmersionMode.FULL) strings.exitVrSpace else strings.enterVrSpace)
             }
 
-            Button(onClick = { dispatch(WorkspaceAction.CycleEnvironmentPack) }) {
+            Button(modifier = buttonModifier, onClick = { dispatch(WorkspaceAction.CycleEnvironmentPack) }) {
                 Text(strings.environmentPackName(state.activeEnvironmentPack))
             }
 
-            Button(onClick = { dispatch(WorkspaceAction.CycleLayoutProfile) }) {
+            Button(modifier = buttonModifier, onClick = { dispatch(WorkspaceAction.CycleLayoutProfile) }) {
                 Text(strings.layoutProfileName(state.customLayout.profile))
             }
 
-            Button(onClick = { dispatch(WorkspaceAction.ToggleVirtualKeybar) }) {
+            Button(modifier = buttonModifier, onClick = { dispatch(WorkspaceAction.ToggleVirtualKeybar) }) {
                 Text(if (state.virtualKeybarVisible) strings.hideKeys else strings.showKeys)
             }
 
-            Button(onClick = { dispatch(WorkspaceAction.CycleLanguage()) }) {
+            Button(modifier = buttonModifier, onClick = { dispatch(WorkspaceAction.CycleLanguage()) }) {
                 Text(strings.languageButtonLabel)
             }
         }

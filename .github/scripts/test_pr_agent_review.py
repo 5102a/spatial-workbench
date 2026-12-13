@@ -1229,6 +1229,141 @@ class ReviewTransport(unittest.TestCase):
         return review.request("private.invalid", "/v1/chat/completions", "test-token",
                               {"model": "demo"}, review_call=True)
 
+    def model_wire(self, payload):
+        self.wire([(200, None)])
+        response = self.connections[0].getresponse.return_value
+        response.length = 0
+        response.read.side_effect = lambda n: payload[:n]
+        return response
+
+    def envelope(self, content="{}", **extra):
+        message = dict(role="assistant", content=content, **extra)
+        return dict(model="demo", reasoning_effort="high",
+                    choices=[dict(finish_reason="stop", message=message)])
+
+    def test_large_envelope_keeps_small_decision(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        answer = self.envelope('{"fixed":[true]}', reasoning_content="never-log-this" * 10000)
+        answer["metadata"] = {"private": "do-not-print"}
+        raw = json.dumps(answer).encode().ljust(1_048_576)
+        for verify in (False, True):
+            response = self.model_wire(raw)
+            stdout, stderr = StringIO(), StringIO()
+            with patch.dict(os.environ, GITHUB_ACTIONS="true"), redirect_stdout(stdout), redirect_stderr(stderr):
+                result = (review.request("private.invalid", "/v1/chat/completions", "test-token",
+                                         {"model": "demo"}, model_timeout=110) if verify else self.call())
+                self.assertEqual(review.model_json(result, ("demo",), "high"), {"fixed": [True]})
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertEqual(stderr.getvalue(), "PR_REVIEW_TRANSPORT category=large_envelope "
+                             "read_bytes=1048576 content_bytes=16\n" if not verify else "")
+            response.read.assert_called_once_with(1_048_577)
+            self.sleep.assert_not_called()
+            self.connections[0].close.assert_called_once()
+
+    def test_utf8_limit_before_trim(self):
+        exact = '{"label":"' + "字" * 42662 + '"}  '
+        self.assertEqual(len(exact.encode()), 128000)
+        self.model_wire(json.dumps(self.envelope(exact)).encode())
+        self.assertEqual(review.model_json(self.call(), ("demo",), "high"), {"label": "字" * 42662})
+        for content in (exact + " ", " " * 127999 + "{}"):
+            self.model_wire(json.dumps(self.envelope(content)).encode())
+            with self.assertRaisesRegex(review.Pending, "^response_too_large$"):
+                self.call()
+            with self.assertRaisesRegex(review.Pending, "^response_too_large$"):
+                review.model_json(self.envelope(content), ("demo",), "high")
+            self.connect.assert_called_once()
+            self.sleep.assert_not_called()
+
+    def test_independent_wire_limits(self):
+        for model, limit in ((True, 1_048_576), (False, 2_000_000)):
+            response = self.model_wire(b"{}".ljust(limit + 400))
+            with self.assertRaisesRegex(review.Pending, "^response_too_large$"):
+                self.call() if model else review.request("api.github.com", "/repos/example", "test-token")
+            response.read.assert_called_once_with(limit + 1)
+            self.connect.assert_called_once()
+            self.connections[0].close.assert_called_once()
+            self.sleep.assert_not_called()
+        self.model_wire(b"{}".ljust(2_000_000))
+        self.assertEqual(review.request("api.github.com", "/repos/example", "test-token"), {})
+
+    def test_large_envelope_preserves_review_checks(self):
+        decision = dict(status="clean", confidence="high", reviewed=[1], findings=[])
+
+        def validate(answer):
+            payload = json.dumps(answer).encode().ljust(180000)
+            self.model_wire(payload)
+            return review.validate(self.call(), {"a.txt": {1}}, ("demo",), "high", [])
+
+        valid = self.envelope(json.dumps(decision), reasoning_content="ignored" * 20000)
+        self.assertEqual(validate(valid), [])
+        choice, = valid["choices"]
+        failures = [
+            dict(valid, model="wrong"), dict(valid, reasoning_effort="low"),
+            dict(valid, choices=[choice, choice]), dict(valid, choices=[]),
+            dict(valid, choices=[dict(choice, finish_reason="length")]),
+            dict(valid, choices=[dict(choice, finish_reason=None)]),
+            self.envelope("invalid", reasoning_content=json.dumps(decision)),
+            self.envelope(json.dumps(dict(decision, confidence="low"))),
+            self.envelope(json.dumps(dict(decision, status="pending"))),
+            self.envelope(json.dumps(dict(decision, reviewed=[]))),
+            self.envelope(json.dumps(decision), refusal="declined"),
+            self.envelope(json.dumps(decision), function_call={"name": "unexpected"}),
+            self.envelope(json.dumps(decision), tool_calls=[{"name": "unexpected"}]),
+        ]
+        for i, invalid in enumerate(failures):
+            with self.subTest(i=i), self.assertRaises(review.Pending):
+                validate(invalid)
+
+    def test_reject_invalid_envelopes(self):
+        valid = json.dumps(self.envelope()).encode()
+        for payload, remaining in (
+            (valid, 1), (valid + b"{}", 0), (valid + b"\xff", 0),
+            (b'{"model":"other",' + valid[1:], 0), (b'{"extra":NaN,' + valid[1:], 0),
+            (b'{"extra":Infinity,' + valid[1:], 0),
+        ):
+            with self.subTest(size=len(payload), remaining=remaining):
+                self.model_wire(payload.ljust(180000)).length = remaining
+                with self.assertRaises(review.Pending):
+                    self.call()
+                self.connect.assert_called_once()
+                self.sleep.assert_not_called()
+
+    def test_safe_size_diagnostics(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        cases = [
+            (b"never-log-this".ljust(1_048_577), "envelope_limit", 0),
+            (json.dumps(self.envelope("secret" + " " * 128000)).encode(), "content_limit", 128006),
+            (b"never-log-this", "invalid_envelope", 0),
+        ]
+        for raw, category, length in cases:
+            for actions, primary in (("false", True), ("true", True), ("true", False)):
+                self.model_wire(raw)
+                stdout, stderr = StringIO(), StringIO()
+                with patch.dict(os.environ, GITHUB_ACTIONS=actions), redirect_stdout(stdout), redirect_stderr(stderr):
+                    with self.assertRaises(review.Pending):
+                        review.request("private.invalid", "/v1/chat/completions", "test-token",
+                                       {"model": "demo"}, review_call=primary)
+                self.assertEqual(stdout.getvalue(), "")
+                expected = (f"PR_REVIEW_TRANSPORT category={category} read_bytes={len(raw)} "
+                            f"content_bytes={length}\n")
+                self.assertEqual(stderr.getvalue(), expected if actions == "true" and primary else "")
+
+    def test_invalid_numbers_and_unicode(self):
+        decision = json.dumps(self.envelope()).encode()
+        for token in (b"1e9999", b"-1e9999", b'"\\ud800"', b'"\\udfff"', b"[" * 1600 + b"]" * 1600):
+            with self.subTest(length=len(token)):
+                self.model_wire(b'{"extra":' + token + b',' + decision[1:])
+                with self.assertRaises(review.Pending):
+                    self.call()
+                body = '{"value":' + token.decode("ascii") + '}'
+                with self.assertRaises(review.Pending):
+                    review.model_json(self.envelope(body), ("demo",), "high")
+        valid = '{"value":[1.25e3,"\\ud83d\\udc4d"]}'
+        self.assertEqual(review.model_json(self.envelope(valid), ("demo",), "high"),
+                         {"value": [1250, "👍"]})
+
     def test_retry_once_only_for_explicit_rate_limit(self):
         for header in (None, "0", "3", "8"):
             with self.subTest(header=header):

@@ -988,11 +988,15 @@ class Publication(unittest.TestCase):
             ("model_rate_limited", "限流"), ("model_service_error", "服务暂时不可用"),
             ("model_bad_request", "请求格式"), ("model_access_denied", "访问被拒绝"),
             ("model_http", "模型服务请求失败"),
+            ("response_too_large", "响应超过字节限制"), ("model_mismatch", "模型或推理配置不符"),
+            ("invalid_choices", "响应缺少唯一有效的候选结果"),
         )):
             s = dict(report(run=77+i, status="pending"), reason=reason)
             self.publish(s)
             body = self.rows["summary"][0]["body"]
             self.assertIn(message, body)
+            self.assertIn("请核对上述原因", body)
+            self.assertLess(body.index(message), body.index("请核对上述原因"))
             self.assertNotIn(reason, body)
         self.assertFalse(self.rows["inline"])
 

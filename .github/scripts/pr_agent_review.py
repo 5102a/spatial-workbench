@@ -4,6 +4,7 @@ import base64
 from hashlib import sha1
 from http.client import HTTPSConnection
 import json
+import math
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -65,6 +66,78 @@ def role_profiles(repo):
     return roles
 
 
+MODEL_ENVELOPE_BYTES = 1_048_576
+MODEL_CONTENT_BYTES = 128_000
+
+
+def parse_model_json(text):
+    """Reject invalid Unicode, non-finite values and excessive nesting anywhere."""
+    def check_value(value, depth=0):
+        if depth > 64:
+            raise ValueError("excessive nesting")
+        if isinstance(value, str):
+            value.encode("utf-8")
+        elif type(value) is float and not math.isfinite(value):
+            raise ValueError("invalid JSON number")
+        elif isinstance(value, dict):
+            for key, child in value.items():
+                key.encode("utf-8")
+                check_value(child, depth + 1)
+        elif isinstance(value, list):
+            for child in value:
+                check_value(child, depth + 1)
+
+    result = json.loads(text, object_pairs_hook=unique)
+    check_value(result)
+    return result
+
+
+def model_content_size(content):
+    try:
+        return len(content.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise Pending("model_transport_json") from None
+
+
+def model_envelope(response, review_call, content_limit):
+    """Read one bounded provider envelope. Never log provider fields or content."""
+    raw = response.read(MODEL_ENVELOPE_BYTES + 1)
+    size = len(raw)
+
+    def record(category, content_bytes=0):
+        # The separate verification CLI requires its fixed warning to be the first line.
+        if review_call and ENV.get("GITHUB_ACTIONS") == "true":
+            print(f"PR_REVIEW_TRANSPORT category={category} read_bytes={size} content_bytes={content_bytes}",
+                  file=sys.stderr, flush=True)
+
+    if size > MODEL_ENVELOPE_BYTES:
+        record("envelope_limit")
+        raise Pending("response_too_large")
+    remaining = getattr(response, "length", None)
+    if type(remaining) is int and remaining > 0:
+        record("incomplete_envelope")
+        raise Pending("incomplete_response")
+    try:
+        answer = parse_model_json(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        record("invalid_envelope")
+        raise Pending("model_transport_json") from None
+    if size > content_limit:
+        choices = answer.get("choices") if isinstance(answer, dict) else None
+        choice = choices[0] if isinstance(choices, list) and len(choices) == 1 else None
+        message = choice.get("message") if isinstance(choice, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str):
+            record("invalid_envelope")
+            raise Pending("invalid_choices")
+        length = model_content_size(content)
+        if length > content_limit:
+            record("content_limit", length)
+            raise Pending("response_too_large")
+        record("large_envelope", length)
+    return answer
+
+
 def request(host, path, token, data=None, *, review_call=False, model_timeout=60, deadline=None):
     # Direct TLS without environment proxies or redirects. Only review POSTs may retry a 429.
     if review_call:
@@ -86,6 +159,8 @@ def request(host, path, token, data=None, *, review_call=False, model_timeout=60
             response = conn.getresponse()
             status = response.status
             if status == 200:
+                if data:
+                    return model_envelope(response, review_call, limit)
                 payload = response.read(limit + 1)
                 require(len(payload) <= limit, "response_too_large")
                 return json.loads(payload.decode("utf-8"), object_pairs_hook=unique)
@@ -428,13 +503,15 @@ def model_json(answer, expected, effort, budget=3000):
     require("content" in message, "missing_content")
     content = message.get("content")
     require(isinstance(content, str) and content.strip(), "empty_model_json")
+    # Count the raw UTF-8 decision before trimming whitespace or removing a code fence.
+    require(model_content_size(content) <= MODEL_CONTENT_BYTES, "response_too_large")
     content = content.strip()
     # One envelope is accepted. Never scan prose for an embedded object.
     fenced = re.fullmatch(r"`{3}(?:json)?\s*\n(.*)\n`{3}", content, re.S)
     try:
-        result = json.loads(fenced[1] if fenced else content, object_pairs_hook=unique)
-    except json.JSONDecodeError as exc:
-        raise Pending("invalid_model_json") from exc
+        result = parse_model_json(fenced[1] if fenced else content)
+    except (ValueError, RecursionError):
+        raise Pending("invalid_model_json") from None
     require(isinstance(result, dict), "invalid_schema")
     return result
 

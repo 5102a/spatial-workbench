@@ -8,11 +8,11 @@
 
 - [companion_host](companion_host/README.zh-CN.md) — 本地 PC 伴侣服务，提供实时 JPEG 画面串流、归一化输入事件接收与实时 Agent 总线联调。
 - `generate_panoramas.py` — 离线兜底的程序化 Pillow 脚本，用于生成 `2048×1024` 合成 360° 全景天空球（`python tools/generate_panoramas.py`）。
-- `build_spatial_assets.py` — 纯 Python 标准库 OpenUSD `.usdz` 前景道具生成器（`status_pedestal.usdz`、`atelier_desk.usdz`、`mr_desk_badge.usdz`），并支持用 Pillow 将 360° 全景图标准化为 `2048×1024` 与左右 ±180° 无缝羽化拼接（`python tools/build_spatial_assets.py`）。
+- `build_spatial_assets.py` — 纯 Python 标准库 OpenUSD `.usdz` 前景道具生成器（`status_pedestal.usdz`、`atelier_desk.usdz`、`mr_desk_badge.usdz`），并支持 `--fetch-polyhaven-cc0` 从 Poly Haven CC0 实拍等距全景母版（`lago_disola`、`rogland_clear_night`、`aft_lounge`、`shanghai_bund`）生成 `4096×2048` 无畸变 360° 全景图。
 
-## 离线复现内置 OpenUSD 道具与演示媒体
+## 离线复现内置 OpenUSD 道具与 4K CC0 全景
 
-运行 `python tools/build_spatial_assets.py --props-dir <临时目录>` 仅靠 Python 3.12+ 标准库即可逐字节复现 3 个 OpenUSD `.usdz` 前景道具。`apps/agent-workbench/app/src/main/assets/environments/` 下的 4 套高画质 `2048×1024` 360° 全景环境图由定制生成的等距全景经 `build_spatial_assets.py` 标准化与无缝接缝处理产出（`generate_panoramas.py` 保留作程序化离线兜底）。6 秒 `640×360` H.264 演示片（`demo_cinema.mp4`）可由 FFmpeg（`libx264` baseline + 220 Hz 测试音）复现。
+运行 `python tools/build_spatial_assets.py --props-dir <临时目录>` 仅靠 Python 3.12+ 标准库即可逐字节复现 3 个 OpenUSD `.usdz` 前景道具。`apps/agent-workbench/app/src/main/assets/environments/` 下的 4 套 `4096×2048` 实拍无畸变 360° 全景图源自 **Poly Haven** CC0 公有领域资产（`lago_disola`、`rogland_clear_night`、`aft_lounge`、`shanghai_bund`），可由 `python tools/build_spatial_assets.py --fetch-polyhaven-cc0` 一键生成（`generate_panoramas.py` 保留作程序化离线兜底）。6 秒 `640×360` H.264 演示片（`demo_cinema.mp4`）可由 FFmpeg（`libx264` baseline + 220 Hz 测试音）复现。
 
 ## 离线检查
 

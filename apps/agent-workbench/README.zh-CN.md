@@ -8,8 +8,8 @@
 
 首版默认以 **Shared Space 的 `Planar`（平面空间窗口）** 起步，便于与其他系统窗口并排协作并保证文字、日志与审批信息清晰可读。
 
-- **一站式空间工作与娱乐多容器混排（P1–P4）**：[Main.kt](app/src/main/java/com/spatialworkbench/agentworkbench/Main.kt) 同屏注册 7 类空间容器——AI Agent 主控台（[HomePage.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/HomePage.kt)）、多实例可自由缩放串流窗（[StreamSurfaceWindow.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/StreamSurfaceWindow.kt)）、支持影院调光与 AI 提示音避让的观影厅（[CinemaPlayerWindow.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/CinemaPlayerWindow.kt)）、多实例可视化应用面板与空间 WebView（[VisualDashboardWindow.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/VisualDashboardWindow.kt)）、内置底层空间调试台与 MR 锚点注册表（[DevToolsWindow.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/DevToolsWindow.kt)）、3D 体积窗（[AssetVolumeWindow.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/AssetVolumeWindow.kt)）与 5 套主题（`暮光工作室` / `赛博运维` / `暖色工坊` / `影院暗场` / `MR 实景`）有状态 3D 舞台（[AgentSpaceStage.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/AgentSpaceStage.kt)）。
-- **共享核心库与宿主机伴侣服务**：纯 Kotlin 状态机、多端输入桥、MR 锚点编解码与双语词表已抽离至 [packages/spatial-core](../../packages/spatial-core/README.zh-CN.md)；通过 [CompanionBridgeClient.kt](app/src/main/java/com/spatialworkbench/agentworkbench/platform/CompanionBridgeClient.kt) 可直连 [tools/companion_host](../../tools/companion_host/README.zh-CN.md) 拉取实时宿主机画面、转发键鼠手势事件并同步实时 AI Agent 总线。
+- **一站式空间工作与娱乐多容器混排与 125° 凹面驾驶舱（P1–P4）**：[Main.kt](app/src/main/java/com/spatialworkbench/agentworkbench/Main.kt) 注册多类可同屏共存的空间容器——16:9 AI Agent 与串流主控台（[HomePage.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/HomePage.kt)）、可独立关闭或拆为浮动窗的左右内弯侧翼（[CockpitWingPanels.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/CockpitWingPanels.kt)）、多实例可自由缩放串流窗（[StreamSurfaceWindow.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/StreamSurfaceWindow.kt)）、支持影院调光与 AI 提示音避让的观影厅（[CinemaPlayerWindow.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/CinemaPlayerWindow.kt)）、多实例可视化应用面板与空间 WebView（[VisualDashboardWindow.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/VisualDashboardWindow.kt)）、内置底层空间调试台与 MR 锚点注册表（[DevToolsWindow.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/DevToolsWindow.kt)）、3D 体积窗（[AssetVolumeWindow.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/AssetVolumeWindow.kt)）与 VR/MR 独立舞台（[AgentSpaceStage.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/AgentSpaceStage.kt)）。宁静空间界面设计规范见 [DESIGN_SYSTEM.md](DESIGN_SYSTEM.md)。
+- **共享核心库、AetherDesk SDK 与宿主机伴侣**：纯 Kotlin 状态机、多端输入桥、AetherDesk 目标校验、MR 锚点编解码与双语词表已抽离至 [packages/spatial-core](../../packages/spatial-core/README.zh-CN.md)。[StreamSurfaceWindow.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/StreamSurfaceWindow.kt) 通过 [AetherStreamBridge.kt](app/src/main/java/com/spatialworkbench/agentworkbench/platform/AetherStreamBridge.kt) 与 [AetherSpatialVideoSlot.kt](app/src/main/java/com/spatialworkbench/agentworkbench/platform/AetherSpatialVideoSlot.kt) 真实集成 `com.aetherdesk:aether-client-sdk:0.5.1`（MIT/Apache-2.0），支持 QUIC 直连 P2P + HEVC/H.264 `MediaCodec -> TextureView` 实时桌面串流与完整键鼠/快捷键转发，同时保留 [CompanionBridgeClient.kt](app/src/main/java/com/spatialworkbench/agentworkbench/platform/CompanionBridgeClient.kt) HTTP 伴侣回退模式。
 - **中英双语（`zh-CN` / `en-US`）与配置持久化**　[共享词表](../../packages/spatial-core/src/main/kotlin/com/spatialworkbench/agentworkbench/i18n/WorkbenchStrings.kt) 默认在中文系统下使用简体中文，其他语言下使用英文。窄窗口中可分别横向滚动两排操作按钮。点击第二排的 **中文** 或 **EN**，即可切换已打开容器的界面标签和状态牌，无需重启。[WorkspacePrefsStore.kt](app/src/main/java/com/spatialworkbench/agentworkbench/platform/WorkspacePrefsStore.kt) 保存语言、主题、影院设置和 MR 锚点。启动器名称跟随 Android 设置，提示词、终端输出和输入协议事件保持原文。
 
 Android 系统资源(`res/values/strings.xml`, `res/values-zh/strings.xml`, `res/values-zh-rCN/strings.xml`) 提供启动器名称。
@@ -19,10 +19,11 @@ Android 系统资源(`res/values/strings.xml`, `res/values-zh/strings.xml`, `res
 - JDK 21（`JAVA_HOME`）
 - Android SDK Platform 35 与 Build Tools（`ANDROID_HOME`）
 - `pico-cli` 及 PICO Spatial SDK 6.3（`PICO_HOME`）
+- 本机 Maven 仓已发布的 `com.aetherdesk:aether-client-sdk:0.5.1`（在 `aether-desk/apps/android` 执行 `./gradlew :aether-client-sdk:publishToMavenLocal`）
 
 ## 所需权限
 
-申请标准 `android.permission.INTERNET` 权限，用于局域网 / 模拟器宿主机伴侣串流、实时 Agent 总线、空间 WebView 面板与网络视频播放，不申请任何敏感运行时权限。
+申请标准 `android.permission.INTERNET` 权限（用于 AetherDesk 局域网/中继串流、实时 Agent 总线、空间 WebView 与网络视频播放），并声明可选 PICO 空间追踪权限 `com.picovr.permission.EYE_TRACKING` 与按需运行时申请的 `com.picovr.permission.HAND_TRACKING`（仅在用户主动切换「手势激光」精确模式时请求）。
 
 ## 本地测试与打包
 

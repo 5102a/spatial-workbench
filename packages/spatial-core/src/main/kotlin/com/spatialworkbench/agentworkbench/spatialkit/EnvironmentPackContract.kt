@@ -38,6 +38,9 @@ object EnvironmentPackRegistry {
     const val ID_CYBER_METROPOLIS = "cyber_metropolis"
     const val ID_SUNSET_ATELIER = "sunset_atelier"
     const val ID_DEEP_NEBULA_CINEMA = "deep_nebula_cinema"
+    const val ID_AUTUMN_FOREST = "autumn_forest"
+    const val ID_CLOUD_SUMMIT = "cloud_summit"
+    const val ID_GOLDEN_COAST = "golden_coast"
     const val ID_MR_PASSTHROUGH = "mr_passthrough"
 
     private val SUPPORTED_EXTENSIONS = setOf(".jpg", ".jpeg", ".png", ".exr", ".hdr")
@@ -45,8 +48,8 @@ object EnvironmentPackRegistry {
     val builtInPacks: List<EnvironmentPackSpec> = listOf(
         EnvironmentPackSpec(
             id = ID_AURORA_ALPINE,
-            nameEn = "Alpine Glass Pavilion 360°",
-            nameZh = "极光雪山玻璃舱 360°",
+            nameEn = "Alpine Snow Lake 8K",
+            nameZh = "极光雪山冰湖 8K",
             category = EnvironmentCategory.NATURE,
             sourceType = EnvironmentPackSourceType.ASSET_PANORAMA,
             panoramaPath = "environments/aurora_alpine.jpg",
@@ -59,13 +62,13 @@ object EnvironmentPackRegistry {
         ),
         EnvironmentPackSpec(
             id = ID_CYBER_METROPOLIS,
-            nameEn = "Cyber Observatory 360°",
-            nameZh = "赛博观测台 360°",
+            nameEn = "Cyber Skyline Penthouse 8K",
+            nameZh = "赛博天际露台 8K",
             category = EnvironmentCategory.SCI_FI,
             sourceType = EnvironmentPackSourceType.ASSET_PANORAMA,
             panoramaPath = "environments/cyber_metropolis.jpg",
             iblIntensity = 5.4f,
-            uiThemeId = SpatialUiThemeId.MIDNIGHT_COCKPIT,
+            uiThemeId = SpatialUiThemeId.CYBER_HUD,
             defaultLayoutProfile = SpatialLayoutProfile.WIDE_TRIPTYCH,
             foregroundPropAsset = "props/status_pedestal.usdz",
             foregroundPropScale = 0.72f,
@@ -73,8 +76,8 @@ object EnvironmentPackRegistry {
         ),
         EnvironmentPackSpec(
             id = ID_SUNSET_ATELIER,
-            nameEn = "Warm Sunset Atelier 360°",
-            nameZh = "暖调日落工坊 360°",
+            nameEn = "Lakeside Glass Atelier 8K",
+            nameZh = "湖畔玻璃工坊 8K",
             category = EnvironmentCategory.STUDIO,
             sourceType = EnvironmentPackSourceType.ASSET_PANORAMA,
             panoramaPath = "environments/sunset_atelier.jpg",
@@ -87,17 +90,59 @@ object EnvironmentPackRegistry {
         ),
         EnvironmentPackSpec(
             id = ID_DEEP_NEBULA_CINEMA,
-            nameEn = "Midnight Ocean Cinema 360°",
-            nameZh = "暗夜海天影院 360°",
+            nameEn = "Starlight Observatory 8K",
+            nameZh = "星空观测台 8K",
             category = EnvironmentCategory.CINEMA,
             sourceType = EnvironmentPackSourceType.ASSET_PANORAMA,
             panoramaPath = "environments/deep_nebula_cinema.jpg",
-            iblIntensity = 3.2f,
+            iblIntensity = 3.6f,
             uiThemeId = SpatialUiThemeId.MIDNIGHT_COCKPIT,
             defaultLayoutProfile = SpatialLayoutProfile.CINEMA_FOCUS,
             foregroundPropAsset = "props/status_pedestal.usdz",
             foregroundPropScale = 0.72f,
             theaterDimIblIntensity = 1.2f,
+        ),
+        EnvironmentPackSpec(
+            id = ID_AUTUMN_FOREST,
+            nameEn = "Golden Autumn Forest 8K",
+            nameZh = "金秋秘境森林 8K",
+            category = EnvironmentCategory.NATURE,
+            sourceType = EnvironmentPackSourceType.ASSET_PANORAMA,
+            panoramaPath = "environments/autumn_forest.jpg",
+            iblIntensity = 5.6f,
+            uiThemeId = SpatialUiThemeId.WARM_ATELIER,
+            defaultLayoutProfile = SpatialLayoutProfile.CURVED_SURROUND,
+            foregroundPropAsset = "props/atelier_desk.usdz",
+            foregroundPropScale = 0.80f,
+            theaterDimIblIntensity = 1.7f,
+        ),
+        EnvironmentPackSpec(
+            id = ID_CLOUD_SUMMIT,
+            nameEn = "Cloudline Sanctuary 8K",
+            nameZh = "云端庭院 8K",
+            category = EnvironmentCategory.NATURE,
+            sourceType = EnvironmentPackSourceType.ASSET_PANORAMA,
+            panoramaPath = "environments/cloud_summit.jpg",
+            iblIntensity = 6.0f,
+            uiThemeId = SpatialUiThemeId.ZEN_PAPER,
+            defaultLayoutProfile = SpatialLayoutProfile.CURVED_SURROUND,
+            foregroundPropAsset = "props/status_pedestal.usdz",
+            foregroundPropScale = 0.72f,
+            theaterDimIblIntensity = 1.8f,
+        ),
+        EnvironmentPackSpec(
+            id = ID_GOLDEN_COAST,
+            nameEn = "Golden Sunset Coast 8K",
+            nameZh = "落日霞光海岸 8K",
+            category = EnvironmentCategory.NATURE,
+            sourceType = EnvironmentPackSourceType.ASSET_PANORAMA,
+            panoramaPath = "environments/golden_coast.jpg",
+            iblIntensity = 5.4f,
+            uiThemeId = SpatialUiThemeId.ALPINE_GLASS,
+            defaultLayoutProfile = SpatialLayoutProfile.CURVED_SURROUND,
+            foregroundPropAsset = "props/status_pedestal.usdz",
+            foregroundPropScale = 0.72f,
+            theaterDimIblIntensity = 1.6f,
         ),
         EnvironmentPackSpec(
             id = ID_MR_PASSTHROUGH,
@@ -195,13 +240,99 @@ enum class SpatialLayoutProfile(
     val baseDistanceMeters: Float,
     val baseElevationMeters: Float,
     val wingYawDegrees: Float,
+    val wingGapDp: Int,
 ) {
-    CURVED_SURROUND(baseSpreadMeters = 1.28f, baseDistanceMeters = 1.66f, baseElevationMeters = 1.44f, wingYawDegrees = 24f),
-    CINEMA_FOCUS(baseSpreadMeters = 1.56f, baseDistanceMeters = 1.92f, baseElevationMeters = 1.48f, wingYawDegrees = 30f),
-    WIDE_TRIPTYCH(baseSpreadMeters = 1.38f, baseDistanceMeters = 1.76f, baseElevationMeters = 1.46f, wingYawDegrees = 16f),
-    COMPACT_DESK(baseSpreadMeters = 1.16f, baseDistanceMeters = 1.40f, baseElevationMeters = 1.36f, wingYawDegrees = 22f);
+    // Tight seam-hinged 125° inward concave cockpit angles: flush along HomePage's left/right border axes.
+    CURVED_SURROUND(baseSpreadMeters = 0.78f, baseDistanceMeters = 1.50f, baseElevationMeters = 1.38f, wingYawDegrees = 22f, wingGapDp = 6),
+    CINEMA_FOCUS(baseSpreadMeters = 1.28f, baseDistanceMeters = 1.72f, baseElevationMeters = 1.42f, wingYawDegrees = 20f, wingGapDp = 10),
+    WIDE_TRIPTYCH(baseSpreadMeters = 0.90f, baseDistanceMeters = 1.56f, baseElevationMeters = 1.38f, wingYawDegrees = 18f, wingGapDp = 8),
+    COMPACT_DESK(baseSpreadMeters = 0.72f, baseDistanceMeters = 1.42f, baseElevationMeters = 1.34f, wingYawDegrees = 26f, wingGapDp = 6);
 
     fun next(): SpatialLayoutProfile {
+        val list = entries
+        return list[(ordinal + 1) % list.size]
+    }
+}
+
+/**
+ * Primary content rendered inside the Center Cockpit Deck so different layouts deliver
+ * genuinely distinct, zero-overlap multi-surface experiences across the 125° forward arc.
+ */
+enum class CenterDeckModule {
+    AGENT_WORKBENCH,
+    PC_STREAM_FULL,
+    CINEMA_THEATER,
+    HYBRID_SPLIT;
+
+    fun next(): CenterDeckModule {
+        val list = entries
+        return list[(ordinal + 1) % list.size]
+    }
+}
+
+/**
+ * Purpose-built zero-overlap 125° cockpit layout presets specifying WHICH panels sit in
+ * Center / Left Wing / Right Wing / Overhead Deck without stacking windows front-to-back,
+ * and without altering the user's active 8K 360°/MR scene or UI theme.
+ */
+enum class WorkspaceWindowTopology(
+    val layoutProfile: SpatialLayoutProfile,
+    val wingsVisible: Boolean,
+    val centerModule: CenterDeckModule,
+    val defaultLeftWing: WingSlotModule,
+    val defaultRightWing: WingSlotModule,
+    val expandedTopDeck: Boolean,
+) {
+    SOLO_COCKPIT(
+        layoutProfile = SpatialLayoutProfile.CURVED_SURROUND,
+        wingsVisible = true,
+        centerModule = CenterDeckModule.AGENT_WORKBENCH,
+        defaultLeftWing = WingSlotModule.AGENT_QUEUE,
+        defaultRightWing = WingSlotModule.ENVIRONMENT_CONTROLS,
+        expandedTopDeck = false,
+    ),
+    STREAM_WORKSTATION(
+        layoutProfile = SpatialLayoutProfile.COMPACT_DESK,
+        wingsVisible = true,
+        centerModule = CenterDeckModule.PC_STREAM_FULL,
+        defaultLeftWing = WingSlotModule.AGENT_QUEUE,
+        defaultRightWing = WingSlotModule.ENVIRONMENT_CONTROLS,
+        expandedTopDeck = false,
+    ),
+    CINEMA_MONITOR(
+        layoutProfile = SpatialLayoutProfile.CINEMA_FOCUS,
+        wingsVisible = true,
+        centerModule = CenterDeckModule.CINEMA_THEATER,
+        defaultLeftWing = WingSlotModule.AGENT_QUEUE,
+        defaultRightWing = WingSlotModule.CINEMA_NOW_PLAYING,
+        expandedTopDeck = false,
+    ),
+    MULTI_WINDOW_PRO(
+        layoutProfile = SpatialLayoutProfile.CURVED_SURROUND,
+        wingsVisible = true,
+        centerModule = CenterDeckModule.HYBRID_SPLIT,
+        defaultLeftWing = WingSlotModule.AGENT_QUEUE,
+        defaultRightWing = WingSlotModule.TELEMETRY_SUMMARY,
+        expandedTopDeck = true,
+    ),
+    FOCUS_SINGLE(
+        layoutProfile = SpatialLayoutProfile.COMPACT_DESK,
+        wingsVisible = false,
+        centerModule = CenterDeckModule.AGENT_WORKBENCH,
+        defaultLeftWing = WingSlotModule.AGENT_QUEUE,
+        defaultRightWing = WingSlotModule.ENVIRONMENT_CONTROLS,
+        expandedTopDeck = false,
+    ),
+    CUSTOM_COCKPIT(
+        layoutProfile = SpatialLayoutProfile.CURVED_SURROUND,
+        wingsVisible = true,
+        centerModule = CenterDeckModule.AGENT_WORKBENCH,
+        defaultLeftWing = WingSlotModule.AGENT_QUEUE,
+        defaultRightWing = WingSlotModule.ENVIRONMENT_CONTROLS,
+        expandedTopDeck = false,
+    );
+
+    fun next(): WorkspaceWindowTopology {
         val list = entries
         return list[(ordinal + 1) % list.size]
     }
@@ -221,7 +352,7 @@ data class CustomLayoutConfig(
     )
 
     val effectiveSpread: Float
-        get() = (profile.baseSpreadMeters + spreadDeltaMeters).coerceIn(0.95f, 2.30f)
+        get() = (profile.baseSpreadMeters + spreadDeltaMeters).coerceIn(0.64f, 2.30f)
 
     val effectiveDistance: Float
         get() = (profile.baseDistanceMeters + distanceDeltaMeters).coerceIn(1.10f, 2.60f)
@@ -242,7 +373,7 @@ data class SurroundLayoutResult(
     val leftBeacon: SpatialVec3,
     val rightBeacon: SpatialVec3,
     val totem: SpatialVec3,
-    val foregroundProp: SpatialVec3 = SpatialVec3(0f, 0.78f, -1.36f),
+    val foregroundProp: SpatialVec3 = SpatialVec3(0f, 0.72f, -1.24f),
 )
 
 object SpatialLayoutEngine {
@@ -251,23 +382,26 @@ object SpatialLayoutEngine {
         val dist = config.effectiveDistance
         val elev = config.effectiveElevation
         val yaw = config.profile.wingYawDegrees
+        // Tangent-continuous arc: inner seam sits at exact -dist plane, outer wing edge curves gently forward.
+        val halfWingWidthMeters = 0.18f
+        val wingArcForwardZ = halfWingWidthMeters * kotlin.math.sin(Math.toRadians(yaw.toDouble())).toFloat()
         return SurroundLayoutResult(
             leftWing = SpatialPanelPose(
-                position = SpatialVec3(-spread, elev, -dist + 0.22f),
+                position = SpatialVec3(-spread, elev, -dist + wingArcForwardZ),
                 yawDegrees = yaw,
             ),
             rightWing = SpatialPanelPose(
-                position = SpatialVec3(spread, elev, -dist + 0.22f),
+                position = SpatialVec3(spread, elev, -dist + wingArcForwardZ),
                 yawDegrees = -yaw,
             ),
             topBanner = SpatialPanelPose(
-                position = SpatialVec3(0f, elev + 1.02f, -dist - 0.10f),
+                position = SpatialVec3(0f, elev + 0.42f, -dist),
                 yawDegrees = 0f,
             ),
             leftBeacon = SpatialVec3(-(spread + 0.36f), elev + 0.72f, -dist - 0.16f),
             rightBeacon = SpatialVec3(spread + 0.36f, elev + 0.72f, -dist - 0.16f),
             totem = SpatialVec3(-spread * 0.86f, elev - 0.56f, -dist + 0.28f),
-            foregroundProp = SpatialVec3(0f, elev - 0.66f, -dist + 0.34f),
+            foregroundProp = SpatialVec3(0f, elev - 0.52f, -dist + 0.24f),
         )
     }
 }

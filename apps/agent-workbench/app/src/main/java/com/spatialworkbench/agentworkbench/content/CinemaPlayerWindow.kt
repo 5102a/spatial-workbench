@@ -30,7 +30,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TextField
@@ -40,9 +39,13 @@ import com.spatialworkbench.agentworkbench.i18n.WorkbenchLocalizer
 import com.spatialworkbench.agentworkbench.input.InputTargetEndpoint
 import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
+import com.spatialworkbench.agentworkbench.spatialkit.GlassButtonVariant
+import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialThemeTokens
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialPanelScaffold
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeProvider
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
+import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
 import com.spatialworkbench.agentworkbench.workspace.CinemaAspectRatio
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerId
@@ -151,7 +154,11 @@ fun CinemaPlayerWindow() {
         }
     }
 
-    SpatialThemeProvider(themeId = state.effectiveUiTheme) {
+    SpatialThemeProvider(
+        themeId = state.effectiveUiTheme,
+        eyeGazeCursorEnabled = state.eyeGazeCursorEnabled,
+    ) {
+        val tokens = LocalSpatialThemeTokens.current
         SpatialPanelScaffold(paddingDp = 18.dp) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -161,18 +168,21 @@ fun CinemaPlayerWindow() {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = "${strings.cinemaTitle} · ${cinema.activeTitle}",
-                    color = PicoTheme.colorScheme.labelPrimary,
+                    color = tokens.primaryText.toComposeColor(),
                     style = PicoTheme.typography.titleMedium,
                 )
                 val volPct = (effectiveVolume * 100f).roundToInt()
                 Text(
                     text = "${cinema.aspectRatio.label} · ${formatSeconds(cinema.positionMs)} / ${formatSeconds(cinema.durationMs)} · Vol $volPct% · ${strings.healthLabel(summary.health)}",
-                    color = PicoTheme.colorScheme.labelSecondary,
+                    color = tokens.secondaryText.toComposeColor(),
                     style = PicoTheme.typography.labelSmall,
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
+                SpatialGlassButton(
+                    text = if (cinema.isPlaying) strings.pauseButton else strings.playButton,
+                    variant = GlassButtonVariant.PRIMARY,
+                    compact = true,
                     onClick = {
                         SpatialWorkspaceStore.dispatch(
                             WorkspaceAction.SetInputFocusEndpoint(InputTargetEndpoint.CINEMA_PLAYER),
@@ -181,10 +191,11 @@ fun CinemaPlayerWindow() {
                             WorkspaceAction.UpdateCinemaState { it.copy(isPlaying = !it.isPlaying) },
                         )
                     },
-                ) {
-                    Text(if (cinema.isPlaying) strings.pauseButton else strings.playButton)
-                }
-                Button(
+                )
+                SpatialGlassButton(
+                    text = cinema.aspectRatio.label,
+                    variant = GlassButtonVariant.SECONDARY,
+                    compact = true,
                     onClick = {
                         val nextAspect = if (cinema.aspectRatio == CinemaAspectRatio.WIDESCREEN_16_9) {
                             CinemaAspectRatio.CINEMASCOPE_21_9
@@ -195,37 +206,38 @@ fun CinemaPlayerWindow() {
                             WorkspaceAction.UpdateCinemaState { it.copy(aspectRatio = nextAspect) },
                         )
                     },
-                ) {
-                    Text(cinema.aspectRatio.label)
-                }
-                Button(
+                )
+                SpatialGlassButton(
+                    text = if (cinema.theaterDimming) strings.theaterDimOn else strings.theaterDimOff,
+                    variant = if (cinema.theaterDimming) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
+                    compact = true,
                     onClick = {
                         SpatialWorkspaceStore.dispatch(
                             WorkspaceAction.UpdateCinemaState { it.copy(theaterDimming = !it.theaterDimming) },
                         )
                     },
-                ) {
-                    Text(if (cinema.theaterDimming) strings.theaterDimOn else strings.theaterDimOff)
-                }
-                Button(
+                )
+                SpatialGlassButton(
+                    text = if (cinema.audioDuckingEnabled) strings.duckingOn else strings.duckingOff,
+                    variant = if (cinema.audioDuckingEnabled) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
+                    compact = true,
                     onClick = {
                         SpatialWorkspaceStore.dispatch(
                             WorkspaceAction.UpdateCinemaState { it.copy(audioDuckingEnabled = !it.audioDuckingEnabled) },
                         )
                     },
-                ) {
-                    Text(if (cinema.audioDuckingEnabled) strings.duckingOn else strings.duckingOff)
-                }
-                Button(
+                )
+                SpatialGlassButton(
+                    text = strings.closeButton,
+                    variant = GlassButtonVariant.SUBTLE,
+                    compact = true,
                     onClick = {
                         SpatialWorkspaceStore.dispatch(
                             WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.CINEMA_PLAYER_PLANAR),
                         )
                         navigator.closeWindowContainer()
                     },
-                ) {
-                    Text(strings.closeButton)
-                }
+                )
             }
         }
 
@@ -275,52 +287,59 @@ fun CinemaPlayerWindow() {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Button(
+            SpatialGlassButton(
+                text = "-2s",
+                variant = GlassButtonVariant.SUBTLE,
+                compact = true,
                 onClick = {
                     runCatching {
                         val mp = mediaPlayer ?: return@runCatching
                         mp.seekTo((mp.currentPosition - 2000).coerceAtLeast(0))
                     }
                 },
-            ) {
-                Text("-2s")
-            }
-            Button(
+            )
+            SpatialGlassButton(
+                text = "+2s",
+                variant = GlassButtonVariant.SUBTLE,
+                compact = true,
                 onClick = {
                     runCatching {
                         val mp = mediaPlayer ?: return@runCatching
                         mp.seekTo((mp.currentPosition + 2000).coerceAtMost(mp.duration))
                     }
                 },
-            ) {
-                Text("+2s")
-            }
-            Button(
+            )
+            SpatialGlassButton(
+                text = "Vol-",
+                variant = GlassButtonVariant.SUBTLE,
+                compact = true,
                 onClick = {
                     SpatialWorkspaceStore.dispatch(
                         WorkspaceAction.UpdateCinemaState { it.copy(volume = (it.volume - 0.2f).coerceAtLeast(0f)) },
                     )
                 },
-            ) {
-                Text("Vol-")
-            }
-            Button(
+            )
+            SpatialGlassButton(
+                text = "Vol+",
+                variant = GlassButtonVariant.SUBTLE,
+                compact = true,
                 onClick = {
                     SpatialWorkspaceStore.dispatch(
                         WorkspaceAction.UpdateCinemaState { it.copy(volume = (it.volume + 0.2f).coerceAtMost(1f)) },
                     )
                 },
-            ) {
-                Text("Vol+")
-            }
+            )
             TextField(
                 value = urlDraft,
                 onValueChange = { urlDraft = it },
-                placeholder = { Text(strings.cinemaUrlPlaceholder) },
+                placeholder = { Text(strings.cinemaUrlPlaceholder, color = tokens.secondaryText.toComposeColor()) },
                 singleLine = true,
                 modifier = Modifier.weight(1f),
             )
-            Button(
+            SpatialGlassButton(
+                text = strings.loadUrlButton,
+                variant = GlassButtonVariant.PRIMARY,
+                compact = true,
                 onClick = {
                     val trimmed = urlDraft.trim()
                     SpatialWorkspaceStore.dispatch(
@@ -333,9 +352,7 @@ fun CinemaPlayerWindow() {
                         },
                     )
                 },
-            ) {
-                Text(strings.loadUrlButton)
-            }
+            )
         }
         }
     }

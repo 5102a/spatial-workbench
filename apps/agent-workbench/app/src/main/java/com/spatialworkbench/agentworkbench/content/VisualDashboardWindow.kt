@@ -2,6 +2,7 @@ package com.spatialworkbench.agentworkbench.content
 
 import android.annotation.SuppressLint
 import android.os.Bundle
+import android.text.TextUtils
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
@@ -29,9 +30,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TextField
@@ -43,10 +44,16 @@ import com.spatialworkbench.agentworkbench.input.InputTargetEndpoint
 import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSourceType
+import com.spatialworkbench.agentworkbench.spatialkit.GlassButtonVariant
+import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialThemeTokens
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassButton
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassCard
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialLayoutProfile
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialPanelScaffold
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeProvider
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
+import com.spatialworkbench.agentworkbench.spatialkit.openPicoSystemEnvironmentPicker
+import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
@@ -69,14 +76,19 @@ fun VisualDashboardWindow(bundle: Bundle? = null) {
     val navigator = LocalSpatialNavigator.current
     val scope = rememberCoroutineScope()
 
+    val context = LocalContext.current
     val panelIndex = bundle?.getInt("PANEL_INDEX", 1) ?: 1
     var selectedTab by remember { mutableIntStateOf(0) } // 0 = Native Metrics, 1 = Spatial WebView
     var urlDraft by remember(state.dashboardWebUrl) { mutableStateOf(state.dashboardWebUrl) }
     var customPackName by remember { mutableStateOf("") }
-    var customPackPath by remember { mutableStateOf("environments/aurora_alpine.jpg") }
+    var customPackPath by remember { mutableStateOf("/sdcard/Download/sky_360.jpg") }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
-    SpatialThemeProvider(themeId = state.effectiveUiTheme) {
+    SpatialThemeProvider(
+        themeId = state.effectiveUiTheme,
+        eyeGazeCursorEnabled = state.eyeGazeCursorEnabled,
+    ) {
+        val tokens = LocalSpatialThemeTokens.current
         SpatialPanelScaffold(paddingDp = 18.dp) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -86,30 +98,37 @@ fun VisualDashboardWindow(bundle: Bundle? = null) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = "${strings.dashboardTitle} #$panelIndex · ${strings.healthLabel(summary.health)}",
-                    color = PicoTheme.colorScheme.labelPrimary,
+                    color = tokens.primaryText.toComposeColor(),
                     style = PicoTheme.typography.titleMedium,
                 )
                 Text(
                     text = strings.appStatusMetrics(summary),
-                    color = PicoTheme.colorScheme.labelSecondary,
+                    color = tokens.secondaryText.toComposeColor(),
                     style = PicoTheme.typography.labelSmall,
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { selectedTab = 0 }) {
-                    Text(strings.metricsTab)
-                }
-                Button(
+                SpatialGlassButton(
+                    text = strings.metricsTab,
+                    variant = if (selectedTab == 0) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
+                    compact = true,
+                    onClick = { selectedTab = 0 },
+                )
+                SpatialGlassButton(
+                    text = strings.webAppTab,
+                    variant = if (selectedTab == 1) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
+                    compact = true,
                     onClick = {
                         selectedTab = 1
                         SpatialWorkspaceStore.dispatch(
                             WorkspaceAction.SetInputFocusEndpoint(InputTargetEndpoint.WEB_PANEL),
                         )
                     },
-                ) {
-                    Text(strings.webAppTab)
-                }
-                Button(
+                )
+                SpatialGlassButton(
+                    text = strings.addPanelButton,
+                    variant = GlassButtonVariant.SECONDARY,
+                    compact = true,
                     onClick = {
                         val nextIdx = state.openWindowIds.size + 1
                         val tag = "dash-$nextIdx"
@@ -125,19 +144,18 @@ fun VisualDashboardWindow(bundle: Bundle? = null) {
                             Bundle().apply { putInt("PANEL_INDEX", nextIdx) },
                         )
                     },
-                ) {
-                    Text(strings.addPanelButton)
-                }
-                Button(
+                )
+                SpatialGlassButton(
+                    text = strings.closeButton,
+                    variant = GlassButtonVariant.SUBTLE,
+                    compact = true,
                     onClick = {
                         SpatialWorkspaceStore.dispatch(
                             WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR),
                         )
                         navigator.closeWindowContainer()
                     },
-                ) {
-                    Text(strings.closeButton)
-                }
+                )
             }
         }
 
@@ -195,17 +213,14 @@ fun VisualDashboardWindow(bundle: Bundle? = null) {
                 }
 
                 // Agent Live Progress Bars
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(PicoTheme.colorScheme.fillSecondary)
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                SpatialGlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadiusDp = 16.dp,
+                    contentPaddingDp = 14.dp,
                 ) {
                     Text(
                         text = strings.agentsHeading,
-                        color = PicoTheme.colorScheme.labelPrimary,
+                        color = tokens.primaryText.toComposeColor(),
                         style = PicoTheme.typography.titleSmall,
                     )
                     state.agents.forEach { agent ->
@@ -228,12 +243,12 @@ fun VisualDashboardWindow(bundle: Bundle? = null) {
                             ) {
                                 Text(
                                     text = "${strings.agentName(agent)} · ${strings.agentStatusLabel(agent.status)}",
-                                    color = PicoTheme.colorScheme.labelPrimary,
+                                    color = tokens.primaryText.toComposeColor(),
                                     style = PicoTheme.typography.labelMedium,
                                 )
                                 Text(
                                     text = strings.agentSummary(agent),
-                                    color = PicoTheme.colorScheme.labelSecondary,
+                                    color = tokens.secondaryText.toComposeColor(),
                                     style = PicoTheme.typography.labelSmall,
                                 )
                             }
@@ -257,34 +272,42 @@ fun VisualDashboardWindow(bundle: Bundle? = null) {
                 }
 
                 // 360° Panoramic Environment Packs + Custom Import + Custom Surround Layout
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(PicoTheme.colorScheme.fillSecondary)
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                SpatialGlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadiusDp = 16.dp,
+                    contentPaddingDp = 14.dp,
                 ) {
                     Text(
                         text = "${strings.environmentPacksHeading} · ${strings.environmentPackName(state.activeEnvironmentPack)}",
-                        color = PicoTheme.colorScheme.labelPrimary,
+                        color = tokens.primaryText.toComposeColor(),
                         style = PicoTheme.typography.titleSmall,
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        SpatialGlassButton(
+                            text = if (strings.language == com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage.ZH_CN) "PICO 系统壁纸 ↗" else "PICO System Env ↗",
+                            variant = if (state.activeStageMode == null) GlassButtonVariant.SELECTED else GlassButtonVariant.SECONDARY,
+                            compact = true,
+                            onClick = {
+                                SpatialWorkspaceStore.dispatch(WorkspaceAction.ExitStage)
+                                scope.launch { navigator.closeStage() }
+                                openPicoSystemEnvironmentPicker(context)
+                            },
+                        )
                         state.environmentPacks
-                            .filter { it.sourceType != EnvironmentPackSourceType.PASSTHROUGH }
+                            .filter { it.sourceType == EnvironmentPackSourceType.PASSTHROUGH || it.sourceType == EnvironmentPackSourceType.FILE_PANORAMA }
                             .take(4)
                             .forEach { pack ->
-                                Button(
+                                SpatialGlassButton(
+                                    text = strings.environmentPackName(pack),
+                                    variant = if (pack.id == state.activeEnvironmentPackId) GlassButtonVariant.SELECTED else GlassButtonVariant.SECONDARY,
+                                    compact = true,
                                     onClick = {
                                         SpatialWorkspaceStore.dispatch(WorkspaceAction.SelectEnvironmentPack(pack.id))
                                     },
-                                ) {
-                                    Text(strings.environmentPackName(pack))
-                                }
+                                )
                             }
                     }
                     Row(
@@ -295,18 +318,21 @@ fun VisualDashboardWindow(bundle: Bundle? = null) {
                         TextField(
                             value = customPackName,
                             onValueChange = { customPackName = it },
-                            placeholder = { Text("Pack name") },
+                            placeholder = { Text("Pack name", color = tokens.secondaryText.toComposeColor()) },
                             singleLine = true,
                             modifier = Modifier.weight(0.35f),
                         )
                         TextField(
                             value = customPackPath,
                             onValueChange = { customPackPath = it },
-                            placeholder = { Text("/sdcard/.../sky_360.jpg") },
+                            placeholder = { Text("/sdcard/.../sky_360.jpg", color = tokens.secondaryText.toComposeColor()) },
                             singleLine = true,
                             modifier = Modifier.weight(0.65f),
                         )
-                        Button(
+                        SpatialGlassButton(
+                            text = strings.importPackButton,
+                            variant = GlassButtonVariant.PRIMARY,
+                            compact = true,
                             onClick = {
                                 SpatialWorkspaceStore.dispatch(
                                     WorkspaceAction.ImportCustomEnvironmentPack(
@@ -316,13 +342,11 @@ fun VisualDashboardWindow(bundle: Bundle? = null) {
                                 )
                                 customPackName = ""
                             },
-                        ) {
-                            Text(strings.importPackButton)
-                        }
+                        )
                     }
                     Text(
                         text = "${strings.customLayoutHeading} · ${strings.layoutProfileName(state.customLayout.profile)} (Spread ${String.format("%.2fm", state.customLayout.effectiveSpread)})",
-                        color = PicoTheme.colorScheme.labelPrimary,
+                        color = tokens.primaryText.toComposeColor(),
                         style = PicoTheme.typography.labelLarge,
                     )
                     Row(
@@ -330,38 +354,37 @@ fun VisualDashboardWindow(bundle: Bundle? = null) {
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         SpatialLayoutProfile.entries.forEach { profile ->
-                            Button(
+                            SpatialGlassButton(
+                                text = strings.layoutProfileName(profile),
+                                variant = if (profile == state.customLayout.profile) GlassButtonVariant.SELECTED else GlassButtonVariant.SECONDARY,
+                                compact = true,
                                 onClick = {
                                     SpatialWorkspaceStore.dispatch(WorkspaceAction.SelectLayoutProfile(profile))
                                 },
-                            ) {
-                                Text(strings.layoutProfileName(profile))
-                            }
+                            )
                         }
-                        Button(
+                        SpatialGlassButton(
+                            text = strings.toggleWingsButton,
+                            variant = GlassButtonVariant.SUBTLE,
+                            compact = true,
                             onClick = {
                                 SpatialWorkspaceStore.dispatch(
                                     WorkspaceAction.UpdateCustomLayout { it.copy(surroundWingsVisible = !it.surroundWingsVisible) },
                                 )
                             },
-                        ) {
-                            Text(strings.toggleWingsButton)
-                        }
+                        )
                     }
                 }
 
                 // Workspace Presets bar
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(PicoTheme.colorScheme.fillSecondary)
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                SpatialGlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadiusDp = 16.dp,
+                    contentPaddingDp = 14.dp,
                 ) {
                     Text(
                         text = strings.presetsHeading,
-                        color = PicoTheme.colorScheme.labelPrimary,
+                        color = tokens.primaryText.toComposeColor(),
                         style = PicoTheme.typography.titleSmall,
                     )
                     Row(
@@ -369,7 +392,10 @@ fun VisualDashboardWindow(bundle: Bundle? = null) {
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         WorkspacePreset.entries.forEach { preset ->
-                            Button(
+                            SpatialGlassButton(
+                                text = strings.presetName(preset),
+                                variant = GlassButtonVariant.SECONDARY,
+                                compact = true,
                                 onClick = {
                                     SpatialWorkspaceStore.dispatch(WorkspaceAction.ApplyPreset(preset))
                                     preset.modulesToOpen.forEach { module ->
@@ -382,19 +408,23 @@ fun VisualDashboardWindow(bundle: Bundle? = null) {
                                             StageImmersionMode.PROGRESSIVE -> StageStyle.Progressive
                                             StageImmersionMode.FULL -> StageStyle.Full
                                         }
+                                        val stageId = if (stageMode == StageImmersionMode.MIXED) {
+                                            WorkspaceContainerId.MR_MIXED_STAGE
+                                        } else {
+                                            WorkspaceContainerId.IMMERSIVE_STAGE
+                                        }
                                         scope.launch {
                                             navigator.closeStage()
+                                            kotlinx.coroutines.delay(220)
                                             navigator.openStage(
-                                                id = WorkspaceContainerId.IMMERSIVE_STAGE,
+                                                id = stageId,
                                                 style = style,
                                                 upperLimbRenderMode = UpperLimbRenderMode.Visible,
                                             )
                                         }
                                     }
                                 },
-                            ) {
-                                Text(strings.presetName(preset))
-                            }
+                            )
                         }
                     }
                 }
@@ -412,27 +442,32 @@ fun VisualDashboardWindow(bundle: Bundle? = null) {
                     singleLine = true,
                     modifier = Modifier.weight(1f),
                 )
-                Button(
+                SpatialGlassButton(
+                    text = strings.loadUrlButton,
+                    variant = GlassButtonVariant.PRIMARY,
+                    compact = true,
                     onClick = {
                         SpatialWorkspaceStore.dispatch(WorkspaceAction.UpdateDashboardWebUrl(urlDraft))
                         webViewRef?.let { loadTargetIntoWebView(it, urlDraft, state.companionState.endpointUrl) }
                     },
-                ) {
-                    Text(strings.loadUrlButton)
-                }
-                Button(
+                )
+                SpatialGlassButton(
+                    text = "Host UI",
+                    variant = GlassButtonVariant.SECONDARY,
+                    compact = true,
                     onClick = {
                         val hostUrl = state.companionState.endpointUrl
                         urlDraft = hostUrl
                         SpatialWorkspaceStore.dispatch(WorkspaceAction.UpdateDashboardWebUrl(hostUrl))
                         webViewRef?.loadUrl(hostUrl)
                     },
-                ) {
-                    Text("Host UI")
-                }
-                Button(onClick = { webViewRef?.reload() }) {
-                    Text(strings.reloadButton)
-                }
+                )
+                SpatialGlassButton(
+                    text = strings.reloadButton,
+                    variant = GlassButtonVariant.SUBTLE,
+                    compact = true,
+                    onClick = { webViewRef?.reload() },
+                )
             }
 
             Box(
@@ -467,21 +502,21 @@ private fun KpiCard(
     accent: Color,
     modifier: Modifier = Modifier,
 ) {
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(accent.copy(alpha = 0.18f))
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+    val tokens = LocalSpatialThemeTokens.current
+    SpatialGlassCard(
+        modifier = modifier,
+        accentOverride = accent,
+        cornerRadiusDp = 14.dp,
+        contentPaddingDp = 12.dp,
     ) {
         Text(
             text = title,
-            color = PicoTheme.colorScheme.labelSecondary,
+            color = tokens.secondaryText.toComposeColor(),
             style = PicoTheme.typography.labelSmall,
         )
         Text(
             text = value,
-            color = PicoTheme.colorScheme.labelPrimary,
+            color = tokens.primaryText.toComposeColor(),
             style = PicoTheme.typography.titleSmall,
         )
     }
@@ -489,6 +524,7 @@ private fun KpiCard(
 
 private fun loadTargetIntoWebView(webView: WebView, url: String, companionUrl: String) {
     val trimmed = url.trim()
+    val safeCompanionUrl = TextUtils.htmlEncode(companionUrl)
     if (trimmed.isEmpty() || trimmed == "about:dashboard") {
         val html = """
             <!doctype html>
@@ -515,7 +551,7 @@ private fun loadTargetIntoWebView(webView: WebView, url: String, companionUrl: S
                 <div class="card">
                   <span class="badge">LAN READY</span>
                   <h3>Host Web Dashboards</h3>
-                  <p>Point URL bar to Grafana, TrueNAS, or Companion Host: <code>$companionUrl</code></p>
+                  <p>Point URL bar to Grafana, TrueNAS, or Companion Host: <code>$safeCompanionUrl</code></p>
                 </div>
               </div>
             </body>

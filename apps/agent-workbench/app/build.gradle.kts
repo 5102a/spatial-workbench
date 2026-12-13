@@ -42,6 +42,7 @@ android {
 
 dependencies {
     implementation(project(":spatial-core"))
+    implementation(libs.aether.client.sdk)
     implementation(libs.androidx.core.ktx)
     implementation(platform(libs.spatial.bom))
     implementation(libs.spatial.core)

@@ -1,0 +1,1144 @@
+package com.spatialworkbench.agentworkbench.content
+
+import android.app.Activity
+import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.graphics.SurfaceTexture
+import android.media.MediaPlayer
+import android.net.Uri
+import android.view.Surface
+import android.view.TextureView
+import com.spatialworkbench.agentworkbench.R
+import androidx.compose.foundation.background
+import androidx.core.app.ActivityCompat
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.nativeKeyCode
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.aetherdesk.sdk.AetherConnectTarget
+import com.aetherdesk.sdk.AetherConnectionState
+import com.aetherdesk.sdk.AetherMouseButton
+import com.aetherdesk.sdk.AetherStreamState
+import com.pico.spatial.ui.design.Text
+import com.pico.spatial.ui.foundation.material.backgroundMaterial
+import com.pico.spatial.ui.graphics.SpatialHoverStyle
+import com.pico.spatial.ui.platform.Material
+import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
+import com.spatialworkbench.agentworkbench.i18n.WorkbenchStrings
+import com.spatialworkbench.agentworkbench.input.PointerButton
+import com.spatialworkbench.agentworkbench.platform.AetherStreamBridge
+import com.spatialworkbench.agentworkbench.platform.SpatialHandLaserController
+import com.spatialworkbench.agentworkbench.platform.WorkspacePrefsStore
+import com.spatialworkbench.agentworkbench.spatialkit.AetherPairedHostSummary
+import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
+import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
+import com.spatialworkbench.agentworkbench.spatialkit.CenterDeckModule
+import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec
+import com.spatialworkbench.agentworkbench.spatialkit.GlassButtonVariant
+import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialThemeTokens
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialEyeGazeCursorGrid
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialGhostIconButton
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassButton
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassCard
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialHandLaserOverlay
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialLoadingTask
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialSegmentedControl
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialSpinner
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialStatusDot
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialStatusTag
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialTypography
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
+import com.spatialworkbench.agentworkbench.spatialkit.openPicoInteractionModeDialog
+import com.spatialworkbench.agentworkbench.spatialkit.spatialInteractiveHover
+import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
+import com.spatialworkbench.agentworkbench.streaming.AetherTargetValidator
+import com.spatialworkbench.agentworkbench.workspace.CinemaAspectRatio
+import com.spatialworkbench.agentworkbench.workspace.StreamControlMode
+import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
+import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
+import java.util.Locale
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/**
+ * Zero-overlap embedded 4K AetherDesk PC Desktop surface rendered directly inside the Center
+ * Cockpit Deck (used by `PC_STREAM_COCKPIT` and `ALL_IN_ONE_DASHBOARD`) so users view and control
+ * their paired Windows PC without stacking overlapping popup windows in front of the workbench.
+ */
+@Composable
+fun EmbeddedAetherDesktopDeck(
+    slotId: String,
+    compact: Boolean,
+    strings: WorkbenchStrings,
+    onPopOutWindow: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val tokens = LocalSpatialThemeTokens.current
+    val isZh = strings.language == ResolvedLanguage.ZH_CN
+    val state by SpatialWorkspaceStore.state.collectAsState()
+
+    val aetherSlot = remember(context, slotId) { AetherStreamBridge.slotFor(context, slotId) }
+    val fallbackState = remember(slotId) { AetherStreamState(slotId = slotId) }
+    val aetherState by (aetherSlot?.state?.collectAsState() ?: remember { mutableStateOf(fallbackState) })
+    val restoredTarget = remember(context) { WorkspacePrefsStore.loadAetherTarget(context) }
+
+    var activeSurfaceRef by remember { mutableStateOf<Surface?>(null) }
+    var autoConnectTriggered by remember(slotId) { mutableStateOf(false) }
+    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+    var pointerHovered by remember { mutableStateOf(false) }
+    var pointerPressed by remember { mutableStateOf(false) }
+    var rightClickFlash by remember { mutableStateOf(false) }
+    var showOverflowControls by remember(slotId) { mutableStateOf(false) }
+    var localCursorNorm by remember { mutableStateOf(0.5f to 0.5f) }
+    val density = LocalDensity.current
+    val gestureScope = rememberCoroutineScope()
+    val mouseModeOn = state.streamMouseModeEnabled
+    val eyeCursorOn = state.eyeGazeCursorEnabled
+    val controlMode = state.streamControlMode
+    val isLaserMode = controlMode == StreamControlMode.HAND_LASER_PRECISION
+    val longPinchRightOn = state.longPinchRightClickEnabled
+    val handLaser by SpatialHandLaserController.state.collectAsState()
+
+    var handPermissionGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                "com.picovr.permission.HAND_TRACKING",
+            ) == PackageManager.PERMISSION_GRANTED,
+        )
+    }
+
+    LaunchedEffect(isLaserMode) {
+        if (!isLaserMode) return@LaunchedEffect
+        var granted = ContextCompat.checkSelfPermission(
+            context,
+            "com.picovr.permission.HAND_TRACKING",
+        ) == PackageManager.PERMISSION_GRANTED
+        handPermissionGranted = granted
+        if (!granted) {
+            var ctx = context
+            while (ctx is ContextWrapper && ctx !is Activity) {
+                ctx = ctx.baseContext
+            }
+            if (ctx is Activity) {
+                ActivityCompat.requestPermissions(
+                    ctx,
+                    arrayOf("com.picovr.permission.HAND_TRACKING"),
+                    1042,
+                )
+            }
+            // Wait for user to approve PICO OS 6 runtime permission dialog, then immediately start tracking
+            for (attempt in 0 until 60) {
+                delay(500)
+                granted = ContextCompat.checkSelfPermission(
+                    context,
+                    "com.picovr.permission.HAND_TRACKING",
+                ) == PackageManager.PERMISSION_GRANTED
+                if (granted) {
+                    handPermissionGranted = true
+                    break
+                }
+            }
+        }
+    }
+
+    DisposableEffect(isLaserMode, handPermissionGranted) {
+        val started = isLaserMode && handPermissionGranted
+        if (started) {
+            SpatialHandLaserController.acquire()
+        }
+        onDispose {
+            if (started) {
+                SpatialHandLaserController.release()
+            }
+        }
+    }
+
+    // 90Hz Hand-Laser live desktop cursor movement + short-pinch left / long-pinch right / drag.
+    // Single persistent collector avoids 90Hz coroutine restarts and guarantees release of any held
+    // remote mouse button when the hand leaves FOV, disconnects, or leaves laser mode.
+    val latestLongPinchRight = androidx.compose.runtime.rememberUpdatedState(longPinchRightOn)
+
+    LaunchedEffect(isLaserMode, mouseModeOn, aetherState.isConnected, aetherSlot) {
+        if (!isLaserMode || !mouseModeOn || !aetherState.isConnected || aetherSlot == null) return@LaunchedEffect
+        var prevPinched = false
+        var leftDownSent = false
+        var rightFired = false
+        var pressOrigin = 0.5f to 0.5f
+        var lastNorm = 0.5f to 0.5f
+        var holdJob: Job? = null
+        try {
+            SpatialHandLaserController.state.collect { hl ->
+                if (!hl.handVisible) {
+                    holdJob?.cancel()
+                    holdJob = null
+                    if (prevPinched && leftDownSent) {
+                        aetherSlot.sendMouseButton(lastNorm.first, lastNorm.second, AetherMouseButton.LEFT, false)
+                    }
+                    prevPinched = false
+                    leftDownSent = false
+                    rightFired = false
+                    rightClickFlash = false
+                    return@collect
+                }
+                val nx = hl.normX
+                val ny = hl.normY
+                lastNorm = nx to ny
+                aetherSlot.sendPointerMove(nx, ny)
+                val nowPinched = hl.isPinched
+                if (nowPinched && !prevPinched) {
+                    prevPinched = true
+                    pressOrigin = nx to ny
+                    leftDownSent = false
+                    rightFired = false
+                    rightClickFlash = false
+                    holdJob?.cancel()
+                    if (latestLongPinchRight.value) {
+                        holdJob = launch {
+                            delay(420L)
+                            if (prevPinched && !leftDownSent) {
+                                rightFired = true
+                                rightClickFlash = true
+                                aetherSlot.sendMouseButton(pressOrigin.first, pressOrigin.second, AetherMouseButton.RIGHT, true)
+                                delay(30L)
+                                aetherSlot.sendMouseButton(pressOrigin.first, pressOrigin.second, AetherMouseButton.RIGHT, false)
+                            }
+                        }
+                    } else {
+                        leftDownSent = true
+                        aetherSlot.sendMouseButton(nx, ny, AetherMouseButton.LEFT, true)
+                    }
+                } else if (nowPinched && prevPinched) {
+                    if (!leftDownSent && !rightFired) {
+                        val moved = hypot(nx - pressOrigin.first, ny - pressOrigin.second)
+                        if (moved > 0.014f) {
+                            holdJob?.cancel()
+                            holdJob = null
+                            leftDownSent = true
+                            aetherSlot.sendMouseButton(pressOrigin.first, pressOrigin.second, AetherMouseButton.LEFT, true)
+                        }
+                    }
+                } else if (!nowPinched && prevPinched) {
+                    prevPinched = false
+                    holdJob?.cancel()
+                    holdJob = null
+                    if (leftDownSent) {
+                        aetherSlot.sendMouseButton(nx, ny, AetherMouseButton.LEFT, false)
+                    } else if (!rightFired) {
+                        aetherSlot.sendMouseButton(nx, ny, AetherMouseButton.LEFT, true)
+                        aetherSlot.sendMouseButton(nx, ny, AetherMouseButton.LEFT, false)
+                    }
+                    leftDownSent = false
+                    rightFired = false
+                    rightClickFlash = false
+                }
+            }
+        } finally {
+            holdJob?.cancel()
+            if (prevPinched && leftDownSent) {
+                aetherSlot.sendMouseButton(lastNorm.first, lastNorm.second, AetherMouseButton.LEFT, false)
+            }
+            rightClickFlash = false
+        }
+    }
+
+    val connectNow: () -> Unit = {
+        val slot = aetherSlot
+        val normalized = AetherTargetValidator.normalize(
+            rawHostOrShorthand = restoredTarget.hostId,
+            rawDirectAddr = restoredTarget.directAddr,
+            rawRelayUrl = restoredTarget.relayUrl,
+            qualityPreset = aetherState.qualityPreset,
+            targetFps = aetherState.targetFps,
+        )
+        if (slot != null && normalized != null) {
+            activeSurfaceRef?.takeIf { it.isValid }?.let { slot.attachSurface(it) }
+            slot.connect(
+                AetherConnectTarget(
+                    hostId = normalized.hostId,
+                    directAddr = normalized.directAddr,
+                    relayUrl = normalized.relayUrl,
+                    relayToken = normalized.relayToken,
+                    qualityPreset = normalized.qualityPreset,
+                    targetFps = normalized.targetFps,
+                ),
+            )
+        }
+    }
+
+    LaunchedEffect(aetherState.connectionState, aetherState.hostName) {
+        SpatialWorkspaceStore.updateAetherHost {
+            it.copy(
+                hostId = aetherState.hostId.ifBlank { restoredTarget.hostId },
+                hostName = aetherState.hostName.ifBlank { restoredTarget.hostName.ifBlank { it.hostName } },
+                directAddr = restoredTarget.directAddr.ifBlank { it.directAddr },
+                connected = aetherState.connectionState == AetherConnectionState.CONNECTED,
+                connecting = aetherState.connectionState == AetherConnectionState.CONNECTING,
+            )
+        }
+    }
+
+    LaunchedEffect(slotId, activeSurfaceRef, restoredTarget.hostId, restoredTarget.autoConnect) {
+        if (autoConnectTriggered) return@LaunchedEffect
+        if (!restoredTarget.autoConnect || restoredTarget.hostId.isBlank()) return@LaunchedEffect
+        if (aetherState.isConnected || aetherState.connectionState == AetherConnectionState.CONNECTING) {
+            autoConnectTriggered = true
+            return@LaunchedEffect
+        }
+        if (activeSurfaceRef == null) delay(180)
+        autoConnectTriggered = true
+        connectNow()
+    }
+
+    DisposableEffect(slotId) {
+        onDispose {
+            val ownedSurface = activeSurfaceRef
+            if (ownedSurface != null) {
+                aetherSlot?.detachSurface(ownedSurface)
+                ownedSurface.release()
+                activeSurfaceRef = null
+            }
+        }
+    }
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        // Compact status & action strip
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val dotColor = when (aetherState.connectionState) {
+                    AetherConnectionState.CONNECTED -> Color(0xFF23D19E)
+                    AetherConnectionState.CONNECTING -> Color(0xFFF5A629)
+                    AetherConnectionState.ERROR -> Color(0xFFEB4752)
+                    else -> Color(0xFF7FA6D6)
+                }
+                SpatialStatusDot(color = dotColor, sizeDp = 8.dp)
+                val hostLabel = aetherState.hostName.ifBlank { restoredTarget.hostName.ifBlank { "Windows PC" } }
+                val tel = aetherState.telemetry
+                val subtitle = if (aetherState.isConnected) {
+                    val fpsStr = tel?.let { String.format(Locale.US, "%.0f fps · %.1fms", it.fps, it.rttMs) } ?: "60 fps"
+                    "$hostLabel · ${aetherState.codec.uppercase(Locale.US)} ${aetherState.displayWidth}×${aetherState.displayHeight} · $fpsStr"
+                } else {
+                    "$hostLabel · ${if (isZh) "零重叠直嵌桌面" else "Cockpit Direct Stream"}"
+                }
+                Text(
+                    text = subtitle,
+                    color = tokens.primaryText.toComposeColor(),
+                    style = if (compact) SpatialTypography.meta else SpatialTypography.cardTitle,
+                    maxLines = 1,
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // Single unified segmented toggle for Eye+Pinch vs Hand-Laser (replaces multi-button clutter)
+                SpatialSegmentedControl(
+                    options = if (isZh) listOf("眼动", "激光") else listOf("Eye", "Laser"),
+                    selectedIndex = if (isLaserMode) 1 else 0,
+                    compact = true,
+                    onSelect = { idx ->
+                        val target = if (idx == 1) StreamControlMode.HAND_LASER_PRECISION else StreamControlMode.EYE_GAZE_PINCH
+                        if (target != controlMode) {
+                            SpatialWorkspaceStore.dispatch(WorkspaceAction.SetStreamControlMode(target))
+                        }
+                    },
+                )
+                if (isLaserMode && !compact) {
+                    SpatialGhostIconButton(
+                        text = if (isZh) "系统射线" else "OS Ray",
+                        compact = true,
+                        onClick = { openPicoInteractionModeDialog(context) },
+                    )
+                }
+                if (!aetherState.isConnected && compact && restoredTarget.hostId.isNotBlank()) {
+                    SpatialGlassButton(
+                        text = if (isZh) "连接" else "Connect",
+                        variant = GlassButtonVariant.PRIMARY,
+                        compact = true,
+                        loading = aetherState.connectionState == AetherConnectionState.CONNECTING,
+                        onClick = connectNow,
+                    )
+                }
+                SpatialGhostIconButton(
+                    text = "•••",
+                    active = showOverflowControls,
+                    compact = true,
+                    tooltipText = if (isZh) "串流控制与更多选项" else "Stream Controls",
+                    contentDesc = if (isZh) "更多串流控制" else "More Stream Controls",
+                    onClick = { showOverflowControls = !showOverflowControls },
+                )
+            }
+        }
+
+        // Progressive-disclosure overflow bar: keeps 16:9 canvas serene until user taps •••
+        if (showOverflowControls) {
+            val barShape = RoundedCornerShape(14.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(barShape)
+                    .background(tokens.cardFill.toComposeColor(alphaScale = 0.88f))
+                    .border(0.8.dp, tokens.borderColor.toComposeColor(alphaScale = 0.52f), barShape)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SpatialGhostIconButton(
+                    text = if (isZh) "长按右键" else "Hold=Right",
+                    active = longPinchRightOn,
+                    compact = true,
+                    onClick = { SpatialWorkspaceStore.dispatch(WorkspaceAction.ToggleLongPinchRightClick) },
+                )
+                if (isLaserMode) {
+                    SpatialGhostIconButton(
+                        text = if (isZh) "归中" else "Center",
+                        compact = true,
+                        onClick = { SpatialHandLaserController.recenter() },
+                    )
+                }
+                SpatialGhostIconButton(
+                    text = if (isZh) "系统 3D 射线" else "OS 3D Ray",
+                    compact = true,
+                    onClick = { openPicoInteractionModeDialog(context) },
+                )
+                if (aetherState.isConnected) {
+                    SpatialGhostIconButton(
+                        text = if (isZh) "关键帧" else "IDR",
+                        compact = true,
+                        onClick = { aetherSlot?.requestKeyframe() },
+                    )
+                    SpatialGhostIconButton(
+                        text = if (isZh) "断开" else "Disconnect",
+                        compact = true,
+                        onClick = {
+                            aetherSlot?.disconnect()
+                            showOverflowControls = false
+                        },
+                    )
+                }
+                SpatialGhostIconButton(
+                    text = if (isZh) "独立窗 ↗" else "Pop Out ↗",
+                    compact = true,
+                    onClick = {
+                        showOverflowControls = false
+                        onPopOutWindow()
+                    },
+                )
+            }
+        }
+
+        // Exact Aspect-Ratio Preserved 4K Video Stage (zero stretching/squashing on any window resize)
+        // + High-Visibility Eye-Gaze / Pointer Spatial Mouse Reticle
+        val surfaceShape = RoundedCornerShape(tokens.cardCornerRadiusDp.dp)
+        val streamAspect = remember(aetherState.displayWidth, aetherState.displayHeight) {
+            if (aetherState.displayWidth > 0 && aetherState.displayHeight > 0) {
+                (aetherState.displayWidth.toFloat() / aetherState.displayHeight.toFloat()).coerceIn(1.1f, 3.6f)
+            } else {
+                16f / 9f
+            }
+        }
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .clip(surfaceShape)
+                .background(Color(0xEC04070E))
+                .border(
+                    width = if (pointerHovered || pointerPressed) 1.8.dp else tokens.cardBorderWidthDp.dp,
+                    color = if (pointerHovered || pointerPressed) {
+                        tokens.accent.toComposeColor(alphaScale = 0.92f)
+                    } else {
+                        tokens.borderColor.toComposeColor(alphaScale = 0.85f)
+                    },
+                    shape = surfaceShape,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            val containerAspect = if (maxHeight.value > 0f) maxWidth.value / maxHeight.value else streamAspect
+            val fittedWidth = if (containerAspect > streamAspect) {
+                (maxHeight.value * streamAspect).dp
+            } else {
+                maxWidth
+            }
+            val fittedHeight = if (containerAspect > streamAspect) {
+                maxHeight
+            } else {
+                (maxWidth.value / streamAspect).dp
+            }
+
+            Box(
+                modifier = Modifier
+                    .width(fittedWidth)
+                    .height(fittedHeight)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF060912))
+                    .onSizeChanged { canvasSize = it }
+                    .pointerInput(state.surfaceState.activeButton, aetherState.isConnected, canvasSize, mouseModeOn, longPinchRightOn) {
+                        if (!aetherState.isConnected) return@pointerInput
+                        var held = false
+                        var leftDownSent = false
+                        var rightClickFired = false
+                        var pressStartPx = 0f to 0f
+                        var pressStartNorm = 0.5f to 0.5f
+                        var last = 0.5f to 0.5f
+                        var holdJob: Job? = null
+                        val defaultBtn = if (state.surfaceState.activeButton == PointerButton.SECONDARY) {
+                            AetherMouseButton.RIGHT
+                        } else {
+                            AetherMouseButton.LEFT
+                        }
+                        try {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    val change = event.changes.firstOrNull() ?: continue
+                                    val w = canvasSize.width.toFloat().coerceAtLeast(1f)
+                                    val h = canvasSize.height.toFloat().coerceAtLeast(1f)
+                                    val normX = (change.position.x / w).coerceIn(0f, 1f)
+                                    val normY = (change.position.y / h).coerceIn(0f, 1f)
+                                    last = normX to normY
+                                    localCursorNorm = last
+                                    if (!mouseModeOn) continue
+                                    when (event.type) {
+                                        PointerEventType.Enter, PointerEventType.Move -> {
+                                            pointerHovered = true
+                                            aetherSlot?.sendPointerMove(normX, normY)
+                                            if (held && !leftDownSent && !rightClickFired) {
+                                                val distPx = hypot(
+                                                    change.position.x - pressStartPx.first,
+                                                    change.position.y - pressStartPx.second,
+                                                )
+                                                if (distPx > 14f) {
+                                                    // User is dragging -> cancel long-press right-click and start left drag
+                                                    holdJob?.cancel()
+                                                    leftDownSent = true
+                                                    aetherSlot?.sendMouseButton(
+                                                        pressStartNorm.first,
+                                                        pressStartNorm.second,
+                                                        AetherMouseButton.LEFT,
+                                                        true,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        PointerEventType.Press -> {
+                                            pointerHovered = true
+                                            pointerPressed = true
+                                            rightClickFlash = false
+                                            held = true
+                                            leftDownSent = false
+                                            rightClickFired = false
+                                            pressStartPx = change.position.x to change.position.y
+                                            pressStartNorm = normX to normY
+                                            change.consume()
+                                            aetherSlot?.sendPointerMove(normX, normY)
+                                            holdJob?.cancel()
+                                            if (longPinchRightOn && defaultBtn == AetherMouseButton.LEFT) {
+                                                holdJob = gestureScope.launch {
+                                                    delay(420L)
+                                                    if (held && !leftDownSent) {
+                                                        rightClickFired = true
+                                                        rightClickFlash = true
+                                                        aetherSlot?.sendMouseButton(
+                                                            pressStartNorm.first,
+                                                            pressStartNorm.second,
+                                                            AetherMouseButton.RIGHT,
+                                                            true,
+                                                        )
+                                                        delay(30L)
+                                                        aetherSlot?.sendMouseButton(
+                                                            pressStartNorm.first,
+                                                            pressStartNorm.second,
+                                                            AetherMouseButton.RIGHT,
+                                                            false,
+                                                        )
+                                                    }
+                                                }
+                                            } else {
+                                                leftDownSent = true
+                                                aetherSlot?.sendMouseButton(normX, normY, defaultBtn, true)
+                                            }
+                                        }
+                                        PointerEventType.Release -> {
+                                            holdJob?.cancel()
+                                            pointerPressed = false
+                                            rightClickFlash = false
+                                            change.consume()
+                                            if (held) {
+                                                if (leftDownSent) {
+                                                    aetherSlot?.sendMouseButton(normX, normY, defaultBtn, false)
+                                                } else if (!rightClickFired) {
+                                                    // Quick pinch (< 420ms) -> instant Left Click
+                                                    aetherSlot?.sendMouseButton(normX, normY, AetherMouseButton.LEFT, true)
+                                                    aetherSlot?.sendMouseButton(normX, normY, AetherMouseButton.LEFT, false)
+                                                }
+                                            }
+                                            held = false
+                                            leftDownSent = false
+                                            rightClickFired = false
+                                        }
+                                        PointerEventType.Exit -> {
+                                            holdJob?.cancel()
+                                            pointerHovered = false
+                                            if (held && leftDownSent) {
+                                                aetherSlot?.sendMouseButton(last.first, last.second, defaultBtn, false)
+                                            }
+                                            held = false
+                                            leftDownSent = false
+                                            rightClickFired = false
+                                            pointerPressed = false
+                                            rightClickFlash = false
+                                        }
+                                        PointerEventType.Scroll -> {
+                                            aetherSlot?.sendMouseScroll(change.scrollDelta.x, change.scrollDelta.y)
+                                        }
+                                        else -> Unit
+                                    }
+                                }
+                            }
+                        } finally {
+                            holdJob?.cancel()
+                            if (held && leftDownSent) {
+                                aetherSlot?.sendMouseButton(last.first, last.second, defaultBtn, false)
+                            }
+                            pointerPressed = false
+                            rightClickFlash = false
+                        }
+                    }
+                    .onPreviewKeyEvent { keyEvent ->
+                        if (aetherState.isConnected) {
+                            val pressed = keyEvent.type == KeyEventType.KeyDown
+                            val released = keyEvent.type == KeyEventType.KeyUp
+                            if (pressed || released) {
+                                return@onPreviewKeyEvent aetherSlot?.sendAndroidKeyCode(keyEvent.key.nativeKeyCode, pressed) == true
+                            }
+                        }
+                        false
+                    },
+            ) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        TextureView(ctx).apply {
+                            isOpaque = false
+                            isClickable = false
+                            isFocusable = false
+                            isFocusableInTouchMode = false
+                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                    val surf = Surface(st)
+                                    activeSurfaceRef?.release()
+                                    activeSurfaceRef = surf
+                                    aetherSlot?.attachSurface(surf)
+                                }
+                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
+                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                    val owned = activeSurfaceRef
+                                    if (owned != null) {
+                                        aetherSlot?.detachSurface(owned)
+                                        owned.release()
+                                        activeSurfaceRef = null
+                                    }
+                                    return true
+                                }
+                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                            }
+                        }
+                    },
+                )
+
+                if (!aetherState.isConnected) {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(18.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (aetherState.connectionState == AetherConnectionState.CONNECTING) {
+                            SpatialSpinner(sizeDp = 28.dp, color = tokens.accent.toComposeColor(), strokeWidthDp = 2.8.dp)
+                        }
+                        SpatialStatusTag(
+                            text = when (aetherState.connectionState) {
+                                AetherConnectionState.CONNECTING -> if (isZh) "正在连接 ${restoredTarget.hostName.ifBlank { "Windows PC" }}…" else "Connecting PC…"
+                                AetherConnectionState.ERROR -> if (isZh) "连接中断 · 点击重连" else "Connection Error"
+                                else -> if (isZh) "16:9 4K 电脑串流就绪" else "16:9 4K Stream Ready"
+                            },
+                            accent = if (aetherState.connectionState == AetherConnectionState.ERROR) Color(0xFFEB4752) else tokens.accent.toComposeColor(),
+                        )
+                        if (aetherState.connectionState != AetherConnectionState.CONNECTING && restoredTarget.hostId.isNotBlank()) {
+                            SpatialGlassButton(
+                                text = if (isZh) "连接 ${restoredTarget.hostName.ifBlank { "Windows PC" }}" else "Connect PC",
+                                variant = GlassButtonVariant.PRIMARY,
+                                compact = true,
+                                onClick = connectNow,
+                            )
+                        }
+                    }
+                } else {
+                    if (isLaserMode) {
+                        // Precision Hand-Laser Mode: live 90Hz virtual laser beam + pinpoint dot (no eye-gaze grid)
+                        if (handLaser.handVisible) {
+                            SpatialHandLaserOverlay(
+                                normX = handLaser.normX,
+                                normY = handLaser.normY,
+                                usingRightHand = handLaser.usingRightHand,
+                                pressed = handLaser.isPinched,
+                                rightClickActive = rightClickFlash,
+                            )
+                        } else {
+                            SpatialStatusTag(
+                                text = when {
+                                    !handPermissionGranted -> if (isZh) "请先允许手势追踪权限，或点「系统射线」切换 PICO 原生 3D 手势射线" else "Grant Hand Tracking or tap OS Ray"
+                                    !handLaser.supported -> if (isZh) "共享空间由系统接管 3D 射线 · 点「系统射线」开启 PICO 原生手势激光" else "Tap OS Ray for native PICO 3D Hand Laser"
+                                    else -> if (isZh) "手势激光就绪 · 抬手对准画面（或点「系统射线」切原生 3D 射线）" else "Hand Laser Ready · Raise hand or tap OS Ray"
+                                },
+                                accent = Color(0xFF38F2FF),
+                            )
+                        }
+                    } else {
+                        // Eye+Pinch Mode: 16ms instant-snap 90Hz compositor Eye-Gaze Focus Reticle Grid
+                        SpatialEyeGazeCursorGrid(
+                            enabled = eyeCursorOn,
+                            columns = if (compact) 16 else 28,
+                            rows = if (compact) 9 else 16,
+                        )
+                    }
+
+                    // Transient press pulse ONLY while fingers are actively pinched — ZERO lingering click stamp after release!
+                    if (mouseModeOn && pointerPressed && canvasSize.width > 0 && canvasSize.height > 0) {
+                        val (nx, ny) = localCursorNorm
+                        val reticleSizeDp = if (rightClickFlash) 30.dp else 22.dp
+                        val reticlePx = with(density) { reticleSizeDp.roundToPx() }
+                        val px = (nx * canvasSize.width).roundToInt() - reticlePx / 2
+                        val py = (ny * canvasSize.height).roundToInt() - reticlePx / 2
+                        val pulseColor = if (rightClickFlash) Color(0xFFF5A629) else Color(0xFF23D19E)
+                        Box(
+                            modifier = Modifier
+                                .offset { IntOffset(px, py) }
+                                .size(reticleSizeDp)
+                                .clip(CircleShape)
+                                .background(pulseColor.copy(alpha = 0.22f))
+                                .border(2.2.dp, pulseColor, CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Zero-overlap embedded Spatial Cinema Theater deck rendered directly in the Center Cockpit Deck.
+ */
+@Composable
+fun EmbeddedCinemaTheaterDeck(
+    state: WorkspaceState,
+    strings: WorkbenchStrings,
+    onPopOutWindow: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val tokens = LocalSpatialThemeTokens.current
+    val cinema = state.cinemaState
+    val isZh = strings.language == ResolvedLanguage.ZH_CN
+    var playerRef by remember { mutableStateOf<MediaPlayer?>(null) }
+    var isPrepared by remember { mutableStateOf(false) }
+    var cinemaSurfaceRef by remember { mutableStateOf<Surface?>(null) }
+
+    LaunchedEffect(cinema.isPlaying, playerRef, isPrepared) {
+        val mp = playerRef ?: return@LaunchedEffect
+        if (!isPrepared) return@LaunchedEffect
+        runCatching {
+            if (cinema.isPlaying && !mp.isPlaying) mp.start()
+            else if (!cinema.isPlaying && mp.isPlaying) mp.pause()
+        }
+    }
+
+    DisposableEffect(cinemaSurfaceRef, cinema.sourceUrl) {
+        val surf = cinemaSurfaceRef
+        var created: MediaPlayer? = null
+        isPrepared = false
+        if (surf != null && surf.isValid) {
+            created = MediaPlayer().apply {
+                setSurface(surf)
+                isLooping = true
+                setVolume(0.35f, 0.35f)
+                setOnPreparedListener { mp ->
+                    isPrepared = true
+                    if (SpatialWorkspaceStore.state.value.cinemaState.isPlaying) {
+                        mp.start()
+                    }
+                }
+                runCatching {
+                    if (cinema.sourceUrl.isBlank()) {
+                        val rawUri = Uri.parse("android.resource://${context.packageName}/${R.raw.demo_cinema}")
+                        setDataSource(context, rawUri)
+                    } else {
+                        setDataSource(cinema.sourceUrl)
+                    }
+                    prepareAsync()
+                }
+            }
+            playerRef = created
+        }
+        onDispose {
+            runCatching {
+                created?.stop()
+                created?.release()
+            }
+            if (playerRef === created) {
+                playerRef = null
+            }
+            isPrepared = false
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            cinemaSurfaceRef?.release()
+            cinemaSurfaceRef = null
+        }
+    }
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = cinema.activeTitle,
+                    color = tokens.primaryText.toComposeColor(),
+                    style = SpatialTypography.sectionTitle,
+                )
+                Text(
+                    text = "${cinema.aspectRatio.label} · ${if (cinema.theaterDimming) strings.theaterDimOn else strings.theaterDimOff}",
+                    color = tokens.secondaryText.toComposeColor(),
+                    style = SpatialTypography.meta,
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SpatialGlassButton(
+                    text = if (cinema.isPlaying) strings.pauseButton else strings.playButton,
+                    variant = GlassButtonVariant.PRIMARY,
+                    compact = true,
+                    onClick = {
+                        SpatialWorkspaceStore.dispatch(
+                            WorkspaceAction.UpdateCinemaState { it.copy(isPlaying = !it.isPlaying) },
+                        )
+                    },
+                )
+                SpatialSegmentedControl(
+                    options = listOf("16:9", "21:9"),
+                    selectedIndex = if (cinema.aspectRatio == CinemaAspectRatio.WIDESCREEN_16_9) 0 else 1,
+                    compact = true,
+                    onSelect = { idx ->
+                        val next = if (idx == 0) CinemaAspectRatio.WIDESCREEN_16_9 else CinemaAspectRatio.CINEMASCOPE_21_9
+                        SpatialWorkspaceStore.dispatch(
+                            WorkspaceAction.UpdateCinemaState { it.copy(aspectRatio = next) },
+                        )
+                    },
+                )
+                SpatialGhostIconButton(
+                    text = if (isZh) "调光" else "Dim",
+                    active = cinema.theaterDimming,
+                    compact = true,
+                    onClick = {
+                        SpatialWorkspaceStore.dispatch(
+                            WorkspaceAction.UpdateCinemaState { it.copy(theaterDimming = !it.theaterDimming) },
+                        )
+                    },
+                )
+                SpatialGhostIconButton(
+                    text = "↗",
+                    compact = true,
+                    tooltipText = if (isZh) "独立窗" else "Pop Out",
+                    contentDesc = if (isZh) "弹出独立影院窗" else "Pop Out Cinema",
+                    onClick = onPopOutWindow,
+                )
+            }
+        }
+
+        val shape = RoundedCornerShape(tokens.cardCornerRadiusDp.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .clip(shape)
+                .background(Color(0xF004060C))
+                .border(tokens.cardBorderWidthDp.dp, tokens.borderColor.toComposeColor(), shape),
+            contentAlignment = Alignment.Center,
+        ) {
+            AndroidView(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .aspectRatio(cinema.aspectRatio.ratio, matchHeightConstraintsFirst = true),
+                factory = { ctx ->
+                    TextureView(ctx).apply {
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                cinemaSurfaceRef?.release()
+                                cinemaSurfaceRef = Surface(st)
+                            }
+                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
+                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                cinemaSurfaceRef?.release()
+                                cinemaSurfaceRef = null
+                                return true
+                            }
+                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                        }
+                    }
+                },
+            )
+        }
+    }
+}
+
+/**
+ * Wide Aircraft-Style Overhead Cockpit Dashboard mounted above HomePage (zero overlap)
+ * when `expandedTopDeck` is enabled (default in `ALL_IN_ONE_DASHBOARD`, toggleable in Custom Layout).
+ */
+@Composable
+fun OverheadCockpitDashboardDeck(
+    summary: AppRuntimeSummary,
+    activePack: EnvironmentPackSpec,
+    aetherHost: AetherPairedHostSummary,
+    state: WorkspaceState,
+    loadingTask: SpatialLoadingTask?,
+    strings: WorkbenchStrings,
+    onSwitchCenterDeck: (CenterDeckModule) -> Unit,
+    onQuickCycleScene: () -> Unit,
+    onQuickCycleTheme: () -> Unit,
+) {
+    val tokens = LocalSpatialThemeTokens.current
+    val isZh = strings.language == ResolvedLanguage.ZH_CN
+    val shape = RoundedCornerShape(tokens.cardCornerRadiusDp.dp)
+    val healthColor = when (summary.health) {
+        AppHealthState.NOMINAL -> Color(0xFF60A5FA)
+        AppHealthState.ACTIVE_WORK -> Color(0xFF23D19E)
+        AppHealthState.ATTENTION_NEEDED -> Color(0xFFF5A629)
+        AppHealthState.INTERRUPTED -> Color(0xFFEB4752)
+    }
+
+    Row(
+        modifier = Modifier
+            .width(1120.dp)
+            .height(104.dp)
+            .clip(shape)
+            .backgroundMaterial(true, Material.Thick)
+            .background(tokens.panelFill.toComposeColor(alphaScale = 0.96f))
+            .border(tokens.panelBorderWidthDp.dp, tokens.borderColor.toComposeColor(alphaScale = 0.92f), shape)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // Instrument 1: AI Fleet Status
+        SpatialGlassCard(
+            modifier = Modifier.weight(1.1f).fillMaxHeight(),
+            contentPaddingDp = 10.dp,
+            onClick = { onSwitchCenterDeck(CenterDeckModule.AGENT_WORKBENCH) },
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SpatialStatusDot(color = healthColor, sizeDp = 8.dp)
+                Text(
+                    text = if (isZh) "智能体中枢 · ${strings.healthLabel(summary.health)}" else "AI Fleet · ${strings.healthLabel(summary.health)}",
+                    color = tokens.primaryText.toComposeColor(),
+                    style = SpatialTypography.cardTitle,
+                    maxLines = 1,
+                )
+            }
+            Text(
+                text = "${if (isZh) "运行" else "Running"} ${summary.runningAgents} · ${if (isZh) "待批" else "Pending"} ${summary.pendingApprovals}",
+                color = tokens.secondaryText.toComposeColor(),
+                style = SpatialTypography.meta,
+                maxLines = 1,
+            )
+        }
+
+        // Instrument 2: AetherDesk 4K PC Link
+        SpatialGlassCard(
+            modifier = Modifier.weight(1.1f).fillMaxHeight(),
+            contentPaddingDp = 10.dp,
+            onClick = { onSwitchCenterDeck(CenterDeckModule.PC_STREAM_FULL) },
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SpatialStatusDot(
+                    color = if (aetherHost.connected) Color(0xFF23D19E) else Color(0xFF38BDF8),
+                    sizeDp = 8.dp,
+                )
+                Text(
+                    text = aetherHost.hostName.ifBlank { "Windows PC" },
+                    color = tokens.primaryText.toComposeColor(),
+                    style = SpatialTypography.cardTitle,
+                    maxLines = 1,
+                )
+            }
+            Text(
+                text = if (aetherHost.connected) {
+                    if (isZh) "4K P2P 实时串流中" else "4K P2P Live"
+                } else {
+                    if (isZh) "点击切至主屏串流" else "Tap for 4K Stream"
+                },
+                color = tokens.secondaryText.toComposeColor(),
+                style = SpatialTypography.meta,
+                maxLines = 1,
+            )
+        }
+
+        // Instrument 3: Cinema / Media
+        SpatialGlassCard(
+            modifier = Modifier.weight(1.0f).fillMaxHeight(),
+            contentPaddingDp = 10.dp,
+            onClick = { onSwitchCenterDeck(CenterDeckModule.CINEMA_THEATER) },
+        ) {
+            Text(
+                text = if (isZh) "空间巨幕影院" else "Spatial Cinema",
+                color = tokens.primaryText.toComposeColor(),
+                style = SpatialTypography.cardTitle,
+                maxLines = 1,
+            )
+            Text(
+                text = "${state.cinemaState.aspectRatio.label} · ${if (state.cinemaState.isPlaying) (if (isZh) "播放中" else "Playing") else (if (isZh) "已暂停" else "Paused")}",
+                color = tokens.secondaryText.toComposeColor(),
+                style = SpatialTypography.meta,
+                maxLines = 1,
+            )
+        }
+
+        // Instrument 4: Scene / Theme Quick Dial or Loading Status
+        SpatialGlassCard(
+            modifier = Modifier.weight(1.3f).fillMaxHeight(),
+            contentPaddingDp = 10.dp,
+        ) {
+            if (loadingTask != null) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SpatialSpinner(sizeDp = 15.dp, color = tokens.accent.toComposeColor())
+                    Text(
+                        text = if (isZh) loadingTask.labelZh else loadingTask.labelEn,
+                        color = tokens.primaryText.toComposeColor(),
+                        style = SpatialTypography.meta,
+                        maxLines = 2,
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val overheadEnvLabel = when (state.activeStageMode) {
+                        null -> if (isZh) "PICO 系统环境" else "PICO System Env"
+                        com.spatialworkbench.agentworkbench.workspace.StageImmersionMode.MIXED -> if (isZh) "MR 实景透视" else "MR Passthrough"
+                        else -> strings.environmentPackName(activePack)
+                    }
+                    Text(
+                        text = overheadEnvLabel,
+                        color = tokens.primaryText.toComposeColor(),
+                        style = SpatialTypography.meta,
+                        maxLines = 1,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        SpatialGhostIconButton(
+                            text = if (isZh) "壁纸" else "Env",
+                            compact = true,
+                            onClick = onQuickCycleScene,
+                        )
+                        SpatialGhostIconButton(
+                            text = if (isZh) "主题" else "Theme",
+                            compact = true,
+                            onClick = onQuickCycleTheme,
+                        )
+                    }
+                }
+                Text(
+                    text = "${strings.uiThemeLabel(state.effectiveUiTheme)} · ${state.effectiveWingCurveDegrees.toInt()}°",
+                    color = tokens.secondaryText.toComposeColor(),
+                    style = SpatialTypography.meta,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}

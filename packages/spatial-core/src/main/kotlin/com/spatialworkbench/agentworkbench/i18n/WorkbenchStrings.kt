@@ -5,6 +5,7 @@ import com.spatialworkbench.agentworkbench.input.InputSourceModality
 import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
+import com.spatialworkbench.agentworkbench.spatialkit.CenterDeckModule
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec
 import com.spatialworkbench.agentworkbench.spatialkit.MrSurfaceKind
 import com.spatialworkbench.agentworkbench.spatialkit.SceneDirectionPreset
@@ -12,6 +13,7 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialLayoutProfile
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
 import com.spatialworkbench.agentworkbench.spatialkit.WingSlotModule
+import com.spatialworkbench.agentworkbench.spatialkit.WorkspaceWindowTopology
 import com.spatialworkbench.agentworkbench.workspace.AgentSession
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
@@ -200,17 +202,57 @@ data class WorkbenchStrings(
 
     fun uiThemeLabel(themeId: SpatialUiThemeId): String = when (language) {
         ResolvedLanguage.ZH_CN -> when (themeId) {
-            SpatialUiThemeId.ALPINE_GLASS -> "自然浅玻璃"
-            SpatialUiThemeId.MIDNIGHT_COCKPIT -> "暗夜烟熏"
-            SpatialUiThemeId.WARM_ATELIER -> "暖调象牙"
+            SpatialUiThemeId.ALPINE_GLASS -> "冰川玻璃"
+            SpatialUiThemeId.MIDNIGHT_COCKPIT -> "暗夜影院"
+            SpatialUiThemeId.WARM_ATELIER -> "暖木工坊"
             SpatialUiThemeId.MR_ADAPTIVE -> "MR 高对比"
+            SpatialUiThemeId.CYBER_HUD -> "战术 HUD"
+            SpatialUiThemeId.ZEN_PAPER -> "极简纸墨"
         }
 
         ResolvedLanguage.EN_US -> when (themeId) {
-            SpatialUiThemeId.ALPINE_GLASS -> "Alpine Glass"
-            SpatialUiThemeId.MIDNIGHT_COCKPIT -> "Midnight Glass"
+            SpatialUiThemeId.ALPINE_GLASS -> "Vision Glass"
+            SpatialUiThemeId.MIDNIGHT_COCKPIT -> "Midnight"
             SpatialUiThemeId.WARM_ATELIER -> "Warm Atelier"
             SpatialUiThemeId.MR_ADAPTIVE -> "MR Adaptive"
+            SpatialUiThemeId.CYBER_HUD -> "Tactical HUD"
+            SpatialUiThemeId.ZEN_PAPER -> "Zen Paper"
+        }
+    }
+
+    fun centerDeckLabel(module: CenterDeckModule): String = when (language) {
+        ResolvedLanguage.ZH_CN -> when (module) {
+            CenterDeckModule.AGENT_WORKBENCH -> "AI 工作台"
+            CenterDeckModule.PC_STREAM_FULL -> "4K 电脑桌面"
+            CenterDeckModule.CINEMA_THEATER -> "空间巨幕"
+            CenterDeckModule.HYBRID_SPLIT -> "双联驾驶舱"
+        }
+
+        ResolvedLanguage.EN_US -> when (module) {
+            CenterDeckModule.AGENT_WORKBENCH -> "AI Workbench"
+            CenterDeckModule.PC_STREAM_FULL -> "4K PC Desktop"
+            CenterDeckModule.CINEMA_THEATER -> "Spatial Cinema"
+            CenterDeckModule.HYBRID_SPLIT -> "Dual Cockpit"
+        }
+    }
+
+    fun windowTopologyName(topology: WorkspaceWindowTopology): String = when (language) {
+        ResolvedLanguage.ZH_CN -> when (topology) {
+            WorkspaceWindowTopology.SOLO_COCKPIT -> "AI 三联舱"
+            WorkspaceWindowTopology.STREAM_WORKSTATION -> "PC 串流主驾"
+            WorkspaceWindowTopology.CINEMA_MONITOR -> "影院盯盘舱"
+            WorkspaceWindowTopology.MULTI_WINDOW_PRO -> "全能驾驶舱"
+            WorkspaceWindowTopology.FOCUS_SINGLE -> "专注单屏"
+            WorkspaceWindowTopology.CUSTOM_COCKPIT -> "自定义布局"
+        }
+
+        ResolvedLanguage.EN_US -> when (topology) {
+            WorkspaceWindowTopology.SOLO_COCKPIT -> "AI Trio"
+            WorkspaceWindowTopology.STREAM_WORKSTATION -> "PC Stream Deck"
+            WorkspaceWindowTopology.CINEMA_MONITOR -> "Cinema Watch"
+            WorkspaceWindowTopology.MULTI_WINDOW_PRO -> "Full Cockpit"
+            WorkspaceWindowTopology.FOCUS_SINGLE -> "Focus Single"
+            WorkspaceWindowTopology.CUSTOM_COCKPIT -> "Custom Layout"
         }
     }
 
@@ -507,6 +549,11 @@ data class WorkbenchStrings(
                 val raw = event.removePrefix("Layout profile: ")
                 val p = SpatialLayoutProfile.entries.firstOrNull { it.name == raw }
                 "空间布局：${p?.let(::layoutProfileName) ?: raw}"
+            }
+            event.startsWith("Layout topology: ") -> {
+                val raw = event.removePrefix("Layout topology: ")
+                val t = WorkspaceWindowTopology.entries.firstOrNull { it.name == raw }
+                "布局方案：${t?.let(::windowTopologyName) ?: raw}"
             }
             event.startsWith("Preset applied: ") -> {
                 val raw = event.removePrefix("Preset applied: ")

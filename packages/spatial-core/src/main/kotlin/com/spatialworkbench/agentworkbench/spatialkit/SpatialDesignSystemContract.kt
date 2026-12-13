@@ -11,6 +11,8 @@ enum class SpatialUiThemeId {
     MIDNIGHT_COCKPIT,
     WARM_ATELIER,
     MR_ADAPTIVE,
+    CYBER_HUD,
+    ZEN_PAPER,
 }
 
 /**
@@ -91,6 +93,12 @@ data class SpatialSurfaceTokens(
     val isDarkSurface: Boolean,
     val windowCornerRadiusDp: Int = 32,
     val multiWindowGapDp: Int = 56,
+    val cardCornerRadiusDp: Int = 20,
+    val buttonCornerRadiusDp: Int = 999,
+    val panelBorderWidthDp: Float = 1.0f,
+    val cardBorderWidthDp: Float = 1.0f,
+    val useAccentTopBar: Boolean = false,
+    val compactDensity: Boolean = false,
     val panelFill: SpatialColorRgba,
     val cardFill: SpatialColorRgba,
     val elevatedFill: SpatialColorRgba,
@@ -107,64 +115,119 @@ object SpatialDesignSystemRegistry {
     const val PICO_WINDOW_CORNER_RADIUS_DP = 32
     const val PICO_MULTI_WINDOW_GAP_DP = 56
 
+    // Anti-halation smoked-glass palettes calibrated for Micro-OLED + Pancake optics:
+    // deep low-glare glass backings (>10:1 primary / >7:1 secondary contrast), restrained hairline rims,
+    // and soft pearl text (~94% luma) to eliminate white-on-glass bloom and Pancake halo.
     private val alpineGlass = SpatialSurfaceTokens(
         themeId = SpatialUiThemeId.ALPINE_GLASS,
         isDarkSurface = true,
-        panelFill = SpatialColorRgba(0.15f, 0.24f, 0.34f, 0.74f),
-        cardFill = SpatialColorRgba(0.21f, 0.32f, 0.44f, 0.68f),
-        elevatedFill = SpatialColorRgba(0.25f, 0.38f, 0.52f, 0.78f),
-        borderColor = SpatialColorRgba(0.78f, 0.90f, 1.00f, 0.58f),
-        primaryText = SpatialColorRgba(0.96f, 0.99f, 1.00f, 1.0f),
-        secondaryText = SpatialColorRgba(0.80f, 0.89f, 0.96f, 1.0f),
-        accent = SpatialColorRgba(0.22f, 0.78f, 0.98f, 1.0f),
-        accentSoft = SpatialColorRgba(0.22f, 0.78f, 0.98f, 0.22f),
-        augmentBarFill = SpatialColorRgba(0.13f, 0.22f, 0.32f, 0.86f),
-        augmentBarBorder = SpatialColorRgba(0.80f, 0.92f, 1.00f, 0.65f),
+        panelFill = SpatialColorRgba(0.07f, 0.11f, 0.17f, 0.90f),
+        cardFill = SpatialColorRgba(0.10f, 0.15f, 0.23f, 0.92f),
+        elevatedFill = SpatialColorRgba(0.14f, 0.20f, 0.30f, 0.94f),
+        borderColor = SpatialColorRgba(0.68f, 0.80f, 0.94f, 0.26f),
+        primaryText = SpatialColorRgba(0.94f, 0.96f, 0.98f, 1.0f),
+        secondaryText = SpatialColorRgba(0.75f, 0.82f, 0.90f, 1.0f),
+        accent = SpatialColorRgba(0.22f, 0.68f, 0.90f, 1.0f),
+        accentSoft = SpatialColorRgba(0.22f, 0.68f, 0.90f, 0.24f),
+        augmentBarFill = SpatialColorRgba(0.06f, 0.10f, 0.16f, 0.94f),
+        augmentBarBorder = SpatialColorRgba(0.70f, 0.82f, 0.95f, 0.30f),
     )
 
     private val midnightCockpit = SpatialSurfaceTokens(
         themeId = SpatialUiThemeId.MIDNIGHT_COCKPIT,
         isDarkSurface = true,
-        panelFill = SpatialColorRgba(0.06f, 0.09f, 0.16f, 0.88f),
-        cardFill = SpatialColorRgba(0.10f, 0.14f, 0.24f, 0.84f),
-        elevatedFill = SpatialColorRgba(0.14f, 0.20f, 0.32f, 0.90f),
-        borderColor = SpatialColorRgba(0.45f, 0.62f, 0.84f, 0.34f),
-        primaryText = SpatialColorRgba(0.95f, 0.97f, 1.00f, 1.0f),
-        secondaryText = SpatialColorRgba(0.64f, 0.74f, 0.86f, 1.0f),
-        accent = SpatialColorRgba(0.22f, 0.74f, 0.97f, 1.0f),
-        accentSoft = SpatialColorRgba(0.22f, 0.74f, 0.97f, 0.18f),
-        augmentBarFill = SpatialColorRgba(0.05f, 0.08f, 0.15f, 0.94f),
-        augmentBarBorder = SpatialColorRgba(0.45f, 0.65f, 0.88f, 0.42f),
+        panelFill = SpatialColorRgba(0.05f, 0.07f, 0.12f, 0.93f),
+        cardFill = SpatialColorRgba(0.09f, 0.12f, 0.19f, 0.94f),
+        elevatedFill = SpatialColorRgba(0.13f, 0.17f, 0.26f, 0.96f),
+        borderColor = SpatialColorRgba(0.54f, 0.68f, 0.86f, 0.24f),
+        primaryText = SpatialColorRgba(0.93f, 0.95f, 0.98f, 1.0f),
+        secondaryText = SpatialColorRgba(0.72f, 0.79f, 0.88f, 1.0f),
+        accent = SpatialColorRgba(0.24f, 0.66f, 0.88f, 1.0f),
+        accentSoft = SpatialColorRgba(0.24f, 0.66f, 0.88f, 0.22f),
+        augmentBarFill = SpatialColorRgba(0.04f, 0.06f, 0.11f, 0.95f),
+        augmentBarBorder = SpatialColorRgba(0.54f, 0.68f, 0.88f, 0.28f),
     )
 
     private val warmAtelier = SpatialSurfaceTokens(
         themeId = SpatialUiThemeId.WARM_ATELIER,
         isDarkSurface = true,
-        panelFill = SpatialColorRgba(0.18f, 0.14f, 0.11f, 0.86f),
-        cardFill = SpatialColorRgba(0.25f, 0.19f, 0.15f, 0.82f),
-        elevatedFill = SpatialColorRgba(0.32f, 0.24f, 0.18f, 0.90f),
-        borderColor = SpatialColorRgba(0.92f, 0.78f, 0.62f, 0.36f),
-        primaryText = SpatialColorRgba(0.99f, 0.96f, 0.92f, 1.0f),
-        secondaryText = SpatialColorRgba(0.86f, 0.76f, 0.66f, 1.0f),
-        accent = SpatialColorRgba(0.93f, 0.63f, 0.18f, 1.0f),
-        accentSoft = SpatialColorRgba(0.93f, 0.63f, 0.18f, 0.20f),
-        augmentBarFill = SpatialColorRgba(0.16f, 0.12f, 0.09f, 0.92f),
-        augmentBarBorder = SpatialColorRgba(0.92f, 0.78f, 0.60f, 0.42f),
+        cardCornerRadiusDp = 16,
+        buttonCornerRadiusDp = 14,
+        panelBorderWidthDp = 1.25f,
+        cardBorderWidthDp = 1.1f,
+        useAccentTopBar = true,
+        panelFill = SpatialColorRgba(0.11f, 0.08f, 0.06f, 0.92f),
+        cardFill = SpatialColorRgba(0.16f, 0.12f, 0.09f, 0.93f),
+        elevatedFill = SpatialColorRgba(0.21f, 0.16f, 0.12f, 0.95f),
+        borderColor = SpatialColorRgba(0.84f, 0.70f, 0.54f, 0.30f),
+        primaryText = SpatialColorRgba(0.96f, 0.93f, 0.88f, 1.0f),
+        secondaryText = SpatialColorRgba(0.80f, 0.73f, 0.65f, 1.0f),
+        accent = SpatialColorRgba(0.86f, 0.58f, 0.22f, 1.0f),
+        accentSoft = SpatialColorRgba(0.86f, 0.58f, 0.22f, 0.24f),
+        augmentBarFill = SpatialColorRgba(0.09f, 0.07f, 0.05f, 0.95f),
+        augmentBarBorder = SpatialColorRgba(0.84f, 0.70f, 0.54f, 0.34f),
     )
 
     private val mrAdaptive = SpatialSurfaceTokens(
         themeId = SpatialUiThemeId.MR_ADAPTIVE,
         isDarkSurface = true,
-        panelFill = SpatialColorRgba(0.08f, 0.11f, 0.16f, 0.84f),
-        cardFill = SpatialColorRgba(0.13f, 0.17f, 0.24f, 0.82f),
-        elevatedFill = SpatialColorRgba(0.18f, 0.23f, 0.31f, 0.88f),
-        borderColor = SpatialColorRgba(0.84f, 0.90f, 0.98f, 0.38f),
-        primaryText = SpatialColorRgba(0.97f, 0.98f, 1.00f, 1.0f),
-        secondaryText = SpatialColorRgba(0.76f, 0.82f, 0.90f, 1.0f),
-        accent = SpatialColorRgba(0.20f, 0.80f, 0.66f, 1.0f),
-        accentSoft = SpatialColorRgba(0.20f, 0.80f, 0.66f, 0.22f),
-        augmentBarFill = SpatialColorRgba(0.07f, 0.10f, 0.15f, 0.92f),
-        augmentBarBorder = SpatialColorRgba(0.86f, 0.92f, 1.00f, 0.46f),
+        cardCornerRadiusDp = 18,
+        buttonCornerRadiusDp = 999,
+        panelBorderWidthDp = 1.2f,
+        cardBorderWidthDp = 1.1f,
+        panelFill = SpatialColorRgba(0.07f, 0.09f, 0.13f, 0.93f),
+        cardFill = SpatialColorRgba(0.11f, 0.14f, 0.20f, 0.94f),
+        elevatedFill = SpatialColorRgba(0.15f, 0.19f, 0.27f, 0.96f),
+        borderColor = SpatialColorRgba(0.76f, 0.82f, 0.90f, 0.30f),
+        primaryText = SpatialColorRgba(0.94f, 0.96f, 0.98f, 1.0f),
+        secondaryText = SpatialColorRgba(0.74f, 0.80f, 0.88f, 1.0f),
+        accent = SpatialColorRgba(0.20f, 0.78f, 0.64f, 1.0f),
+        accentSoft = SpatialColorRgba(0.20f, 0.78f, 0.64f, 0.24f),
+        augmentBarFill = SpatialColorRgba(0.06f, 0.08f, 0.12f, 0.95f),
+        augmentBarBorder = SpatialColorRgba(0.76f, 0.84f, 0.92f, 0.32f),
+    )
+
+    // Tactical Aerospace Cockpit HUD: sharp chamfer-like radii, luminous cyan rims, high-density deck.
+    private val cyberHud = SpatialSurfaceTokens(
+        themeId = SpatialUiThemeId.CYBER_HUD,
+        isDarkSurface = true,
+        cardCornerRadiusDp = 8,
+        buttonCornerRadiusDp = 6,
+        panelBorderWidthDp = 1.6f,
+        cardBorderWidthDp = 1.3f,
+        useAccentTopBar = true,
+        compactDensity = true,
+        panelFill = SpatialColorRgba(0.03f, 0.07f, 0.10f, 0.93f),
+        cardFill = SpatialColorRgba(0.05f, 0.11f, 0.15f, 0.94f),
+        elevatedFill = SpatialColorRgba(0.08f, 0.16f, 0.22f, 0.96f),
+        borderColor = SpatialColorRgba(0.16f, 0.86f, 0.80f, 0.44f),
+        primaryText = SpatialColorRgba(0.90f, 0.98f, 0.98f, 1.0f),
+        secondaryText = SpatialColorRgba(0.62f, 0.84f, 0.86f, 1.0f),
+        accent = SpatialColorRgba(0.08f, 0.84f, 0.76f, 1.0f),
+        accentSoft = SpatialColorRgba(0.08f, 0.84f, 0.76f, 0.22f),
+        augmentBarFill = SpatialColorRgba(0.03f, 0.06f, 0.09f, 0.95f),
+        augmentBarBorder = SpatialColorRgba(0.16f, 0.86f, 0.80f, 0.52f),
+    )
+
+    // Anti-glare Daylight Editorial Paper: soft mist-gray frosted paper + crisp charcoal ink typography.
+    private val zenPaper = SpatialSurfaceTokens(
+        themeId = SpatialUiThemeId.ZEN_PAPER,
+        isDarkSurface = false,
+        cardCornerRadiusDp = 14,
+        buttonCornerRadiusDp = 10,
+        panelBorderWidthDp = 1.1f,
+        cardBorderWidthDp = 1.0f,
+        useAccentTopBar = false,
+        panelFill = SpatialColorRgba(0.84f, 0.86f, 0.88f, 0.91f),
+        cardFill = SpatialColorRgba(0.89f, 0.91f, 0.93f, 0.93f),
+        elevatedFill = SpatialColorRgba(0.80f, 0.83f, 0.87f, 0.95f),
+        borderColor = SpatialColorRgba(0.24f, 0.28f, 0.34f, 0.26f),
+        primaryText = SpatialColorRgba(0.11f, 0.14f, 0.18f, 1.0f),
+        secondaryText = SpatialColorRgba(0.30f, 0.35f, 0.42f, 1.0f),
+        accent = SpatialColorRgba(0.14f, 0.44f, 0.74f, 1.0f),
+        accentSoft = SpatialColorRgba(0.14f, 0.44f, 0.74f, 0.18f),
+        augmentBarFill = SpatialColorRgba(0.83f, 0.85f, 0.88f, 0.94f),
+        augmentBarBorder = SpatialColorRgba(0.24f, 0.28f, 0.34f, 0.30f),
     )
 
     fun tokensFor(themeId: SpatialUiThemeId): SpatialSurfaceTokens = when (themeId) {
@@ -172,6 +235,8 @@ object SpatialDesignSystemRegistry {
         SpatialUiThemeId.MIDNIGHT_COCKPIT -> midnightCockpit
         SpatialUiThemeId.WARM_ATELIER -> warmAtelier
         SpatialUiThemeId.MR_ADAPTIVE -> mrAdaptive
+        SpatialUiThemeId.CYBER_HUD -> cyberHud
+        SpatialUiThemeId.ZEN_PAPER -> zenPaper
     }
 
     fun nextTheme(current: SpatialUiThemeId): SpatialUiThemeId {

@@ -1,11 +1,9 @@
 package com.spatialworkbench.agentworkbench.content
 
 import android.os.Bundle
+import android.util.Log
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,11 +13,10 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -43,20 +40,21 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.input.pointer.PointerEventType
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TextField
+import com.pico.spatial.ui.foundation.geometry.DpOffset3D
+import com.pico.spatial.ui.foundation.geometry.NormalizedPoint3D
+import com.pico.spatial.ui.foundation.geometry.Rotation3D
+import com.pico.spatial.ui.foundation.geometry.RotationAxis3D
+import com.pico.spatial.ui.foundation.window.Augment
+import com.pico.spatial.ui.foundation.window.AugmentContentAlignment
+import com.pico.spatial.ui.foundation.window.WindowSizeBehaviors
 import com.pico.spatial.ui.platform.ability.UpperLimbRenderMode
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import com.pico.spatial.ui.platform.containers.OpenStageResult
@@ -65,27 +63,39 @@ import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
 import com.spatialworkbench.agentworkbench.i18n.WorkbenchLocalizer
 import com.spatialworkbench.agentworkbench.i18n.WorkbenchStrings
 import com.spatialworkbench.agentworkbench.input.InputSourceModality
-import com.spatialworkbench.agentworkbench.input.KeyModifier
-import com.spatialworkbench.agentworkbench.input.NormalizedPoint
-import com.spatialworkbench.agentworkbench.input.PointerAction
-import com.spatialworkbench.agentworkbench.input.PointerButton
-import com.spatialworkbench.agentworkbench.input.RemoteInputEvent
+import com.spatialworkbench.agentworkbench.platform.AetherStreamBridge
 import com.spatialworkbench.agentworkbench.platform.CompanionBridgeClient
 import com.spatialworkbench.agentworkbench.platform.WorkspacePrefsStore
+import com.spatialworkbench.agentworkbench.spatialkit.AetherPairedHostSummary
 import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
+import com.spatialworkbench.agentworkbench.spatialkit.CenterDeckModule
+import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackRegistry
+import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSourceType
 import com.spatialworkbench.agentworkbench.spatialkit.GlassButtonVariant
 import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialThemeTokens
-import com.spatialworkbench.agentworkbench.spatialkit.SpatialAugmentBar
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialGhostIconButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassCard
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialLoadingPill
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialLoadingTask
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialPanelScaffold
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialProgressBar
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialSectionHeader
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialSegmentedControl
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialStatusDot
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialStatusTag
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeProvider
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeSwatchItem
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialToggleRow
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialTypography
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
+import com.spatialworkbench.agentworkbench.spatialkit.WingSlotModule
 import com.spatialworkbench.agentworkbench.spatialkit.WingSlotSide
+import com.spatialworkbench.agentworkbench.spatialkit.WorkspaceWindowTopology
+import com.spatialworkbench.agentworkbench.spatialkit.openPicoInteractionModeDialog
+import com.spatialworkbench.agentworkbench.spatialkit.openPicoSystemEnvironmentPicker
 import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
 import com.spatialworkbench.agentworkbench.workspace.AgentSession
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
@@ -94,7 +104,7 @@ import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerForm
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerId
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
-import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -104,6 +114,8 @@ import kotlinx.coroutines.launch
 fun HomePage() {
     val context = LocalContext.current
     val state by SpatialWorkspaceStore.state.collectAsState()
+    val loadingTask by SpatialWorkspaceStore.loadingTask.collectAsState()
+    val aetherHost by SpatialWorkspaceStore.aetherHost.collectAsState()
     val strings = remember(state.language) { WorkbenchLocalizer.stringsFor(state.language) }
     val summary = remember(state) { AppRuntimeSummary.from(state) }
     val navigator = LocalSpatialNavigator.current
@@ -111,10 +123,21 @@ fun HomePage() {
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var preferencesRestored by remember { mutableStateOf(false) }
-    var showMoreDrawer by remember { mutableStateOf(false) }
-    var rightPanelTab by remember { mutableIntStateOf(0) } // 0 = Spatial Overview, 1 = Remote Loopback
+    var showCustomDrawer by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
+        AetherStreamBridge.client(context)
+        val pairedAether = WorkspacePrefsStore.loadAetherTarget(context)
+        if (pairedAether.hostId.isNotBlank()) {
+            SpatialWorkspaceStore.updateAetherHost {
+                it.copy(
+                    hostId = pairedAether.hostId,
+                    hostName = pairedAether.hostName.ifBlank { "Windows PC" },
+                    directAddr = pairedAether.directAddr,
+                    autoConnect = pairedAether.autoConnect,
+                )
+            }
+        }
         val restored = WorkspacePrefsStore.load(context)
         SpatialWorkspaceStore.dispatch(WorkspaceAction.SetLanguage(restored.language))
         SpatialWorkspaceStore.dispatch(WorkspaceAction.SetBackdropTheme(restored.theme))
@@ -135,6 +158,39 @@ fun HomePage() {
         SpatialWorkspaceStore.dispatch(WorkspaceAction.SetUiThemeOverride(restored.uiThemeOverride))
         SpatialWorkspaceStore.dispatch(WorkspaceAction.BindWingSlot(WingSlotSide.LEFT, restored.leftWingModule))
         SpatialWorkspaceStore.dispatch(WorkspaceAction.BindWingSlot(WingSlotSide.RIGHT, restored.rightWingModule))
+        SpatialWorkspaceStore.dispatch(WorkspaceAction.SetWingCurveDegrees(restored.wingCurveDegreesOverride))
+        SpatialWorkspaceStore.dispatch(WorkspaceAction.SetWingWidthDp(restored.wingWidthDpOverride))
+        if (restored.streamMouseModeEnabled != SpatialWorkspaceStore.state.value.streamMouseModeEnabled) {
+            SpatialWorkspaceStore.dispatch(WorkspaceAction.ToggleStreamMouseMode)
+        }
+        if (restored.eyeGazeCursorEnabled != SpatialWorkspaceStore.state.value.eyeGazeCursorEnabled) {
+            SpatialWorkspaceStore.dispatch(WorkspaceAction.ToggleEyeGazeCursor)
+        }
+        SpatialWorkspaceStore.dispatch(WorkspaceAction.SetStreamControlMode(restored.streamControlMode))
+        if (restored.longPinchRightClickEnabled != SpatialWorkspaceStore.state.value.longPinchRightClickEnabled) {
+            SpatialWorkspaceStore.dispatch(WorkspaceAction.ToggleLongPinchRightClick)
+        }
+        if (restored.hybridOverlayMode != SpatialWorkspaceStore.state.value.hybridOverlayMode) {
+            SpatialWorkspaceStore.dispatch(WorkspaceAction.ToggleHybridOverlayMode)
+        }
+        if (restored.companionUrl.isNotBlank() && restored.companionUrl != SpatialWorkspaceStore.state.value.companionState.endpointUrl) {
+            SpatialWorkspaceStore.dispatch(
+                WorkspaceAction.UpdateCompanionState(
+                    SpatialWorkspaceStore.state.value.companionState.copy(endpointUrl = restored.companionUrl),
+                ),
+            )
+        }
+        if (restored.windowTopology != WorkspaceWindowTopology.SOLO_COCKPIT) {
+            SpatialWorkspaceStore.dispatch(WorkspaceAction.ApplyLayoutTopology(restored.windowTopology))
+        }
+        SpatialWorkspaceStore.dispatch(WorkspaceAction.SetWingVisible(WingSlotSide.LEFT, restored.leftWingVisible))
+        SpatialWorkspaceStore.dispatch(WorkspaceAction.SetWingVisible(WingSlotSide.RIGHT, restored.rightWingVisible))
+        if (restored.centerDeckModule != SpatialWorkspaceStore.state.value.centerDeckModule) {
+            SpatialWorkspaceStore.dispatch(WorkspaceAction.SetCenterDeckModule(restored.centerDeckModule))
+        }
+        if (restored.expandedTopDeck != SpatialWorkspaceStore.state.value.expandedTopDeck) {
+            SpatialWorkspaceStore.dispatch(WorkspaceAction.ToggleExpandedTopDeck)
+        }
         preferencesRestored = true
     }
 
@@ -145,9 +201,22 @@ fun HomePage() {
             state.activeEnvironmentPackId,
             state.environmentPacks,
             state.customLayout,
+            state.activeWindowTopology,
+            state.centerDeckModule,
+            state.expandedTopDeck,
+            state.wingCurveDegreesOverride,
+            state.wingWidthDpOverride,
+            state.streamMouseModeEnabled,
+            state.eyeGazeCursorEnabled,
+            state.streamControlMode,
+            state.longPinchRightClickEnabled,
+            state.hybridOverlayMode,
+            state.companionState.endpointUrl,
             state.uiThemeOverride,
             state.leftWingModule,
             state.rightWingModule,
+            state.leftWingVisible,
+            state.rightWingVisible,
             state.activeDirection,
             state.activePreset,
             state.cinemaState.theaterDimming,
@@ -173,9 +242,9 @@ fun HomePage() {
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_DESTROY) {
-                coroutineScope.launch(Dispatchers.Main.immediate) {
-                    navigator.closeStage()
-                    SpatialWorkspaceStore.dispatch(WorkspaceAction.ExitStage)
+                SpatialWorkspaceStore.dispatch(WorkspaceAction.ExitStage)
+                kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate).launch {
+                    runCatching { navigator.closeStage() }
                 }
             }
         }
@@ -187,24 +256,115 @@ fun HomePage() {
         when (action) {
             is WorkspaceAction.EnterStage -> {
                 val previousMode = state.activeStageMode
+                val taskId = "stage:${action.mode.name}"
+                SpatialWorkspaceStore.beginLoading(
+                    id = taskId,
+                    labelZh = if (action.mode == StageImmersionMode.MIXED) "正在开启 MR 实景透视…" else "正在进入沉浸全景舞台…",
+                    labelEn = if (action.mode == StageImmersionMode.MIXED) "Entering MR Passthrough…" else "Entering Immersive Stage…",
+                )
                 SpatialWorkspaceStore.dispatch(action)
                 val style = when (action.mode) {
                     StageImmersionMode.MIXED -> StageStyle.Mixed
                     StageImmersionMode.PROGRESSIVE -> StageStyle.Progressive
                     StageImmersionMode.FULL -> StageStyle.Full
                 }
+                val stageId = if (action.mode == StageImmersionMode.MIXED) {
+                    WorkspaceContainerId.MR_MIXED_STAGE
+                } else {
+                    WorkspaceContainerId.IMMERSIVE_STAGE
+                }
                 coroutineScope.launch {
+                    delay(48)
                     if (previousMode != null && previousMode != action.mode) {
                         navigator.closeStage()
+                        delay(220)
                     }
                     val result = navigator.openStage(
-                        id = WorkspaceContainerId.IMMERSIVE_STAGE,
+                        id = stageId,
                         style = style,
                         upperLimbRenderMode = UpperLimbRenderMode.Visible,
                     )
+                    Log.i("SpatialStage", "EnterStage(id=$stageId, style=$style) -> $result")
                     if (result !is OpenStageResult.Allowed) {
                         SpatialWorkspaceStore.dispatch(WorkspaceAction.ExitStage)
                     }
+                    SpatialWorkspaceStore.endLoading(taskId)
+                }
+            }
+
+            is WorkspaceAction.SwitchSceneOnly -> {
+                val previousMode = state.activeStageMode
+                val targetPack = state.environmentPacks.firstOrNull { it.id == action.packId }
+                if (targetPack != null) {
+                val targetMode = if (targetPack.sourceType == EnvironmentPackSourceType.PASSTHROUGH) {
+                    StageImmersionMode.MIXED
+                } else {
+                    StageImmersionMode.FULL
+                }
+                val taskId = "scene:${action.packId}"
+                SpatialWorkspaceStore.beginLoading(
+                    id = taskId,
+                    labelZh = if (targetMode == StageImmersionMode.MIXED) {
+                        "正在切换 MR 实景透视…"
+                    } else {
+                        "正在加载全景场景 · ${targetPack.nameZh}…"
+                    },
+                    labelEn = if (targetMode == StageImmersionMode.MIXED) {
+                        "Switching to MR Passthrough…"
+                    } else {
+                        "Loading Scene · ${targetPack.nameEn}…"
+                    },
+                )
+                SpatialWorkspaceStore.dispatch(action)
+                val style = if (targetMode == StageImmersionMode.MIXED) StageStyle.Mixed else StageStyle.Full
+                val stageId = if (targetMode == StageImmersionMode.MIXED) {
+                    WorkspaceContainerId.MR_MIXED_STAGE
+                } else {
+                    WorkspaceContainerId.IMMERSIVE_STAGE
+                }
+                coroutineScope.launch {
+                    try {
+                        delay(56)
+                        if (previousMode != null && previousMode != targetMode) {
+                            navigator.closeStage()
+                            delay(220)
+                        }
+                        if (previousMode != targetMode) {
+                            val result = navigator.openStage(
+                                id = stageId,
+                                style = style,
+                                upperLimbRenderMode = UpperLimbRenderMode.Visible,
+                            )
+                            Log.i("SpatialStage", "SwitchSceneOnly(pack=${action.packId}, id=$stageId, style=$style) -> $result")
+                            if (result !is OpenStageResult.Allowed) {
+                                SpatialWorkspaceStore.dispatch(WorkspaceAction.ExitStage)
+                            }
+                        }
+                    } finally {
+                        if (targetMode == StageImmersionMode.MIXED || SpatialWorkspaceStore.state.value.activeStageMode != StageImmersionMode.FULL) {
+                            SpatialWorkspaceStore.endLoading(taskId)
+                        }
+                    }
+                }
+                }
+            }
+
+            is WorkspaceAction.ApplyLayoutTopology -> {
+                // Zero-overlap 125° cockpit layout switching: reconfigure Center/Left/Right/Top decks
+                // in-place without stacking overlapping floating windows on top of HomePage.
+                if (action.topology == WorkspaceWindowTopology.CUSTOM_COCKPIT) {
+                    showCustomDrawer = true
+                }
+                val taskId = "layout:${action.topology.name}"
+                SpatialWorkspaceStore.beginLoading(
+                    id = taskId,
+                    labelZh = "正在切换布局 · ${strings.windowTopologyName(action.topology)}…",
+                    labelEn = "Applying layout · ${strings.windowTopologyName(action.topology)}…",
+                )
+                SpatialWorkspaceStore.dispatch(action)
+                coroutineScope.launch {
+                    delay(140)
+                    SpatialWorkspaceStore.endLoading(taskId)
                 }
             }
 
@@ -264,322 +424,1224 @@ fun HomePage() {
                 }
             }
 
-            is WorkspaceAction.ApplySceneDirection -> {
-                val previousMode = state.activeStageMode
-                SpatialWorkspaceStore.dispatch(action)
-                val targetMode = action.direction.stageMode
-                val style = when (targetMode) {
-                    StageImmersionMode.MIXED -> StageStyle.Mixed
-                    StageImmersionMode.PROGRESSIVE -> StageStyle.Progressive
-                    StageImmersionMode.FULL -> StageStyle.Full
-                }
-                coroutineScope.launch {
-                    if (previousMode != null && previousMode != targetMode) {
-                        navigator.closeStage()
-                    }
-                    if (previousMode != targetMode) {
-                        val result = navigator.openStage(
-                            id = WorkspaceContainerId.IMMERSIVE_STAGE,
-                            style = style,
-                            upperLimbRenderMode = UpperLimbRenderMode.Visible,
-                        )
-                        if (result !is OpenStageResult.Allowed) {
-                            SpatialWorkspaceStore.dispatch(WorkspaceAction.ExitStage)
-                        }
-                    }
-                }
-            }
-
             else -> SpatialWorkspaceStore.dispatch(action)
         }
     }
 
-    val toggleCompanion: () -> Unit = {
-        val current = state.companionState
-        if (current.connected) {
-            SpatialWorkspaceStore.dispatch(
-                WorkspaceAction.UpdateCompanionState(
-                    current.copy(connected = false, hostSummary = "Offline (Loopback)"),
-                ),
-            )
+    val effectiveScenePack = remember(state.activeStageMode, state.activeEnvironmentPackId, state.environmentPacks) {
+        if (state.activeStageMode == StageImmersionMode.MIXED) {
+            EnvironmentPackRegistry.findById(EnvironmentPackRegistry.ID_MR_PASSTHROUGH, state.environmentPacks)
         } else {
-            coroutineScope.launch {
-                val health = CompanionBridgeClient.pingHealth(current.endpointUrl)
-                SpatialWorkspaceStore.dispatch(
-                    WorkspaceAction.UpdateCompanionState(
-                        current.copy(
-                            connected = health.connected,
-                            hostSummary = health.hostSummary,
-                            lastRttMs = health.rttMs,
-                            lastError = health.error,
-                        ),
-                    ),
-                )
-                if (health.connected) {
-                    CompanionBridgeClient.fetchAgents(current.endpointUrl)?.let { snapshot ->
-                        SpatialWorkspaceStore.dispatch(
-                            WorkspaceAction.SyncLiveAgents(snapshot.agents, snapshot.lastLog),
-                        )
-                    }
-                }
-            }
+            state.activeEnvironmentPack
         }
     }
 
-    SpatialThemeProvider(themeId = state.effectiveUiTheme) {
-        SpatialPanelScaffold(
-            paddingDp = 22.dp,
-            bottomAugmentBar = {
-                SpatialAugmentBar(
-                    activeDirection = state.activeDirection,
-                    effectiveTheme = state.effectiveUiTheme,
-                    activeLayout = state.customLayout.profile,
-                    strings = strings,
-                    onApplyDirection = { dir -> dispatch(WorkspaceAction.ApplySceneDirection(dir)) },
-                    onCycleLayout = { dispatch(WorkspaceAction.CycleLayoutProfile) },
-                    onCycleSkin = { dispatch(WorkspaceAction.CycleUiTheme) },
-                )
+    // True 125° inward concave cockpit hinge geometry (verified on real Pico Space Pro):
+    // Left Wing pivots on its exact INNER-RIGHT border (`NormalizedPoint3D.Right`) by `+wingCurveDeg`
+    // and Right Wing pivots on its exact INNER-LEFT border (`NormalizedPoint3D.Left`) by `-wingCurveDeg`,
+    // both at `z = 0.dp` flush against HomePage's Left/Right border axes, swinging their outer edges
+    // INWARD (+Z) toward the user's eye center with zero front/back step and 1:1 height alignment.
+    val wingCurveDeg = state.effectiveWingCurveDegrees
+    val wingGapDp = (state.customLayout.profile.wingGapDp + (state.customLayout.spreadDeltaMeters * 140f).roundToInt())
+        .coerceIn(4, 80)
+        .dp
+
+    val openFloatingWindow: (String) -> Unit = { containerId ->
+        val form = if (containerId == WorkspaceContainerId.ASSET_PREVIEW_VOLUMETRIC) {
+            WorkspaceContainerForm.VOLUMETRIC
+        } else {
+            WorkspaceContainerForm.PLANAR
+        }
+        dispatch(WorkspaceAction.OpenAuxWindow(containerId, form))
+    }
+
+    val detachWingToWindow: (WingSlotSide) -> Unit = { side ->
+        dispatch(WorkspaceAction.SetWingVisible(side, visible = false))
+        val targetId = if (side == WingSlotSide.LEFT) {
+            WorkspaceContainerId.LEFT_WING_WINDOW
+        } else {
+            WorkspaceContainerId.RIGHT_WING_WINDOW
+        }
+        openFloatingWindow(targetId)
+    }
+
+    val openSystemEnvPicker: () -> Unit = {
+        dispatch(WorkspaceAction.ExitStage)
+        openPicoSystemEnvironmentPicker(context)
+    }
+
+    val handleSceneAction: (String) -> Unit = { packId ->
+        if (packId == "pico_system_env_picker") {
+            openSystemEnvPicker()
+        } else if (packId == "pico_shared_space") {
+            dispatch(WorkspaceAction.ExitStage)
+        } else {
+            dispatch(WorkspaceAction.SwitchSceneOnly(packId))
+        }
+    }
+
+    SpatialThemeProvider(
+        themeId = state.effectiveUiTheme,
+        eyeGazeCursorEnabled = state.eyeGazeCursorEnabled,
+    ) {
+        // 1. Top Overhead Deck (hinged cleanly at Bottom edge right above HomePage at z = 0.dp, zero overlap).
+        Augment(
+            anchor = NormalizedPoint3D.Top,
+            alignment = AugmentContentAlignment.BottomCenter,
+            offset = DpOffset3D(x = 0.dp, y = (-8).dp, z = 0.dp),
+            rotation3D = if (state.expandedTopDeck) {
+                Rotation3D(degree = -14f, axis = RotationAxis3D.X, pivot = NormalizedPoint3D.Bottom)
+            } else {
+                null
             },
+            cornerRadius = if (state.expandedTopDeck) 24.dp else 999.dp,
+            enableMaterialBackground = false,
+            focusable = true,
+            windowSizeBehaviors = WindowSizeBehaviors.Adaptive,
         ) {
-            FlagshipHeaderBar(
+            SpatialThemeProvider(
+                themeId = state.effectiveUiTheme,
+                eyeGazeCursorEnabled = state.eyeGazeCursorEnabled,
+            ) {
+                if (state.expandedTopDeck) {
+                    OverheadCockpitDashboardDeck(
+                        summary = summary,
+                        activePack = effectiveScenePack,
+                        aetherHost = aetherHost,
+                        state = state,
+                        loadingTask = loadingTask,
+                        strings = strings,
+                        onSwitchCenterDeck = { mod -> dispatch(WorkspaceAction.SetCenterDeckModule(mod)) },
+                        onQuickCycleScene = openSystemEnvPicker,
+                        onQuickCycleTheme = { dispatch(WorkspaceAction.CycleUiTheme) },
+                    )
+                } else {
+                    FlagshipTopStatusPill(
+                        summary = summary,
+                        activePack = effectiveScenePack,
+                        activeStageMode = state.activeStageMode,
+                        effectiveTheme = state.effectiveUiTheme,
+                        loadingTask = loadingTask,
+                        strings = strings,
+                        onOpenControlCenter = { showCustomDrawer = !showCustomDrawer },
+                    )
+                }
+            }
+        }
+
+        // 2a. Left Inward-Hinged Concave Cockpit Wing (closable & detachable into a native OS window).
+        if (state.leftWingVisible) {
+            Augment(
+                anchor = NormalizedPoint3D.TopLeft,
+                alignment = AugmentContentAlignment.TopRight,
+                offset = DpOffset3D(x = -wingGapDp, y = 0.dp, z = 0.dp),
+                rotation3D = Rotation3D(
+                    degree = wingCurveDeg,
+                    axis = RotationAxis3D.Y,
+                    pivot = NormalizedPoint3D.Right,
+                ),
+                cornerRadius = 32.dp,
+                enableMaterialBackground = false,
+                focusable = true,
+                windowSizeBehaviors = WindowSizeBehaviors.MatchContainerHeight,
+            ) {
+                SpatialThemeProvider(
+                    themeId = state.effectiveUiTheme,
+                    eyeGazeCursorEnabled = state.eyeGazeCursorEnabled,
+                ) {
+                    FlagshipWingSlotPanel(
+                        side = WingSlotSide.LEFT,
+                        module = state.leftWingModule,
+                        state = state,
+                        activePack = effectiveScenePack,
+                        aetherHost = aetherHost,
+                        loadingTask = loadingTask,
+                        strings = strings,
+                        onSelectScene = handleSceneAction,
+                        onSelectTheme = { themeId -> dispatch(WorkspaceAction.SetUiThemeOverride(themeId)) },
+                        onSelectTopology = { topo -> dispatch(WorkspaceAction.ApplyLayoutTopology(topo)) },
+                        onSelectCurveProfile = { profile -> dispatch(WorkspaceAction.SelectLayoutProfile(profile)) },
+                        onOpenAuxWindow = { cid ->
+                            if (cid == WorkspaceContainerId.AUX_LOG_PLANAR) {
+                                dispatch(WorkspaceAction.ApplyLayoutTopology(WorkspaceWindowTopology.STREAM_WORKSTATION))
+                            } else {
+                                openFloatingWindow(cid)
+                            }
+                        },
+                        onApproveAgent = { id ->
+                            dispatch(WorkspaceAction.SelectAgent(id))
+                            dispatch(WorkspaceAction.ApproveActiveAgent)
+                        },
+                        onDetachWindow = { detachWingToWindow(WingSlotSide.LEFT) },
+                        onCloseWing = { dispatch(WorkspaceAction.SetWingVisible(WingSlotSide.LEFT, visible = false)) },
+                    )
+                }
+            }
+        }
+
+        // 2b. Right Inward-Hinged Concave Cockpit Wing (closable & detachable into a native OS window).
+        if (state.rightWingVisible) {
+            Augment(
+                anchor = NormalizedPoint3D.TopRight,
+                alignment = AugmentContentAlignment.TopLeft,
+                offset = DpOffset3D(x = wingGapDp, y = 0.dp, z = 0.dp),
+                rotation3D = Rotation3D(
+                    degree = -wingCurveDeg,
+                    axis = RotationAxis3D.Y,
+                    pivot = NormalizedPoint3D.Left,
+                ),
+                cornerRadius = 32.dp,
+                enableMaterialBackground = false,
+                focusable = true,
+                windowSizeBehaviors = WindowSizeBehaviors.MatchContainerHeight,
+            ) {
+                SpatialThemeProvider(
+                    themeId = state.effectiveUiTheme,
+                    eyeGazeCursorEnabled = state.eyeGazeCursorEnabled,
+                ) {
+                    FlagshipWingSlotPanel(
+                        side = WingSlotSide.RIGHT,
+                        module = state.rightWingModule,
+                        state = state,
+                        activePack = effectiveScenePack,
+                        aetherHost = aetherHost,
+                        loadingTask = loadingTask,
+                        strings = strings,
+                        onSelectScene = handleSceneAction,
+                        onSelectTheme = { themeId -> dispatch(WorkspaceAction.SetUiThemeOverride(themeId)) },
+                        onSelectTopology = { topo -> dispatch(WorkspaceAction.ApplyLayoutTopology(topo)) },
+                        onSelectCurveProfile = { profile -> dispatch(WorkspaceAction.SelectLayoutProfile(profile)) },
+                        onOpenAuxWindow = { cid ->
+                            if (cid == WorkspaceContainerId.AUX_LOG_PLANAR) {
+                                dispatch(WorkspaceAction.ApplyLayoutTopology(WorkspaceWindowTopology.STREAM_WORKSTATION))
+                            } else {
+                                openFloatingWindow(cid)
+                            }
+                        },
+                        onApproveAgent = { id ->
+                            dispatch(WorkspaceAction.SelectAgent(id))
+                            dispatch(WorkspaceAction.ApproveActiveAgent)
+                        },
+                        onDetachWindow = { detachWingToWindow(WingSlotSide.RIGHT) },
+                        onCloseWing = { dispatch(WorkspaceAction.SetWingVisible(WingSlotSide.RIGHT, visible = false)) },
+                    )
+                }
+            }
+        }
+
+        // 3. Center 16:9 Main Visual Command Deck (high-frequency actions upfront; low-frequency settings
+        //    tucked neatly inside the searchable "空间设置" dropdown so the 16:9 canvas stays spacious & crisp).
+        SpatialPanelScaffold(
+            paddingDp = 16.dp,
+            bottomAugmentBar = null,
+        ) {
+            ProductHeaderBar(
                 state = state,
+                activePack = effectiveScenePack,
                 summary = summary,
+                loadingTask = loadingTask,
                 strings = strings,
-                showMoreDrawer = showMoreDrawer,
-                onToggleMore = { showMoreDrawer = !showMoreDrawer },
-                onToggleCompanion = toggleCompanion,
-                dispatch = dispatch,
+                showSettingsDrawer = showCustomDrawer,
+                onToggleSettingsDrawer = { showCustomDrawer = !showCustomDrawer },
+                onSwitchCenterDeck = { mod -> dispatch(WorkspaceAction.SetCenterDeckModule(mod)) },
+                onToggleWings = {
+                    val anyOpen = state.leftWingVisible || state.rightWingVisible
+                    dispatch(WorkspaceAction.SetWingVisible(WingSlotSide.LEFT, visible = !anyOpen))
+                    dispatch(WorkspaceAction.SetWingVisible(WingSlotSide.RIGHT, visible = !anyOpen))
+                },
+                onToggleEyeCursor = { dispatch(WorkspaceAction.ToggleEyeGazeCursor) },
             )
 
-            if (showMoreDrawer) {
-                SecondaryControlDrawer(
+            if (showCustomDrawer) {
+                LowFrequencySettingsDropdown(
                     state = state,
+                    activePack = effectiveScenePack,
+                    loadingTask = loadingTask,
                     strings = strings,
-                    onToggleCompanion = toggleCompanion,
-                    dispatch = dispatch,
+                    onSelectScene = handleSceneAction,
+                    onSelectTheme = { themeId -> dispatch(WorkspaceAction.SetUiThemeOverride(themeId)) },
+                    onSelectTopology = { topo -> dispatch(WorkspaceAction.ApplyLayoutTopology(topo)) },
+                    onToggleTopDeck = { dispatch(WorkspaceAction.ToggleExpandedTopDeck) },
+                    onToggleLeftWing = { dispatch(WorkspaceAction.ToggleWingVisible(WingSlotSide.LEFT)) },
+                    onToggleRightWing = { dispatch(WorkspaceAction.ToggleWingVisible(WingSlotSide.RIGHT)) },
+                    onSetCurve = { deg -> dispatch(WorkspaceAction.SetWingCurveDegrees(deg)) },
+                    onSetWingWidth = { widthDp -> dispatch(WorkspaceAction.SetWingWidthDp(widthDp)) },
+                    onBindWingStream = { side ->
+                        dispatch(WorkspaceAction.BindWingSlot(side, WingSlotModule.PC_STREAM_PREVIEW))
+                        dispatch(WorkspaceAction.SetWingVisible(side, visible = true))
+                    },
+                    onOpenFloatingWindow = openFloatingWindow,
+                    onCycleLanguage = { dispatch(WorkspaceAction.CycleLanguage()) },
+                    onOpenDebugPanel = { openFloatingWindow(WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR) },
+                    onCloseDrawer = { showCustomDrawer = false },
                 )
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(18.dp),
-            ) {
-                FlagshipAgentDeck(
-                    state = state,
-                    strings = strings,
-                    dispatch = dispatch,
-                    modifier = Modifier
-                        .weight(1.35f)
-                        .fillMaxHeight(),
-                )
+            when (state.centerDeckModule) {
+                CenterDeckModule.AGENT_WORKBENCH -> {
+                    VisualCommandDashboardDeck(
+                        state = state,
+                        summary = summary,
+                        aetherHost = aetherHost,
+                        activePack = effectiveScenePack,
+                        strings = strings,
+                        dispatch = dispatch,
+                        onEnterStreamDeck = { dispatch(WorkspaceAction.SetCenterDeckModule(CenterDeckModule.PC_STREAM_FULL)) },
+                        onEnterHybridDeck = { dispatch(WorkspaceAction.SetCenterDeckModule(CenterDeckModule.HYBRID_SPLIT)) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    )
+                }
 
-                FlagshipRightOverviewPane(
-                    state = state,
-                    summary = summary,
-                    strings = strings,
-                    selectedTab = rightPanelTab,
-                    onSelectTab = { rightPanelTab = it },
-                    onToggleCompanion = toggleCompanion,
-                    dispatch = dispatch,
-                    modifier = Modifier
-                        .weight(0.95f)
-                        .fillMaxHeight(),
-                )
+                CenterDeckModule.PC_STREAM_FULL -> {
+                    EmbeddedAetherDesktopDeck(
+                        slotId = "cockpit_pc_main",
+                        compact = false,
+                        strings = strings,
+                        onPopOutWindow = { openFloatingWindow(WorkspaceContainerId.AUX_LOG_PLANAR) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    )
+                }
+
+                CenterDeckModule.CINEMA_THEATER -> {
+                    EmbeddedCinemaTheaterDeck(
+                        state = state,
+                        strings = strings,
+                        onPopOutWindow = { openFloatingWindow(WorkspaceContainerId.CINEMA_PLAYER_PLANAR) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    )
+                }
+
+                CenterDeckModule.HYBRID_SPLIT -> {
+                    val isZh = strings.language == ResolvedLanguage.ZH_CN
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = if (state.hybridOverlayMode) {
+                                    if (isZh) "16:9 串流 + 智能体预览叠加" else "16:9 Stream + AI Overlay"
+                                } else {
+                                    if (isZh) "智能体流 + 16:9 串流并排双联" else "AI Stream + 16:9 PC Side-by-Side"
+                                },
+                                color = LocalSpatialThemeTokens.current.secondaryText.toComposeColor(),
+                                style = SpatialTypography.meta,
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                SpatialSegmentedControl(
+                                    options = if (isZh) listOf("并排双联", "预览叠加") else listOf("Split", "Overlay"),
+                                    selectedIndex = if (state.hybridOverlayMode) 1 else 0,
+                                    compact = true,
+                                    onSelect = { idx ->
+                                        if ((idx == 1) != state.hybridOverlayMode) {
+                                            dispatch(WorkspaceAction.ToggleHybridOverlayMode)
+                                        }
+                                    },
+                                )
+                                SpatialGhostIconButton(
+                                    text = if (isZh) "右翼副屏" else "Right PC",
+                                    compact = true,
+                                    onClick = {
+                                        dispatch(WorkspaceAction.BindWingSlot(WingSlotSide.RIGHT, WingSlotModule.PC_STREAM_PREVIEW))
+                                        dispatch(WorkspaceAction.SetWingVisible(WingSlotSide.RIGHT, visible = true))
+                                    },
+                                )
+                            }
+                        }
+
+                        if (state.hybridOverlayMode) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                            ) {
+                                EmbeddedAetherDesktopDeck(
+                                    slotId = "cockpit_pc_main",
+                                    compact = false,
+                                    strings = strings,
+                                    onPopOutWindow = { openFloatingWindow(WorkspaceContainerId.AUX_LOG_PLANAR) },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                                // Floating interactive AI Agent overlay HUD card anchored cleanly at bottom-left
+                                val activeAgent = state.activeAgent
+                                val tokens = LocalSpatialThemeTokens.current
+                                SpatialGlassCard(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(14.dp)
+                                        .width(340.dp),
+                                    contentPaddingDp = 12.dp,
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "${strings.agentName(activeAgent)} · ${strings.agentStatusLabel(activeAgent.status)}",
+                                            color = tokens.primaryText.toComposeColor(),
+                                            style = SpatialTypography.cardTitle,
+                                            maxLines = 1,
+                                        )
+                                        if (activeAgent.status == AgentSessionStatus.AWAITING_APPROVAL) {
+                                            SpatialGlassButton(
+                                                text = strings.approveButton,
+                                                variant = GlassButtonVariant.PRIMARY,
+                                                compact = true,
+                                                onClick = { dispatch(WorkspaceAction.ApproveActiveAgent) },
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = strings.localizeLogEntry(state.conversationLog.lastOrNull().orEmpty()),
+                                        color = tokens.secondaryText.toComposeColor(),
+                                        style = SpatialTypography.meta,
+                                        maxLines = 2,
+                                    )
+                                }
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                FlagshipAgentDeck(
+                                    state = state,
+                                    strings = strings,
+                                    dispatch = dispatch,
+                                    modifier = Modifier
+                                        .weight(0.82f)
+                                        .fillMaxHeight(),
+                                )
+                                EmbeddedAetherDesktopDeck(
+                                    slotId = "cockpit_pc_main",
+                                    compact = true,
+                                    strings = strings,
+                                    onPopOutWindow = { openFloatingWindow(WorkspaceContainerId.AUX_LOG_PLANAR) },
+                                    modifier = Modifier
+                                        .weight(1.32f)
+                                        .fillMaxHeight(),
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun FlagshipHeaderBar(
+private fun ProductHeaderBar(
     state: WorkspaceState,
+    activePack: com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec,
     summary: AppRuntimeSummary,
+    loadingTask: SpatialLoadingTask?,
     strings: WorkbenchStrings,
-    showMoreDrawer: Boolean,
-    onToggleMore: () -> Unit,
-    onToggleCompanion: () -> Unit,
-    dispatch: (WorkspaceAction) -> Unit,
+    showSettingsDrawer: Boolean,
+    onToggleSettingsDrawer: () -> Unit,
+    onSwitchCenterDeck: (CenterDeckModule) -> Unit,
+    onToggleWings: () -> Unit,
+    onToggleEyeCursor: () -> Unit,
 ) {
     val tokens = LocalSpatialThemeTokens.current
     val healthColor = healthColorFor(summary.health)
-    val streamOpen = WorkspaceContainerId.AUX_LOG_PLANAR in state.openWindowIds
-    val cinemaOpen = WorkspaceContainerId.CINEMA_PLAYER_PLANAR in state.openWindowIds
-    val dashboardOpen = WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR in state.openWindowIds
-    val devToolsOpen = WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR in state.openWindowIds
     val isZh = strings.language == ResolvedLanguage.ZH_CN
+    val deckModules = CenterDeckModule.entries
+    val deckLabels = remember(isZh) {
+        deckModules.map { mod ->
+            when (mod) {
+                CenterDeckModule.AGENT_WORKBENCH -> if (isZh) "AI 工作台" else "AI Deck"
+                CenterDeckModule.PC_STREAM_FULL -> if (isZh) "4K 桌面" else "4K PC"
+                CenterDeckModule.CINEMA_THEATER -> if (isZh) "巨幕" else "Cinema"
+                CenterDeckModule.HYBRID_SPLIT -> if (isZh) "双联" else "Hybrid"
+            }
+        }
+    }
+    val selectedDeckIdx = deckModules.indexOf(state.centerDeckModule).coerceAtLeast(0)
+    val anyWingOpen = state.leftWingVisible || state.rightWingVisible
 
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        // Left: Minimal Brand Identity + Ambient Status
         Row(
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SpatialStatusDot(color = healthColor, sizeDp = 10.dp)
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            SpatialStatusDot(color = healthColor, sizeDp = 9.dp)
+            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 Text(
-                    text = if (isZh) "Spatial Workbench · 空间工作台" else "Spatial Workbench",
+                    text = "Spatial Workbench",
                     color = tokens.primaryText.toComposeColor(),
-                    style = PicoTheme.typography.titleLarge,
+                    style = SpatialTypography.sectionTitle,
                 )
+                val envLabel = when (state.activeStageMode) {
+                    null -> if (isZh) "PICO 系统环境" else "PICO System Env"
+                    StageImmersionMode.MIXED -> if (isZh) "MR 实景透视" else "MR Passthrough"
+                    else -> strings.environmentPackName(activePack)
+                }
                 Text(
-                    text = "${strings.spaceModeLabel(state.activeStageMode)} · ${strings.environmentPackName(state.activeEnvironmentPack)}",
+                    text = "$envLabel · ${strings.uiThemeLabel(state.effectiveUiTheme)}",
                     color = tokens.secondaryText.toComposeColor(),
-                    style = PicoTheme.typography.labelSmall,
+                    style = SpatialTypography.badge,
+                )
+            }
+            if (loadingTask != null) {
+                SpatialLoadingPill(
+                    label = if (isZh) loadingTask.labelZh else loadingTask.labelEn,
                 )
             }
         }
 
+        // Center: Single unified visionOS Segmented Mode Switcher (replaces 4 separate boxed buttons)
+        SpatialSegmentedControl(
+            options = deckLabels,
+            selectedIndex = selectedDeckIdx,
+            onSelect = { idx -> onSwitchCenterDeck(deckModules[idx]) },
+        )
+
+        // Right: 3 Chromeless Ghost Utility Controls (zero box soup at rest; bloom on 90Hz eye gaze)
         Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SpatialGlassButton(
-                text = if (streamOpen) strings.closeStreamWindow else strings.openStreamWindow,
-                variant = if (streamOpen) GlassButtonVariant.SELECTED else GlassButtonVariant.SECONDARY,
-                compact = true,
-                onClick = {
-                    if (streamOpen) {
-                        dispatch(WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.AUX_LOG_PLANAR))
-                    } else {
-                        dispatch(WorkspaceAction.OpenAuxWindow(WorkspaceContainerId.AUX_LOG_PLANAR, WorkspaceContainerForm.PLANAR))
-                    }
-                },
+            SpatialGhostIconButton(
+                text = if (isZh) "眼动" else "Eye",
+                active = state.eyeGazeCursorEnabled,
+                tooltipText = if (isZh) "开关实时眼动聚焦光标" else "Toggle Eye-Gaze Reticle",
+                onClick = onToggleEyeCursor,
             )
-            SpatialGlassButton(
-                text = if (cinemaOpen) strings.closeCinemaWindow else strings.openCinemaWindow,
-                variant = if (cinemaOpen) GlassButtonVariant.SELECTED else GlassButtonVariant.SECONDARY,
-                compact = true,
-                onClick = {
-                    if (cinemaOpen) {
-                        dispatch(WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.CINEMA_PLAYER_PLANAR))
-                    } else {
-                        dispatch(WorkspaceAction.OpenAuxWindow(WorkspaceContainerId.CINEMA_PLAYER_PLANAR, WorkspaceContainerForm.PLANAR))
-                    }
-                },
+            SpatialGhostIconButton(
+                text = if (isZh) "侧翼" else "Wings",
+                active = anyWingOpen,
+                tooltipText = if (isZh) "展开或收起左右弧形侧翼" else "Toggle Curved Side Wings",
+                onClick = onToggleWings,
             )
-            SpatialGlassButton(
-                text = if (dashboardOpen) strings.closeDashboardWindow else strings.openDashboardWindow,
-                variant = if (dashboardOpen) GlassButtonVariant.SELECTED else GlassButtonVariant.SECONDARY,
-                compact = true,
-                onClick = {
-                    if (dashboardOpen) {
-                        dispatch(WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR))
-                    } else {
-                        dispatch(WorkspaceAction.OpenAuxWindow(WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR, WorkspaceContainerForm.PLANAR))
-                    }
-                },
-            )
-            SpatialGlassButton(
-                text = if (devToolsOpen) strings.closeDevToolsWindow else strings.openDevToolsWindow,
-                variant = if (devToolsOpen) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
-                compact = true,
-                onClick = {
-                    if (devToolsOpen) {
-                        dispatch(WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR))
-                    } else {
-                        dispatch(WorkspaceAction.OpenAuxWindow(WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR, WorkspaceContainerForm.PLANAR))
-                    }
-                },
-            )
-            SpatialGlassButton(
-                text = if (showMoreDrawer) (if (isZh) "收起" else "Less") else (if (isZh) "更多" else "More"),
-                variant = if (showMoreDrawer) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
-                compact = true,
-                onClick = onToggleMore,
-            )
-            SpatialGlassButton(
-                text = strings.languageButtonLabel,
-                variant = GlassButtonVariant.SUBTLE,
-                compact = true,
-                onClick = { dispatch(WorkspaceAction.CycleLanguage()) },
+            SpatialGhostIconButton(
+                text = if (showSettingsDrawer) (if (isZh) "收起" else "Done") else (if (isZh) "控制中心" else "Controls"),
+                active = showSettingsDrawer,
+                tooltipText = if (isZh) "打开空间控制中心" else "Open Spatial Control Center",
+                onClick = onToggleSettingsDrawer,
             )
         }
     }
 }
 
+/**
+ * Calm visionOS Spatial Control Center Sheet:
+ * Consolidates System Environment, Interaction toggles, Visual Theme Swatches, Cockpit Geometry,
+ * Multi-Screen Wings, Language, and Debug Console using segmented tracks & toggle rows.
+ */
 @Composable
-private fun SecondaryControlDrawer(
+private fun LowFrequencySettingsDropdown(
     state: WorkspaceState,
+    activePack: com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec,
+    loadingTask: SpatialLoadingTask?,
     strings: WorkbenchStrings,
-    onToggleCompanion: () -> Unit,
-    dispatch: (WorkspaceAction) -> Unit,
+    onSelectScene: (String) -> Unit,
+    onSelectTheme: (SpatialUiThemeId) -> Unit,
+    onSelectTopology: (WorkspaceWindowTopology) -> Unit,
+    onToggleTopDeck: () -> Unit,
+    onToggleLeftWing: () -> Unit,
+    onToggleRightWing: () -> Unit,
+    onSetCurve: (Float) -> Unit,
+    onSetWingWidth: (Int) -> Unit,
+    onBindWingStream: (WingSlotSide) -> Unit,
+    onOpenFloatingWindow: (String) -> Unit,
+    onCycleLanguage: () -> Unit,
+    onOpenDebugPanel: () -> Unit,
+    onCloseDrawer: () -> Unit,
 ) {
-    val volumeOpen = WorkspaceContainerId.ASSET_PREVIEW_VOLUMETRIC in state.openWindowIds
-    val inMixedStage = state.activeStageMode == StageImmersionMode.MIXED
-    val inFullVrStage = state.activeStageMode == StageImmersionMode.FULL
+    val tokens = LocalSpatialThemeTokens.current
+    val context = LocalContext.current
+    val isZh = strings.language == ResolvedLanguage.ZH_CN
+    var activeTab by remember { mutableIntStateOf(0) } // 0=Env & Input, 1=Theme, 2=Cockpit, 3=More
+    var searchQuery by remember { mutableStateOf("") }
+    val q = searchQuery.trim().lowercase()
+    val isMrMode = state.activeStageMode == StageImmersionMode.MIXED
 
     SpatialGlassCard(
         modifier = Modifier.fillMaxWidth(),
-        cornerRadiusDp = 16.dp,
-        contentPaddingDp = 10.dp,
+        contentPaddingDp = 14.dp,
     ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = {
+                    Text(
+                        text = if (isZh) "搜索环境 / 主题 / 布局 / 调试…" else "Search environment, theme, layout, debug…",
+                        color = tokens.secondaryText.toComposeColor(),
+                    )
+                },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+            )
+            SpatialSegmentedControl(
+                options = if (isZh) {
+                    listOf("环境交互", "外观主题", "驾驶舱", "扩展")
+                } else {
+                    listOf("Space", "Themes", "Cockpit", "More")
+                },
+                selectedIndex = if (q.isEmpty()) activeTab else -1,
+                compact = true,
+                onSelect = { idx ->
+                    searchQuery = ""
+                    activeTab = idx
+                },
+            )
+            SpatialGhostIconButton(
+                text = "✕",
+                compact = true,
+                tooltipText = if (isZh) "关闭控制中心" else "Close Control Center",
+                contentDesc = if (isZh) "关闭控制中心" else "Close Control Center",
+                onClick = onCloseDrawer,
+            )
+        }
+
+        val scenes = listOf(
+            "pico_system_env_picker" to (if (isZh) "打开 PICO 系统壁纸 ↗" else "PICO System Env ↗"),
+            "pico_shared_space" to (if (isZh) "PICO 共享空间" else "Shared Space"),
+            EnvironmentPackRegistry.ID_MR_PASSTHROUGH to (if (isZh) "MR 实景透视" else "MR Passthrough"),
+        )
+
+        if (q.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                scenes.filter { it.second.lowercase().contains(q) || it.first.lowercase().contains(q) }.forEach { (packId, label) ->
+                    SpatialGhostIconButton(
+                        text = label,
+                        active = activePack.id == packId,
+                        compact = true,
+                        onClick = { onSelectScene(packId) },
+                    )
+                }
+                SpatialUiThemeId.entries.filter {
+                    strings.uiThemeLabel(it).lowercase().contains(q) || it.name.lowercase().contains(q)
+                }.forEach { themeId ->
+                    SpatialThemeSwatchItem(
+                        themeId = themeId,
+                        label = strings.uiThemeLabel(themeId),
+                        selected = state.effectiveUiTheme == themeId,
+                        modifier = Modifier.width(150.dp),
+                        onClick = { onSelectTheme(themeId) },
+                    )
+                }
+                WorkspaceWindowTopology.entries.filter {
+                    strings.windowTopologyName(it).lowercase().contains(q) || it.name.lowercase().contains(q)
+                }.forEach { topo ->
+                    SpatialGhostIconButton(
+                        text = strings.windowTopologyName(topo),
+                        active = state.activeWindowTopology == topo,
+                        compact = true,
+                        onClick = { onSelectTopology(topo) },
+                    )
+                }
+                if ("调试".contains(q) || "debug".contains(q)) {
+                    SpatialGlassButton(
+                        text = if (isZh) "调试控制台" else "Debug Console",
+                        variant = GlassButtonVariant.PRIMARY,
+                        compact = true,
+                        onClick = onOpenDebugPanel,
+                    )
+                }
+                if ("语言".contains(q) || "lang".contains(q) || "en".contains(q)) {
+                    SpatialGhostIconButton(
+                        text = strings.languageButtonLabel,
+                        compact = true,
+                        onClick = onCycleLanguage,
+                    )
+                }
+            }
+        } else {
+            when (activeTab) {
+                0 -> {
+                    // Calm 2-column Space & Interaction panel: Actions left, Toggle rows right
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SpatialSectionHeader(title = if (isZh) "PICO 原生系统能力" else "NATIVE PICO OS 6")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                SpatialGlassButton(
+                                    text = if (isZh) "PICO 系统壁纸 ↗" else "System Env ↗",
+                                    variant = if (!isMrMode) GlassButtonVariant.SELECTED else GlassButtonVariant.SECONDARY,
+                                    compact = true,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { onSelectScene("pico_system_env_picker") },
+                                )
+                                SpatialGlassButton(
+                                    text = if (isZh) "原生 3D 射线 ↗" else "OS 3D Ray ↗",
+                                    variant = GlassButtonVariant.SECONDARY,
+                                    compact = true,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { openPicoInteractionModeDialog(context) },
+                                )
+                            }
+                            Text(
+                                text = if (isZh) {
+                                    "直接调用 PICO 系统原生 360° 虚拟环境与 3D 空间射线，零应用体积膨胀"
+                                } else {
+                                    "Uses native PICO OS 6 360° environments and system 3D spatial rays"
+                                },
+                                color = tokens.secondaryText.toComposeColor(),
+                                style = SpatialTypography.badge,
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1.1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            SpatialToggleRow(
+                                title = if (isZh) "MR 实景透视" else "MR Passthrough",
+                                checked = isMrMode,
+                                onToggle = {
+                                    if (isMrMode) onSelectScene("pico_shared_space")
+                                    else onSelectScene(EnvironmentPackRegistry.ID_MR_PASSTHROUGH)
+                                },
+                            )
+                            SpatialToggleRow(
+                                title = if (isZh) "实时眼动光标" else "Live Eye Reticle",
+                                checked = state.eyeGazeCursorEnabled,
+                                onToggle = { SpatialWorkspaceStore.dispatch(WorkspaceAction.ToggleEyeGazeCursor) },
+                            )
+                            SpatialToggleRow(
+                                title = if (isZh) "长按捏合右键" else "Long-Pinch Right Click",
+                                checked = state.longPinchRightClickEnabled,
+                                onToggle = { SpatialWorkspaceStore.dispatch(WorkspaceAction.ToggleLongPinchRightClick) },
+                            )
+                        }
+                    }
+                }
+
+                1 -> {
+                    // Clean 3-column visual color-swatch theme gallery
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SpatialUiThemeId.entries.chunked(3).forEach { trio ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                trio.forEach { themeId ->
+                                    SpatialThemeSwatchItem(
+                                        themeId = themeId,
+                                        label = strings.uiThemeLabel(themeId),
+                                        selected = state.effectiveUiTheme == themeId,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = { onSelectTheme(themeId) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                2 -> {
+                    // Cockpit Layout Presets + Arc & Wing Width Segmented Controls + Wing Toggles
+                    val topologies = WorkspaceWindowTopology.entries
+                    val topoIdx = topologies.indexOf(state.activeWindowTopology).coerceAtLeast(0)
+                    val curves = listOf(12f, 18f, 22f, 28f, 34f)
+                    val curveIdx = curves.indices.minByOrNull { abs(state.effectiveWingCurveDegrees - curves[it]) } ?: 2
+                    val widths = listOf(300, 360, 420, 480)
+                    val widthIdx = widths.indices.minByOrNull { abs(state.effectiveWingWidthDp - widths[it]) } ?: 1
+
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            SpatialSegmentedControl(
+                                options = topologies.map { strings.windowTopologyName(it) },
+                                selectedIndex = topoIdx,
+                                compact = true,
+                                onSelect = { idx -> onSelectTopology(topologies[idx]) },
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                SpatialGhostIconButton(
+                                    text = if (isZh) "左翼" else "Left",
+                                    active = state.leftWingVisible,
+                                    compact = true,
+                                    onClick = onToggleLeftWing,
+                                )
+                                SpatialGhostIconButton(
+                                    text = if (isZh) "右翼" else "Right",
+                                    active = state.rightWingVisible,
+                                    compact = true,
+                                    onClick = onToggleRightWing,
+                                )
+                                SpatialGhostIconButton(
+                                    text = if (isZh) "顶栏仪表" else "Top Deck",
+                                    active = state.expandedTopDeck,
+                                    compact = true,
+                                    onClick = onToggleTopDeck,
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = if (isZh) "弧度" else "Arc",
+                                color = tokens.secondaryText.toComposeColor(),
+                                style = SpatialTypography.meta,
+                            )
+                            SpatialSegmentedControl(
+                                options = curves.map { "${it.toInt()}°" },
+                                selectedIndex = curveIdx,
+                                compact = true,
+                                onSelect = { idx -> onSetCurve(curves[idx]) },
+                            )
+                            Text(
+                                text = if (isZh) "翼宽" else "Width",
+                                color = tokens.secondaryText.toComposeColor(),
+                                style = SpatialTypography.meta,
+                            )
+                            SpatialSegmentedControl(
+                                options = widths.map { "${it}dp" },
+                                selectedIndex = widthIdx,
+                                compact = true,
+                                onSelect = { idx -> onSetWingWidth(widths[idx]) },
+                            )
+                        }
+                    }
+                }
+
+                else -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SpatialGhostIconButton(
+                            text = if (isZh) "左翼副屏串流" else "Left Wing PC",
+                            compact = true,
+                            onClick = { onBindWingStream(WingSlotSide.LEFT) },
+                        )
+                        SpatialGhostIconButton(
+                            text = if (isZh) "右翼副屏串流" else "Right Wing PC",
+                            compact = true,
+                            onClick = { onBindWingStream(WingSlotSide.RIGHT) },
+                        )
+                        SpatialGhostIconButton(
+                            text = if (isZh) "+ 独立串流窗" else "+ Stream Win",
+                            compact = true,
+                            onClick = { onOpenFloatingWindow(WorkspaceContainerId.AUX_LOG_PLANAR) },
+                        )
+                        SpatialGhostIconButton(
+                            text = if (isZh) "+ 独立影院窗" else "+ Cinema Win",
+                            compact = true,
+                            onClick = { onOpenFloatingWindow(WorkspaceContainerId.CINEMA_PLAYER_PLANAR) },
+                        )
+                        SpatialGhostIconButton(
+                            text = if (isZh) "+ 3D 体积窗" else "+ 3D Volume",
+                            compact = true,
+                            onClick = { onOpenFloatingWindow(WorkspaceContainerId.ASSET_PREVIEW_VOLUMETRIC) },
+                        )
+                        SpatialGhostIconButton(
+                            text = strings.languageButtonLabel,
+                            compact = true,
+                            onClick = onCycleLanguage,
+                        )
+                        SpatialGhostIconButton(
+                            text = if (isZh) "调试控制台" else "Debug Console",
+                            compact = true,
+                            onClick = onOpenDebugPanel,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Flagship 16:9 AI Visual Command Dashboard:
+ * Combines a top 4-KPI telemetry bar, visual multi-agent orchestration pipeline graph,
+ * interactive session cards, and live collaboration output + prompt command input.
+ */
+@Composable
+private fun VisualCommandDashboardDeck(
+    state: WorkspaceState,
+    summary: AppRuntimeSummary,
+    aetherHost: AetherPairedHostSummary,
+    activePack: com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec,
+    strings: WorkbenchStrings,
+    dispatch: (WorkspaceAction) -> Unit,
+    onEnterStreamDeck: () -> Unit,
+    onEnterHybridDeck: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = LocalSpatialThemeTokens.current
+    val isZh = strings.language == ResolvedLanguage.ZH_CN
+    val pendingAgent = state.agents.firstOrNull { it.status == AgentSessionStatus.AWAITING_APPROVAL }
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // 1. Top Visual Command KPI Strip
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            SpatialGlassCard(
+                modifier = Modifier.weight(1f),
+                contentPaddingDp = 12.dp,
+            ) {
+                Text(
+                    text = if (isZh) "智能体编排中枢" else "AI Fleet",
+                    color = tokens.secondaryText.toComposeColor(),
+                    style = SpatialTypography.meta,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "${summary.runningAgents}/${state.agents.size} ${if (isZh) "运行中" else "Active"}",
+                        color = tokens.primaryText.toComposeColor(),
+                        style = SpatialTypography.sectionTitle,
+                    )
+                    SpatialStatusDot(color = Color(0xFF23D19E), sizeDp = 8.dp)
+                }
+                SpatialProgressBar(
+                    progress = (summary.runningAgents.toFloat() / state.agents.size.coerceAtLeast(1)).coerceIn(0.25f, 1f),
+                    accent = Color(0xFF23D19E),
+                )
+            }
+
+            SpatialGlassCard(
+                modifier = Modifier.weight(1f),
+                accentOverride = if (pendingAgent != null) Color(0xFFF5A629) else null,
+                contentPaddingDp = 12.dp,
+                onClick = if (pendingAgent != null) {
+                    {
+                        dispatch(WorkspaceAction.SelectAgent(pendingAgent.id))
+                        dispatch(WorkspaceAction.ApproveActiveAgent)
+                    }
+                } else {
+                    null
+                },
+            ) {
+                Text(
+                    text = if (isZh) "待审批决策" else "Pending Approvals",
+                    color = tokens.secondaryText.toComposeColor(),
+                    style = SpatialTypography.meta,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (pendingAgent != null) {
+                            "${summary.pendingApprovals} ${if (isZh) "项待批" else "Waiting"}"
+                        } else {
+                            if (isZh) "全部已放行" else "All Clear"
+                        },
+                        color = tokens.primaryText.toComposeColor(),
+                        style = SpatialTypography.sectionTitle,
+                    )
+                    if (pendingAgent != null) {
+                        SpatialStatusTag(text = if (isZh) "点此批准" else "Approve", accent = Color(0xFFF5A629))
+                    }
+                }
+                SpatialProgressBar(
+                    progress = if (pendingAgent != null) 0.65f else 1f,
+                    accent = if (pendingAgent != null) Color(0xFFF5A629) else Color(0xFF38BDF8),
+                )
+            }
+
+            SpatialGlassCard(
+                modifier = Modifier.weight(1f),
+                contentPaddingDp = 12.dp,
+                onClick = onEnterStreamDeck,
+            ) {
+                Text(
+                    text = if (isZh) "16:9 桌面串流" else "16:9 PC Stream",
+                    color = tokens.secondaryText.toComposeColor(),
+                    style = SpatialTypography.meta,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = aetherHost.hostName.ifBlank { "Windows PC" },
+                        color = tokens.primaryText.toComposeColor(),
+                        style = SpatialTypography.sectionTitle,
+                        maxLines = 1,
+                    )
+                    SpatialStatusDot(
+                        color = if (aetherHost.connected) Color(0xFF23D19E) else Color(0xFF38BDF8),
+                        sizeDp = 8.dp,
+                    )
+                }
+                Text(
+                    text = if (aetherHost.connected) (if (isZh) "4K 实时在线 · 点此切全屏" else "4K Live · Tap Full") else (if (isZh) "点击进入 16:9 串流" else "Tap for 16:9 PC"),
+                    color = tokens.accent.toComposeColor(),
+                    style = SpatialTypography.meta,
+                    maxLines = 1,
+                )
+            }
+
+            SpatialGlassCard(
+                modifier = Modifier.weight(1f),
+                contentPaddingDp = 12.dp,
+                onClick = onEnterHybridDeck,
+            ) {
+                Text(
+                    text = if (isZh) "双联与空间态势" else "Hybrid & Space",
+                    color = tokens.secondaryText.toComposeColor(),
+                    style = SpatialTypography.meta,
+                )
+                val envKpiLabel = when (state.activeStageMode) {
+                    null -> if (isZh) "PICO 系统环境" else "PICO System Env"
+                    StageImmersionMode.MIXED -> if (isZh) "MR 实景透视" else "MR Passthrough"
+                    else -> strings.environmentPackName(activePack)
+                }
+                Text(
+                    text = envKpiLabel,
+                    color = tokens.primaryText.toComposeColor(),
+                    style = SpatialTypography.cardTitle,
+                    maxLines = 1,
+                )
+                Text(
+                    text = if (isZh) "点此进入 AI + 串流双联叠加" else "Tap for AI + PC Hybrid",
+                    color = tokens.accent.toComposeColor(),
+                    style = SpatialTypography.meta,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        // 2. Main Visual Dashboard Split: Orchestration Graph + Sessions (Left) & Output Stream + Prompt (Right)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            SpatialGlassButton(
-                text = if (state.companionState.connected) strings.disconnectHostButton else strings.connectHostButton,
-                variant = if (state.companionState.connected) GlassButtonVariant.SELECTED else GlassButtonVariant.SECONDARY,
-                compact = true,
-                onClick = onToggleCompanion,
-            )
-            SpatialGlassButton(
-                text = if (volumeOpen) strings.closeVolumeWindow else strings.openVolumeWindow,
-                variant = if (volumeOpen) GlassButtonVariant.SELECTED else GlassButtonVariant.SECONDARY,
-                compact = true,
-                onClick = {
-                    if (volumeOpen) {
-                        dispatch(WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.ASSET_PREVIEW_VOLUMETRIC))
-                    } else {
-                        dispatch(WorkspaceAction.OpenAuxWindow(WorkspaceContainerId.ASSET_PREVIEW_VOLUMETRIC, WorkspaceContainerForm.VOLUMETRIC))
-                    }
-                },
-            )
-            SpatialGlassButton(
-                text = if (inMixedStage) strings.exitMrSpace else strings.enterMrSpace,
-                variant = if (inMixedStage) GlassButtonVariant.SELECTED else GlassButtonVariant.SECONDARY,
-                compact = true,
-                onClick = {
-                    if (inMixedStage) dispatch(WorkspaceAction.ExitStage)
-                    else dispatch(WorkspaceAction.EnterStage(StageImmersionMode.MIXED))
-                },
-            )
-            SpatialGlassButton(
-                text = if (inFullVrStage) strings.exitVrSpace else strings.enterVrSpace,
-                variant = if (inFullVrStage) GlassButtonVariant.SELECTED else GlassButtonVariant.SECONDARY,
-                compact = true,
-                onClick = {
-                    if (inFullVrStage) dispatch(WorkspaceAction.ExitStage)
-                    else dispatch(WorkspaceAction.EnterStage(StageImmersionMode.FULL))
-                },
-            )
-            SpatialGlassButton(
-                text = strings.nextEnvButton,
-                variant = GlassButtonVariant.SUBTLE,
-                compact = true,
-                onClick = { dispatch(WorkspaceAction.CycleEnvironmentPack) },
-            )
-            SpatialGlassButton(
-                text = strings.toggleWingsButton,
-                variant = GlassButtonVariant.SUBTLE,
-                compact = true,
-                onClick = {
-                    dispatch(
-                        WorkspaceAction.UpdateCustomLayout {
-                            it.copy(surroundWingsVisible = !it.surroundWingsVisible)
-                        },
+            // Left: Visual Orchestration Flow Graph + Session Cards
+            Column(
+                modifier = Modifier
+                    .weight(1.18f)
+                    .fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                // Visual Multi-Agent Pipeline Flow Graph
+                SpatialGlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPaddingDp = 12.dp,
+                ) {
+                    Text(
+                        text = if (isZh) "编排流拓扑 · 实时节点状态" else "Orchestration Pipeline",
+                        color = tokens.secondaryText.toComposeColor(),
+                        style = SpatialTypography.meta,
                     )
-                },
-            )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        state.agents.forEachIndexed { index, agent ->
+                            val nodeAccent = when (agent.status) {
+                                AgentSessionStatus.RUNNING -> Color(0xFF23D19E)
+                                AgentSessionStatus.AWAITING_APPROVAL -> Color(0xFFF5A629)
+                                AgentSessionStatus.COMPLETED -> Color(0xFF38BDF8)
+                                AgentSessionStatus.IDLE -> Color(0xFF7FA6D6)
+                            }
+                            val selected = agent.id == state.activeAgentId
+                            SpatialGlassCard(
+                                modifier = Modifier.weight(1f),
+                                accentOverride = if (selected) nodeAccent else null,
+                                cornerRadiusDp = 12.dp,
+                                contentPaddingDp = 8.dp,
+                                onClick = { dispatch(WorkspaceAction.SelectAgent(agent.id)) },
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    SpatialStatusDot(color = nodeAccent, sizeDp = 7.dp)
+                                    Text(
+                                        text = strings.agentName(agent),
+                                        color = tokens.primaryText.toComposeColor(),
+                                        style = SpatialTypography.buttonCompact,
+                                        maxLines = 1,
+                                    )
+                                }
+                                Text(
+                                    text = strings.agentStatusLabel(agent.status),
+                                    color = nodeAccent,
+                                    style = SpatialTypography.badge,
+                                    maxLines = 1,
+                                )
+                            }
+                            if (index < state.agents.lastIndex) {
+                                Text(
+                                    text = "→",
+                                    color = tokens.accent.toComposeColor(),
+                                    style = SpatialTypography.sectionTitle,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    state.agents.forEach { agent ->
+                        AgentHeroCard(
+                            agent = agent,
+                            selected = agent.id == state.activeAgentId,
+                            strings = strings,
+                            onSelect = { dispatch(WorkspaceAction.SelectAgent(agent.id)) },
+                            onApprove = {
+                                dispatch(WorkspaceAction.SelectAgent(agent.id))
+                                dispatch(WorkspaceAction.ApproveActiveAgent)
+                            },
+                        )
+                    }
+                }
+            }
+
+            // Right: Live AI Output Feed + Command Input
+            Column(
+                modifier = Modifier
+                    .weight(1.0f)
+                    .fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                SpatialGlassCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPaddingDp = 14.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (isZh) "实时会话与输出流 · ${strings.agentName(state.activeAgent)}" else "Live Output · ${strings.agentName(state.activeAgent)}",
+                            color = tokens.primaryText.toComposeColor(),
+                            style = SpatialTypography.cardTitle,
+                        )
+                        SpatialStatusTag(
+                            text = strings.agentStatusLabel(state.activeAgent.status),
+                            accent = tokens.accent.toComposeColor(),
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        state.conversationLog.takeLast(8).forEach { entry ->
+                            Text(
+                                text = strings.localizeLogEntry(entry),
+                                color = tokens.primaryText.toComposeColor(alphaScale = 0.94f),
+                                style = SpatialTypography.body,
+                            )
+                        }
+                    }
+                }
+
+                SpatialGlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPaddingDp = 10.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextField(
+                            value = state.promptDraft,
+                            onValueChange = { dispatch(WorkspaceAction.UpdatePromptDraft(it)) },
+                            placeholder = {
+                                Text(
+                                    text = strings.promptPlaceholder,
+                                    color = tokens.secondaryText.toComposeColor(),
+                                )
+                            },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(
+                                onSend = { dispatch(WorkspaceAction.SubmitPrompt(InputSourceModality.VIRTUAL_KEYBOARD)) },
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .onPreviewKeyEvent { keyEvent ->
+                                    if (keyEvent.type == KeyEventType.KeyUp && keyEvent.key == Key.Enter) {
+                                        dispatch(WorkspaceAction.SubmitPrompt(InputSourceModality.HARDWARE_KEYBOARD))
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                },
+                        )
+                        SpatialGlassButton(
+                            text = strings.sendButton,
+                            variant = GlassButtonVariant.PRIMARY,
+                            onClick = { dispatch(WorkspaceAction.SubmitPrompt(InputSourceModality.VIRTUAL_KEYBOARD)) },
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -594,14 +1656,14 @@ private fun FlagshipAgentDeck(
     val tokens = LocalSpatialThemeTokens.current
     Column(
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             state.agents.forEach { agent ->
                 AgentHeroCard(
@@ -617,10 +1679,8 @@ private fun FlagshipAgentDeck(
             }
         }
 
-        // Clean bottom prompt bar
         SpatialGlassCard(
             modifier = Modifier.fillMaxWidth(),
-            cornerRadiusDp = 18.dp,
             contentPaddingDp = 10.dp,
         ) {
             Row(
@@ -686,12 +1746,10 @@ private fun AgentHeroCard(
     }
 
     SpatialGlassCard(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onSelect),
+        modifier = Modifier.fillMaxWidth(),
         accentOverride = if (selected) accent else null,
-        cornerRadiusDp = 20.dp,
-        contentPaddingDp = 16.dp,
+        contentPaddingDp = 14.dp,
+        onClick = onSelect,
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -702,12 +1760,12 @@ private fun AgentHeroCard(
                 Text(
                     text = strings.agentName(agent),
                     color = tokens.primaryText.toComposeColor(),
-                    style = PicoTheme.typography.titleMedium,
+                    style = SpatialTypography.sectionTitle,
                 )
                 Text(
                     text = strings.agentRole(agent),
                     color = tokens.secondaryText.toComposeColor(),
-                    style = PicoTheme.typography.labelSmall,
+                    style = SpatialTypography.meta,
                 )
             }
             Row(
@@ -732,7 +1790,7 @@ private fun AgentHeroCard(
         Text(
             text = strings.agentSummary(agent),
             color = tokens.secondaryText.toComposeColor(),
-            style = PicoTheme.typography.bodySmall,
+            style = SpatialTypography.body,
             maxLines = 2,
         )
 
@@ -740,352 +1798,6 @@ private fun AgentHeroCard(
             progress = progress,
             accent = accent,
         )
-    }
-}
-
-@Composable
-private fun FlagshipRightOverviewPane(
-    state: WorkspaceState,
-    summary: AppRuntimeSummary,
-    strings: WorkbenchStrings,
-    selectedTab: Int,
-    onSelectTab: (Int) -> Unit,
-    onToggleCompanion: () -> Unit,
-    dispatch: (WorkspaceAction) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val isZh = strings.language == ResolvedLanguage.ZH_CN
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            SpatialGlassButton(
-                text = if (isZh) "空间态势与活动" else "Overview & Feed",
-                variant = if (selectedTab == 0) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
-                compact = true,
-                modifier = Modifier.weight(1f),
-                onClick = { onSelectTab(0) },
-            )
-            SpatialGlassButton(
-                text = if (isZh) "远端键鼠联调" else "Input Loopback",
-                variant = if (selectedTab == 1) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
-                compact = true,
-                modifier = Modifier.weight(1f),
-                onClick = { onSelectTab(1) },
-            )
-        }
-
-        if (selectedTab == 0) {
-            OverviewTelemetryCards(
-                state = state,
-                summary = summary,
-                strings = strings,
-                onToggleCompanion = onToggleCompanion,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-            )
-        } else {
-            CompactRemoteLoopbackPane(
-                state = state,
-                strings = strings,
-                dispatch = dispatch,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-            )
-        }
-    }
-}
-
-@Composable
-private fun OverviewTelemetryCards(
-    state: WorkspaceState,
-    summary: AppRuntimeSummary,
-    strings: WorkbenchStrings,
-    onToggleCompanion: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val tokens = LocalSpatialThemeTokens.current
-    val isZh = strings.language == ResolvedLanguage.ZH_CN
-    val comp = state.companionState
-
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        // 2-column KPI snapshot
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            SpatialGlassCard(
-                modifier = Modifier.weight(1f),
-                cornerRadiusDp = 18.dp,
-                contentPaddingDp = 14.dp,
-            ) {
-                Text(
-                    text = if (isZh) "空间状态" else "Runtime Health",
-                    color = tokens.secondaryText.toComposeColor(),
-                    style = PicoTheme.typography.labelSmall,
-                )
-                Text(
-                    text = strings.healthLabel(summary.health),
-                    color = tokens.primaryText.toComposeColor(),
-                    style = PicoTheme.typography.titleMedium,
-                )
-                Text(
-                    text = "${if (isZh) "运行" else "Run"} ${summary.runningAgents} · ${if (isZh) "待批" else "Wait"} ${summary.pendingApprovals}",
-                    color = tokens.secondaryText.toComposeColor(),
-                    style = PicoTheme.typography.labelSmall,
-                )
-            }
-            SpatialGlassCard(
-                modifier = Modifier.weight(1f),
-                cornerRadiusDp = 18.dp,
-                contentPaddingDp = 14.dp,
-            ) {
-                Text(
-                    text = if (isZh) "宿主机串流" else "PC Companion",
-                    color = tokens.secondaryText.toComposeColor(),
-                    style = PicoTheme.typography.labelSmall,
-                )
-                Text(
-                    text = if (comp.connected) "${comp.lastRttMs ?: 0} ms" else (if (isZh) "离线待连" else "Standby"),
-                    color = tokens.primaryText.toComposeColor(),
-                    style = PicoTheme.typography.titleMedium,
-                )
-                SpatialGlassButton(
-                    text = if (comp.connected) strings.disconnectHostButton else strings.connectHostButton,
-                    variant = if (comp.connected) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
-                    compact = true,
-                    onClick = onToggleCompanion,
-                )
-            }
-        }
-
-        // Clean activity & event stream
-        SpatialGlassCard(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
-            cornerRadiusDp = 20.dp,
-            contentPaddingDp = 16.dp,
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = if (isZh) "实时活动流" else "Live Activity",
-                    color = tokens.primaryText.toComposeColor(),
-                    style = PicoTheme.typography.titleSmall,
-                )
-                Text(
-                    text = strings.uiThemeLabel(tokens.themeId),
-                    color = tokens.accent.toComposeColor(),
-                    style = PicoTheme.typography.labelSmall,
-                )
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                state.conversationLog.takeLast(6).forEach { entry ->
-                    Text(
-                        text = strings.localizeLogEntry(entry),
-                        color = tokens.primaryText.toComposeColor(alphaScale = 0.90f),
-                        style = PicoTheme.typography.bodySmall,
-                    )
-                }
-            }
-
-            Text(
-                text = strings.localizeLastEvent(state.lastEvent),
-                color = tokens.secondaryText.toComposeColor(),
-                style = PicoTheme.typography.labelSmall,
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-@Composable
-private fun CompactRemoteLoopbackPane(
-    state: WorkspaceState,
-    strings: WorkbenchStrings,
-    dispatch: (WorkspaceAction) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val tokens = LocalSpatialThemeTokens.current
-    val surface = state.surfaceState
-    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
-    val cursorText = String.format(Locale.US, "(%.2f, %.2f)", surface.cursor.x, surface.cursor.y)
-
-    SpatialGlassCard(
-        modifier = modifier,
-        cornerRadiusDp = 20.dp,
-        contentPaddingDp = 14.dp,
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = strings.remoteStatusLine(cursorText, surface.hitCount, surface.activeButton),
-                color = tokens.secondaryText.toComposeColor(),
-                style = PicoTheme.typography.labelSmall,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                SpatialGlassButton(
-                    text = if (surface.activeButton == PointerButton.PRIMARY) strings.leftClickLabel else strings.rightClickLabel,
-                    variant = GlassButtonVariant.SUBTLE,
-                    compact = true,
-                    onClick = {
-                        val next = if (surface.activeButton == PointerButton.PRIMARY) {
-                            PointerButton.SECONDARY
-                        } else {
-                            PointerButton.PRIMARY
-                        }
-                        dispatch(WorkspaceAction.SetPointerButton(next))
-                    },
-                )
-                SpatialGlassButton(
-                    text = "Ctrl+C",
-                    variant = GlassButtonVariant.SUBTLE,
-                    compact = true,
-                    onClick = {
-                        dispatch(
-                            WorkspaceAction.DispatchSurfaceInput(
-                                RemoteInputEvent.KeyPress(
-                                    keyName = "C",
-                                    modifiers = setOf(KeyModifier.CTRL),
-                                    modality = InputSourceModality.VIRTUAL_KEYBOARD,
-                                ),
-                            ),
-                        )
-                    },
-                )
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .clip(RoundedCornerShape(14.dp))
-                .background(Color(0xB8080E1A))
-                .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
-                .onSizeChanged { canvasSize = it }
-                .pointerInput(surface.activeButton) {
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull() ?: continue
-                            if (event.type == PointerEventType.Move) {
-                                val pt = NormalizedPoint.fromSurface(
-                                    rawX = change.position.x,
-                                    rawY = change.position.y,
-                                    width = canvasSize.width.toFloat(),
-                                    height = canvasSize.height.toFloat(),
-                                )
-                                dispatch(
-                                    WorkspaceAction.DispatchSurfaceInput(
-                                        RemoteInputEvent.Pointer(
-                                            point = pt,
-                                            action = PointerAction.MOVE,
-                                            button = surface.activeButton,
-                                            modality = InputSourceModality.VIRTUAL_MOUSE,
-                                        ),
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                }
-                .pointerInput(surface.activeButton) {
-                    detectTapGestures { offset ->
-                        val pt = NormalizedPoint.fromSurface(
-                            rawX = offset.x,
-                            rawY = offset.y,
-                            width = canvasSize.width.toFloat(),
-                            height = canvasSize.height.toFloat(),
-                        )
-                        dispatch(
-                            WorkspaceAction.DispatchSurfaceInput(
-                                RemoteInputEvent.Pointer(
-                                    point = pt,
-                                    action = PointerAction.CLICK,
-                                    button = surface.activeButton,
-                                    modality = InputSourceModality.GESTURE_PINCH,
-                                ),
-                            ),
-                        )
-                    }
-                }
-                .pointerInput(surface.activeButton) {
-                    detectDragGestures { change, _ ->
-                        val pt = NormalizedPoint.fromSurface(
-                            rawX = change.position.x,
-                            rawY = change.position.y,
-                            width = canvasSize.width.toFloat(),
-                            height = canvasSize.height.toFloat(),
-                        )
-                        dispatch(
-                            WorkspaceAction.DispatchSurfaceInput(
-                                RemoteInputEvent.Pointer(
-                                    point = pt,
-                                    action = PointerAction.MOVE,
-                                    button = surface.activeButton,
-                                    modality = InputSourceModality.GESTURE_PINCH,
-                                ),
-                            ),
-                        )
-                    }
-                },
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = "buf> ${surface.remoteBuffer}_",
-                    color = Color(0xFF7FD1AE),
-                    style = PicoTheme.typography.labelMedium,
-                )
-                surface.committedLines.takeLast(4).forEach { line ->
-                    Text(
-                        text = line,
-                        color = Color(0xFFD7E2F0),
-                        style = PicoTheme.typography.labelSmall,
-                    )
-                }
-            }
-
-            if (canvasSize.width > 0 && canvasSize.height > 0) {
-                val cursorX = (surface.cursor.x * canvasSize.width).roundToInt() - 6
-                val cursorY = (surface.cursor.y * canvasSize.height).roundToInt() - 6
-                Box(
-                    modifier = Modifier
-                        .offset { IntOffset(cursorX, cursorY) }
-                        .size(12.dp)
-                        .clip(CircleShape)
-                        .background(tokens.accent.toComposeColor()),
-                )
-            }
-        }
     }
 }
 

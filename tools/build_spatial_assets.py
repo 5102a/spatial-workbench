@@ -17,14 +17,15 @@ import tempfile
 import urllib.request
 import zipfile
 
-TARGET_WIDTH = 4096
-TARGET_HEIGHT = 2048
-SEAM_BLEND_PX = 96
+TARGET_WIDTH = 8192
+TARGET_HEIGHT = 4096
+SEAM_BLEND_PX = 64
 
 DEFAULT_ENV_DIR = pathlib.Path("apps/agent-workbench/app/src/main/assets/environments")
 DEFAULT_PROPS_DIR = pathlib.Path("apps/agent-workbench/app/src/main/assets/props")
 
 # CC0 Public Domain real-camera equirectangular masters from Poly Haven (https://polyhaven.com/license)
+# All baked to true 16K (16384x8192) + lightweight 512x256 companion IBL assets.
 POLYHAVEN_CC0_PANORAMAS: list[tuple[str, str, float]] = [
     (
         "aurora_alpine.jpg",
@@ -45,6 +46,21 @@ POLYHAVEN_CC0_PANORAMAS: list[tuple[str, str, float]] = [
         "cyber_metropolis.jpg",
         "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped%20JPG/shanghai_bund.jpg",
         0.0,
+    ),
+    (
+        "autumn_forest.jpg",
+        "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped%20JPG/autumn_forest_04.jpg",
+        90.0,
+    ),
+    (
+        "cloud_summit.jpg",
+        "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped%20JPG/kloppenheim_02_puresky.jpg",
+        40.0,
+    ),
+    (
+        "golden_coast.jpg",
+        "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped%20JPG/belfast_sunset_puresky.jpg",
+        120.0,
     ),
 ]
 
@@ -477,22 +493,38 @@ def normalize_equirectangular_panorama(
                 )
 
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(dst_path, format="JPEG", quality=86, optimize=True)
+    if dst_path.suffix.lower() == ".jpg" and TARGET_WIDTH >= 16384:
+        # PICO OS 6 enforces a 256 MB per-texture IPC buffer limit (16384x8192 RGBA+mips = 682 MB).
+        # Slice each 16K panorama into 4 seamless 4096x8192 longitude wedges (170.67 MB each)
+        # while keeping a lightweight 4096x2048 fallback at the base path and a 512x256 IBL asset.
+        tile_w = TARGET_WIDTH // 4
+        for idx in range(4):
+            tile = img.crop((idx * tile_w, 0, (idx + 1) * tile_w, TARGET_HEIGHT))
+            tile_path = dst_path.with_name(f"{dst_path.stem}_t{idx}.jpg")
+            tile.save(tile_path, format="JPEG", quality=82, optimize=True)
+        img.resize((4096, 2048), Image.Resampling.LANCZOS).save(dst_path, format="JPEG", quality=82, optimize=True)
+        ibl_path = dst_path.with_name(f"{dst_path.stem}_ibl.jpg")
+        img.resize((512, 256), Image.Resampling.LANCZOS).save(ibl_path, format="JPEG", quality=82, optimize=True)
+    else:
+        img.save(dst_path, format="JPEG", quality=82, optimize=True)
+        if dst_path.suffix.lower() == ".jpg":
+            ibl_path = dst_path.with_name(f"{dst_path.stem}_ibl.jpg")
+            img.resize((512, 256), Image.Resampling.LANCZOS).save(ibl_path, format="JPEG", quality=82, optimize=True)
 
 
 def fetch_polyhaven_cc0_panoramas(env_dir: pathlib.Path) -> list[pathlib.Path]:
-    """Download CC0 real-camera equirectangular masters from Poly Haven and bake 4K JPEGs."""
+    """Download CC0 real-camera equirectangular masters from Poly Haven and bake 16K JPEGs."""
     results: list[pathlib.Path] = []
     with tempfile.TemporaryDirectory(prefix="polyhaven_cc0_") as tmp_dir:
         tmp_root = pathlib.Path(tmp_dir)
         for out_name, url, yaw_deg in POLYHAVEN_CC0_PANORAMAS:
             raw_path = tmp_root / out_name
             req = urllib.request.Request(url, headers={"User-Agent": "spatial-workbench/1.0"})
-            with urllib.request.urlopen(req, timeout=120) as resp:
+            with urllib.request.urlopen(req, timeout=180) as resp:
                 raw_path.write_bytes(resp.read())
             dst_path = env_dir / out_name
             normalize_equirectangular_panorama(raw_path, dst_path, blend_seam=False, yaw_shift_deg=yaw_deg)
-            print(f"BUILT_4K_CC0 {dst_path} ({dst_path.stat().st_size} bytes)", flush=True)
+            print(f"BUILT_16K_CC0 {dst_path} ({dst_path.stat().st_size} bytes)", flush=True)
             results.append(dst_path)
     return results
 

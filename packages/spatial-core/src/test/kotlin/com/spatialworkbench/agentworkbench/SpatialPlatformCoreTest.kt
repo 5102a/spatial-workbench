@@ -9,6 +9,7 @@ import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.input.RemoteInputEvent
 import com.spatialworkbench.agentworkbench.input.RemoteInputProtocol
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
+import com.spatialworkbench.agentworkbench.spatialkit.CenterDeckModule
 import com.spatialworkbench.agentworkbench.spatialkit.CustomLayoutCodec
 import com.spatialworkbench.agentworkbench.spatialkit.CustomLayoutConfig
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackRegistry
@@ -26,11 +27,14 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialVec3
 import com.spatialworkbench.agentworkbench.spatialkit.WingSlotModule
 import com.spatialworkbench.agentworkbench.spatialkit.WingSlotSide
+import com.spatialworkbench.agentworkbench.spatialkit.WorkspaceWindowTopology
+import com.spatialworkbench.agentworkbench.streaming.AetherTargetValidator
 import com.spatialworkbench.agentworkbench.workspace.AgentSession
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.CinemaAspectRatio
 import com.spatialworkbench.agentworkbench.workspace.CompanionConnectionState
 import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
+import com.spatialworkbench.agentworkbench.workspace.StreamControlMode
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerId
 import com.spatialworkbench.agentworkbench.workspace.WorkspacePreset
@@ -269,5 +273,188 @@ class SpatialPlatformCoreTest {
             assertEquals(56, tokens.multiWindowGapDp)
             assertTrue(tokens.panelFill.a in 0.70f..0.95f)
         }
+    }
+
+    @Test
+    fun aetherTargetValidatorParsesShorthandAndRejectsInvalidInputs() {
+        val shorthand = AetherTargetValidator.normalize("abc123endpoint@10.0.2.2:55123", qualityPreset = "SHARP", targetFps = 90)
+        assertTrue(shorthand != null)
+        assertEquals("abc123endpoint", shorthand!!.hostId)
+        assertEquals("10.0.2.2:55123", shorthand.directAddr)
+        assertEquals("sharp", shorthand.qualityPreset)
+        assertEquals(90, shorthand.targetFps)
+
+        val clamped = AetherTargetValidator.normalize("host_id_1", "192.168.1.5:4000", qualityPreset = "unknown", targetFps = 999)
+        assertEquals("smooth", clamped!!.qualityPreset)
+        assertEquals(120, clamped.targetFps)
+
+        assertTrue(AetherTargetValidator.isPairOrConnectUri("aether://pair?id=abc"))
+        assertFalse(AetherTargetValidator.isPairOrConnectUri("http://example.com"))
+        assertEquals(null, AetherTargetValidator.normalize("   "))
+        assertEquals(null, AetherTargetValidator.normalize("bad host id", "10.0.2.2:1234"))
+    }
+
+    @Test
+    fun threeAxisSceneThemeAndLayoutConfigurationsOperateIndependently() {
+        val initial = WorkspaceState.initial()
+        // 1. Choose UI Theme explicitly
+        val themed = WorkspaceReducer.reduce(
+            initial,
+            WorkspaceAction.SetUiThemeOverride(SpatialUiThemeId.WARM_ATELIER),
+        )
+        // 2. Switch outer 360°/MR Scene ONLY -> must keep WARM_ATELIER theme and layout intact!
+        val switchedToMr = WorkspaceReducer.reduce(
+            themed,
+            WorkspaceAction.SwitchSceneOnly(EnvironmentPackRegistry.ID_MR_PASSTHROUGH),
+        )
+        assertEquals(EnvironmentPackRegistry.ID_MR_PASSTHROUGH, switchedToMr.activeEnvironmentPackId)
+        assertEquals(StageImmersionMode.MIXED, switchedToMr.activeStageMode)
+        assertEquals(SpatialUiThemeId.WARM_ATELIER, switchedToMr.effectiveUiTheme)
+        assertEquals(SpatialLayoutProfile.CURVED_SURROUND, switchedToMr.customLayout.profile)
+
+        val switchedToCinemaSky = WorkspaceReducer.reduce(
+            switchedToMr,
+            WorkspaceAction.SwitchSceneOnly(EnvironmentPackRegistry.ID_DEEP_NEBULA_CINEMA),
+        )
+        assertEquals(EnvironmentPackRegistry.ID_DEEP_NEBULA_CINEMA, switchedToCinemaSky.activeEnvironmentPackId)
+        assertEquals(StageImmersionMode.FULL, switchedToCinemaSky.activeStageMode)
+        assertEquals(SpatialUiThemeId.WARM_ATELIER, switchedToCinemaSky.effectiveUiTheme)
+
+        // 3. Switch Layout Topology ONLY -> updates open windows & wing visibility without changing Scene or Theme!
+        val streamLayout = WorkspaceReducer.reduce(
+            switchedToCinemaSky,
+            WorkspaceAction.ApplyLayoutTopology(WorkspaceWindowTopology.STREAM_WORKSTATION),
+        )
+        assertEquals(WorkspaceWindowTopology.STREAM_WORKSTATION, streamLayout.activeWindowTopology)
+        assertTrue(WorkspaceContainerId.AUX_LOG_PLANAR in streamLayout.openWindowIds)
+        assertTrue(streamLayout.customLayout.surroundWingsVisible)
+        assertEquals(EnvironmentPackRegistry.ID_DEEP_NEBULA_CINEMA, streamLayout.activeEnvironmentPackId)
+        assertEquals(SpatialUiThemeId.WARM_ATELIER, streamLayout.effectiveUiTheme)
+
+        val focusSingle = WorkspaceReducer.reduce(
+            streamLayout,
+            WorkspaceAction.ApplyLayoutTopology(WorkspaceWindowTopology.FOCUS_SINGLE),
+        )
+        assertFalse(focusSingle.customLayout.surroundWingsVisible)
+        assertEquals(setOf(WorkspaceContainerId.MAIN_PLANAR), focusSingle.openWindowIds)
+        assertEquals(EnvironmentPackRegistry.ID_DEEP_NEBULA_CINEMA, focusSingle.activeEnvironmentPackId)
+        assertEquals(SpatialUiThemeId.WARM_ATELIER, focusSingle.effectiveUiTheme)
+    }
+
+    @Test
+    fun sixteenKScenesSixComponentThemesAndZeroOverlapCockpitLayoutsWorkCleanly() {
+        // 1. Verify all 8 built-in environments (7x 16K VR + MR Passthrough)
+        assertEquals(8, EnvironmentPackRegistry.builtInPacks.size)
+        assertTrue(EnvironmentPackRegistry.builtInPacks.any { it.id == EnvironmentPackRegistry.ID_AUTUMN_FOREST })
+        assertTrue(EnvironmentPackRegistry.builtInPacks.any { it.id == EnvironmentPackRegistry.ID_CLOUD_SUMMIT })
+        assertTrue(EnvironmentPackRegistry.builtInPacks.any { it.id == EnvironmentPackRegistry.ID_GOLDEN_COAST })
+
+        // 2. Verify 6 structurally distinct Spatial Component Themes
+        assertEquals(6, SpatialUiThemeId.entries.size)
+        val hud = SpatialDesignSystemRegistry.tokensFor(SpatialUiThemeId.CYBER_HUD)
+        val paper = SpatialDesignSystemRegistry.tokensFor(SpatialUiThemeId.ZEN_PAPER)
+        assertTrue(hud.cardCornerRadiusDp < 12)
+        assertTrue(hud.buttonCornerRadiusDp < 12)
+        assertTrue(hud.useAccentTopBar)
+        assertFalse(paper.isDarkSurface)
+
+        // 3. Verify distinct zero-overlap 125° cockpit layouts
+        val pcDeck = WorkspaceReducer.reduce(
+            WorkspaceState.initial(),
+            WorkspaceAction.ApplyLayoutTopology(WorkspaceWindowTopology.STREAM_WORKSTATION),
+        )
+        assertEquals(CenterDeckModule.PC_STREAM_FULL, pcDeck.centerDeckModule)
+        assertTrue(pcDeck.effectiveWingCurveDegrees >= 22f)
+
+        val fullCockpit = WorkspaceReducer.reduce(
+            pcDeck,
+            WorkspaceAction.ApplyLayoutTopology(WorkspaceWindowTopology.MULTI_WINDOW_PRO),
+        )
+        assertEquals(CenterDeckModule.HYBRID_SPLIT, fullCockpit.centerDeckModule)
+        assertTrue(fullCockpit.expandedTopDeck)
+
+        val customCurve = WorkspaceReducer.reduce(
+            fullCockpit,
+            WorkspaceAction.SetWingCurveDegrees(34f),
+        )
+        assertEquals(34f, customCurve.effectiveWingCurveDegrees)
+    }
+
+    @Test
+    fun leftAndRightWingsCloseAndReopenIndependently() {
+        val initial = WorkspaceState.initial()
+        assertTrue(initial.leftWingVisible)
+        assertTrue(initial.rightWingVisible)
+
+        val closedLeft = WorkspaceReducer.reduce(
+            initial,
+            WorkspaceAction.SetWingVisible(WingSlotSide.LEFT, visible = false),
+        )
+        assertFalse(closedLeft.leftWingVisible)
+        assertTrue(closedLeft.rightWingVisible)
+        assertTrue(closedLeft.customLayout.surroundWingsVisible)
+
+        val closedBoth = WorkspaceReducer.reduce(
+            closedLeft,
+            WorkspaceAction.ToggleWingVisible(WingSlotSide.RIGHT),
+        )
+        assertFalse(closedBoth.leftWingVisible)
+        assertFalse(closedBoth.rightWingVisible)
+        assertFalse(closedBoth.customLayout.surroundWingsVisible)
+
+        val reopenedLeft = WorkspaceReducer.reduce(
+            closedBoth,
+            WorkspaceAction.ToggleWingVisible(WingSlotSide.LEFT),
+        )
+        assertTrue(reopenedLeft.leftWingVisible)
+        assertFalse(reopenedLeft.rightWingVisible)
+        assertTrue(reopenedLeft.customLayout.surroundWingsVisible)
+
+        // Verify adjustable wing width, stream mouse mode, and hybrid overlay toggle
+        val wideWing = WorkspaceReducer.reduce(reopenedLeft, WorkspaceAction.SetWingWidthDp(440))
+        assertEquals(440, wideWing.effectiveWingWidthDp)
+        val clampedWing = WorkspaceReducer.reduce(wideWing, WorkspaceAction.SetWingWidthDp(999))
+        assertEquals(520, clampedWing.effectiveWingWidthDp)
+        assertTrue(clampedWing.streamMouseModeEnabled)
+        assertTrue(clampedWing.eyeGazeCursorEnabled)
+        assertEquals(StreamControlMode.EYE_GAZE_PINCH, clampedWing.streamControlMode)
+        assertTrue(clampedWing.longPinchRightClickEnabled)
+        val laserMode = WorkspaceReducer.reduce(
+            clampedWing,
+            WorkspaceAction.SetStreamControlMode(StreamControlMode.HAND_LASER_PRECISION),
+        )
+        assertEquals(StreamControlMode.HAND_LASER_PRECISION, laserMode.streamControlMode)
+        val longRightOff = WorkspaceReducer.reduce(laserMode, WorkspaceAction.ToggleLongPinchRightClick)
+        assertFalse(longRightOff.longPinchRightClickEnabled)
+        val eyeOff = WorkspaceReducer.reduce(longRightOff, WorkspaceAction.ToggleEyeGazeCursor)
+        assertFalse(eyeOff.eyeGazeCursorEnabled)
+        val mouseOff = WorkspaceReducer.reduce(eyeOff, WorkspaceAction.ToggleStreamMouseMode)
+        assertFalse(mouseOff.streamMouseModeEnabled)
+        val overlayOn = WorkspaceReducer.reduce(mouseOff, WorkspaceAction.ToggleHybridOverlayMode)
+        assertTrue(overlayOn.hybridOverlayMode)
+
+        // Verify lower clamps, null resets, center deck switching, top deck toggle, and mode toggle
+        val minWing = WorkspaceReducer.reduce(overlayOn, WorkspaceAction.SetWingWidthDp(100))
+        assertEquals(280, minWing.effectiveWingWidthDp)
+        val resetWing = WorkspaceReducer.reduce(minWing, WorkspaceAction.SetWingWidthDp(null))
+        assertEquals(360, resetWing.effectiveWingWidthDp)
+
+        val minCurve = WorkspaceReducer.reduce(resetWing, WorkspaceAction.SetWingCurveDegrees(2f))
+        assertEquals(10f, minCurve.effectiveWingCurveDegrees)
+        val maxCurve = WorkspaceReducer.reduce(minCurve, WorkspaceAction.SetWingCurveDegrees(90f))
+        assertEquals(38f, maxCurve.effectiveWingCurveDegrees)
+        val resetCurve = WorkspaceReducer.reduce(maxCurve, WorkspaceAction.SetWingCurveDegrees(null))
+        assertEquals(resetCurve.customLayout.profile.wingYawDegrees, resetCurve.effectiveWingCurveDegrees)
+
+        val switchedDeck = WorkspaceReducer.reduce(resetCurve, WorkspaceAction.SetCenterDeckModule(CenterDeckModule.CINEMA_THEATER))
+        assertEquals(CenterDeckModule.CINEMA_THEATER, switchedDeck.centerDeckModule)
+        assertEquals(WorkspaceWindowTopology.CUSTOM_COCKPIT, switchedDeck.activeWindowTopology)
+
+        val toggledTop = WorkspaceReducer.reduce(switchedDeck, WorkspaceAction.ToggleExpandedTopDeck)
+        assertTrue(toggledTop.expandedTopDeck)
+        assertEquals(WorkspaceWindowTopology.CUSTOM_COCKPIT, toggledTop.activeWindowTopology)
+
+        assertEquals(StreamControlMode.HAND_LASER_PRECISION, StreamControlMode.EYE_GAZE_PINCH.toggle())
+        assertEquals(StreamControlMode.EYE_GAZE_PINCH, StreamControlMode.HAND_LASER_PRECISION.toggle())
     }
 }

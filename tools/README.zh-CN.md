@@ -7,6 +7,7 @@
 ## 宿主机伴侣与实时 Agent 总线
 
 - [companion_host](companion_host/README.zh-CN.md) — 本地 PC 伴侣服务，提供实时 JPEG 画面串流、归一化输入事件接收与实时 Agent 总线联调。
+- [voice_bridge](voice_bridge/README.zh-CN.md) — 仅监听本机回环的 OpenAI 兼容本地 Whisper CUDA 语音识别与 Edge-TTS 服务（`127.0.0.1:18086`），为 Pico Space Pro 提供免触控口令唤醒与拟人播报。
 - `generate_panoramas.py` — 离线兜底的程序化 Pillow 脚本，用于生成 `2048×1024` 合成 360° 全景天空球（`python tools/generate_panoramas.py`）。
 - `build_spatial_assets.py` — 纯 Python 标准库 OpenUSD `.usdz` 前景道具生成器（`status_pedestal.usdz`、`atelier_desk.usdz`、`mr_desk_badge.usdz`），并保留可选 `--fetch-polyhaven-cc0` 本地全景生成能力。在 PICO OS 6 真机运行时，`agent-workbench` 直接复用系统原生 360° 环境（`com.picoxr.systemenv`）与 MR 实景透视，避免打包大体积壁纸导致 APK 膨胀。
 - `pair_aetherdesk_pico.py` — 纯 Python 标准库 ADB 配对辅助脚本，读取 `aether-host --print-addr-file` 输出并将设备本地 `aether_autopair.json` 推送至头显应用外部目录，使 `StreamSurfaceWindow` 打开时自动连接已配对的本机 PC，同时不在 Git 仓库中硬编码任何主机 ID 或局域网 IP。

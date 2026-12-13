@@ -38,10 +38,16 @@ android {
     buildFeatures {
         compose = true
     }
+    androidResources {
+        noCompress += listOf("onnx", "bin", "ort", "fst", "utf8")
+    }
 }
 
 dependencies {
+    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
     implementation(project(":spatial-core"))
+    implementation(project(":spatial-agent-core"))
+    implementation(project(":spatial-acp"))
     implementation(libs.aether.client.sdk)
     implementation(libs.androidx.core.ktx)
     implementation(platform(libs.spatial.bom))

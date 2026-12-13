@@ -7,6 +7,8 @@
 ## 当前共享库
 
 - [spatial-core](spatial-core/README.zh-CN.md) — 纯 Kotlin/JVM 空间平台核心库（多容器注册表、场景预设、多端输入桥协议、多主题 3D/MR 锚点模型与中英双语本地化）。
+- [spatial-agent-core](spatial-agent-core/README.zh-CN.md) — 纯 Kotlin/JVM 极简 Pi-Core（`pi-agent-core` + `pi-ai`）Agent 内核、多厂商 LLM 适配层、运行中 `steer()`/`abort()` 打断与入站 A2A JSON-RPC 2.0 调度。
+- [spatial-acp](spatial-acp/README.zh-CN.md) — 自描述应用控制协议（ACP）注册表，向内置与远端智能体开放 31 项布局、主题、MR、输入、串流、影院、联网、沙箱文件、子智能体、MCP/技能与 AetherDesk A2A 控制能力并支持撤销。
 
 在每个库的子目录说明用途、公开接口、依赖和适用的运行时。给一个最小调用示例，写出合成输入、预期输出和错误示例。例如，假设有一个颜色转换库，可以说明纯红色如何转换，以及越界输入如何处理。
 

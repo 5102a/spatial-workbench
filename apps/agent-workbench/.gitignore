@@ -32,3 +32,7 @@ google-services.json
 
 # Android Profiling
 *.hprof
+
+# Embedded on-device Sherpa-ONNX AAR & voice models (fetched via tools/voice_bridge/fetch_ondevice_voice_models.py)
+app/libs/sherpa-onnx-*.aar
+app/src/main/assets/sherpa-models/

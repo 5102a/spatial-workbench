@@ -30,3 +30,5 @@ dependencyResolutionManagement {
 rootProject.name = "AgentWorkbench"
 
 include(":app")
+include(":spatial-core")
+project(":spatial-core").projectDir = file("../../packages/spatial-core")

@@ -4,6 +4,40 @@
 
 这里放开发、调试和仓库维护工具。新增工具时说明运行环境、命令、输入输出、可能写入的文件和清理方法。面向用户的程序放在[应用目录](../apps/README.zh-CN.md)。
 
+## 宿主机伴侣与实时 Agent 总线
+
+- [companion_host](companion_host/README.zh-CN.md) — 本地 PC 伴侣服务，提供实时 JPEG 画面串流、归一化输入事件接收与实时 Agent 总线联调。
+- `generate_panoramas.py` — 可复现的 Pillow 生成脚本，用于在 `apps/agent-workbench/app/src/main/assets/environments/` 生成 4 套 `2048×1024` 360° 等距柱状全景环境贴图（`python tools/generate_panoramas.py`）。
+
+## 离线复现内置演示媒体
+
+应用内置四张 2048×1024 全景图，以及一段带 220 Hz 测试音的 640×360 六秒视频。仅复验时需要 Python 3.12.10、Pillow 12.3.0（libjpeg-turbo 3.1.4.1）和 PATH 中的 FFmpeg 9.0 full build（libx264 core 165 r3223）。在仓库根目录运行下列 Python 代码。脚本在自动清理的临时目录生成文件，逐字节比对后应显示五行 OK。若有差异，请先核对编码器版本，保留原始资源。
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import runpy
+import subprocess
+
+media = Path("apps/agent-workbench/app/src/main")
+with TemporaryDirectory() as tmp:
+    files = runpy.run_path("tools/generate_panoramas.py")["generate_all"](Path(tmp))
+    clip = Path(tmp) / "demo_cinema.mp4"
+    options = (
+        "-nostdin -v error -f lavfi -i testsrc2=size=640x360:rate=24:duration=6 "
+        "-f lavfi -i sine=frequency=220:sample_rate=44100:duration=6 "
+        "-c:v libx264 -profile:v baseline -level 3.0 -crf 28 -threads:v 11 "
+        "-pix_fmt yuv420p -c:a aac -b:a 64k -movflags +faststart"
+    )
+    subprocess.run(["ffmpeg", *options.split(), clip], check=True, timeout=30,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    for generated in [*files, clip]:
+        folder = "res/raw" if generated == clip else "assets/environments"
+        if generated.read_bytes() != (media / folder / generated.name).read_bytes():
+            raise SystemExit(f"Mismatch: {generated.name}")
+        print("OK", generated.name)
+```
+
 ## 离线检查
 
 在[仓库根目录](../README.zh-CN.md)用 Python 3.12 或更高版本执行。第一条只读，第二条在自动清理的临时目录中测试正常链接、断链、大小写错误、缺失目录和损坏文档的恢复。两条命令都只用标准库。

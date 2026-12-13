@@ -52,8 +52,10 @@ class SpatialSceneContractTest {
         val twilight = SpatialScenePalette.themeColors(SpatialBackdropTheme.STUDIO_TWILIGHT)
         val cyber = SpatialScenePalette.themeColors(SpatialBackdropTheme.CYBER_OPS)
         val atelier = SpatialScenePalette.themeColors(SpatialBackdropTheme.WARM_ATELIER)
+        val cinema = SpatialScenePalette.themeColors(SpatialBackdropTheme.CINEMA_DARK)
         assertNotEquals(twilight.wall, cyber.wall)
         assertNotEquals(cyber.wall, atelier.wall)
+        assertNotEquals(atelier.wall, cinema.wall)
 
         assertEquals(SpatialBackdropTheme.MR_PASSTHROUGH, SpatialScenePalette.backdropFor(StageImmersionMode.MIXED))
         assertEquals(
@@ -66,6 +68,8 @@ class SpatialSceneContractTest {
         assertEquals(SpatialBackdropTheme.CYBER_OPS, SpatialWorkspaceStore.state.value.backdropTheme)
         SpatialWorkspaceStore.dispatch(WorkspaceAction.CycleBackdropTheme)
         assertEquals(SpatialBackdropTheme.WARM_ATELIER, SpatialWorkspaceStore.state.value.backdropTheme)
+        SpatialWorkspaceStore.dispatch(WorkspaceAction.CycleBackdropTheme)
+        assertEquals(SpatialBackdropTheme.CINEMA_DARK, SpatialWorkspaceStore.state.value.backdropTheme)
         SpatialWorkspaceStore.dispatch(WorkspaceAction.CycleBackdropTheme)
         assertEquals(SpatialBackdropTheme.STUDIO_TWILIGHT, SpatialWorkspaceStore.state.value.backdropTheme)
 

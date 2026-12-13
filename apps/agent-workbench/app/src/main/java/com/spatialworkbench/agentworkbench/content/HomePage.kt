@@ -8,6 +8,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,6 +28,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,6 +47,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.IntOffset
@@ -67,6 +71,8 @@ import com.spatialworkbench.agentworkbench.input.NormalizedPoint
 import com.spatialworkbench.agentworkbench.input.PointerAction
 import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.input.RemoteInputEvent
+import com.spatialworkbench.agentworkbench.platform.CompanionBridgeClient
+import com.spatialworkbench.agentworkbench.platform.WorkspacePrefsStore
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
@@ -77,15 +83,70 @@ import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
 fun HomePage() {
+    val context = LocalContext.current
     val state by SpatialWorkspaceStore.state.collectAsState()
     val strings = remember(state.language) { WorkbenchLocalizer.stringsFor(state.language) }
     val navigator = LocalSpatialNavigator.current
     val coroutineScope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    var preferencesRestored by remember { mutableStateOf(false) }
+    // Restore persisted preferences, 360° environment packs, custom layout, & MR anchors on launch.
+    LaunchedEffect(Unit) {
+        val restored = WorkspacePrefsStore.load(context)
+        SpatialWorkspaceStore.dispatch(WorkspaceAction.SetLanguage(restored.language))
+        SpatialWorkspaceStore.dispatch(WorkspaceAction.SetBackdropTheme(restored.theme))
+        SpatialWorkspaceStore.dispatch(WorkspaceAction.RestoreCustomEnvironmentPacks(restored.customEnvironmentPacks))
+        SpatialWorkspaceStore.dispatch(WorkspaceAction.SelectEnvironmentPack(restored.environmentPackId))
+        SpatialWorkspaceStore.dispatch(WorkspaceAction.UpdateCustomLayout { restored.customLayout })
+        SpatialWorkspaceStore.dispatch(
+            WorkspaceAction.UpdateCinemaState {
+                it.copy(
+                    theaterDimming = restored.theaterDimming,
+                    audioDuckingEnabled = restored.audioDucking,
+                )
+            },
+        )
+        SpatialWorkspaceStore.dispatch(
+            WorkspaceAction.RestoreMrAnchors(restored.mrAnchors, hardwareAvailable = false),
+        )
+        preferencesRestored = true
+    }
+
+    // Persist preferences whenever user updates language, 360° env pack, custom layout, or MR anchors.
+    if (preferencesRestored) {
+        LaunchedEffect(
+            state.language,
+            state.backdropTheme,
+            state.activeEnvironmentPackId,
+            state.environmentPacks,
+            state.customLayout,
+            state.activePreset,
+            state.cinemaState.theaterDimming,
+            state.cinemaState.audioDuckingEnabled,
+            state.mrAnchors.bindings,
+        ) {
+            WorkspacePrefsStore.save(context, state)
+        }
+    }
+
+    // Live Agent Bus sync loop when connected to Companion Host (P3).
+    LaunchedEffect(state.companionState.connected, state.companionState.endpointUrl) {
+        if (!state.companionState.connected) return@LaunchedEffect
+        while (true) {
+            CompanionBridgeClient.fetchAgents(state.companionState.endpointUrl)?.let { snapshot ->
+                SpatialWorkspaceStore.dispatch(
+                    WorkspaceAction.SyncLiveAgents(snapshot.agents, snapshot.lastLog),
+                )
+            }
+            delay(3000)
+        }
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -149,6 +210,40 @@ fun HomePage() {
                 navigator.closeWindowContainer(baseId)
             }
 
+            WorkspaceAction.ApproveActiveAgent -> {
+                val targetAgentId = state.activeAgent.id
+                SpatialWorkspaceStore.dispatch(action)
+                if (state.companionState.connected) {
+                    coroutineScope.launch {
+                        CompanionBridgeClient.approveAgent(state.companionState.endpointUrl, targetAgentId)
+                            ?.let { snapshot ->
+                                SpatialWorkspaceStore.dispatch(
+                                    WorkspaceAction.SyncLiveAgents(snapshot.agents, snapshot.lastLog),
+                                )
+                            }
+                    }
+                }
+            }
+
+            is WorkspaceAction.SubmitPrompt -> {
+                val promptText = state.promptDraft.trim()
+                val targetAgentId = state.activeAgent.id
+                SpatialWorkspaceStore.dispatch(action)
+                if (promptText.isNotEmpty() && state.companionState.connected) {
+                    coroutineScope.launch {
+                        CompanionBridgeClient.sendAgentCommand(
+                            state.companionState.endpointUrl,
+                            targetAgentId,
+                            promptText,
+                        )?.let { snapshot ->
+                            SpatialWorkspaceStore.dispatch(
+                                WorkspaceAction.SyncLiveAgents(snapshot.agents, snapshot.lastLog),
+                            )
+                        }
+                    }
+                }
+            }
+
             else -> {
                 SpatialWorkspaceStore.dispatch(action)
             }
@@ -161,7 +256,42 @@ fun HomePage() {
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        HeaderBar(state = state, strings = strings, dispatch = dispatch)
+        HeaderBar(
+            state = state,
+            strings = strings,
+            dispatch = dispatch,
+            onToggleCompanion = {
+                val current = state.companionState
+                if (current.connected) {
+                    SpatialWorkspaceStore.dispatch(
+                        WorkspaceAction.UpdateCompanionState(
+                            current.copy(connected = false, hostSummary = "Offline (Loopback)"),
+                        ),
+                    )
+                } else {
+                    coroutineScope.launch {
+                        val health = CompanionBridgeClient.pingHealth(current.endpointUrl)
+                        SpatialWorkspaceStore.dispatch(
+                            WorkspaceAction.UpdateCompanionState(
+                                current.copy(
+                                    connected = health.connected,
+                                    hostSummary = health.hostSummary,
+                                    lastRttMs = health.rttMs,
+                                    lastError = health.error,
+                                ),
+                            ),
+                        )
+                        if (health.connected) {
+                            CompanionBridgeClient.fetchAgents(current.endpointUrl)?.let { snapshot ->
+                                SpatialWorkspaceStore.dispatch(
+                                    WorkspaceAction.SyncLiveAgents(snapshot.agents, snapshot.lastLog),
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+        )
 
         Row(
             modifier = Modifier
@@ -200,14 +330,30 @@ fun HomePage() {
 }
 
 @Composable
+private fun HeaderActions(content: @Composable (Modifier) -> Unit) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        // Bound each action before the scrolling row gives its children unbounded width.
+        val buttonModifier = Modifier.widthIn(max = maxWidth)
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            content(buttonModifier)
+        }
+    }
+}
+
+@Composable
 private fun HeaderBar(
     state: WorkspaceState,
     strings: WorkbenchStrings,
     dispatch: (WorkspaceAction) -> Unit,
+    onToggleCompanion: () -> Unit,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
@@ -222,13 +368,30 @@ private fun HeaderBar(
             )
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        // Row 1: Pluggable Spatial Modules (Cinema, Stream, Visual Dashboard, 3D Volume, DevTools)
+        HeaderActions { buttonModifier ->
+            val hasCinema = WorkspaceContainerId.CINEMA_PLAYER_PLANAR in state.openWindowIds
+            Button(
+                modifier = buttonModifier,
+                onClick = {
+                    dispatch(
+                        if (hasCinema) {
+                            WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.CINEMA_PLAYER_PLANAR)
+                        } else {
+                            WorkspaceAction.OpenAuxWindow(
+                                containerId = WorkspaceContainerId.CINEMA_PLAYER_PLANAR,
+                                form = WorkspaceContainerForm.PLANAR,
+                            )
+                        },
+                    )
+                },
+            ) {
+                Text(if (hasCinema) strings.closeCinemaWindow else strings.openCinemaWindow)
+            }
+
             val hasAuxLog = WorkspaceContainerId.AUX_LOG_PLANAR in state.openWindowIds
             Button(
+                modifier = buttonModifier,
                 onClick = {
                     dispatch(
                         if (hasAuxLog) {
@@ -245,8 +408,28 @@ private fun HeaderBar(
                 Text(if (hasAuxLog) strings.closeStreamWindow else strings.openStreamWindow)
             }
 
+            val hasDashboard = WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR in state.openWindowIds
+            Button(
+                modifier = buttonModifier,
+                onClick = {
+                    dispatch(
+                        if (hasDashboard) {
+                            WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR)
+                        } else {
+                            WorkspaceAction.OpenAuxWindow(
+                                containerId = WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR,
+                                form = WorkspaceContainerForm.PLANAR,
+                            )
+                        },
+                    )
+                },
+            ) {
+                Text(if (hasDashboard) strings.closeDashboardWindow else strings.openDashboardWindow)
+            }
+
             val hasVolume = WorkspaceContainerId.ASSET_PREVIEW_VOLUMETRIC in state.openWindowIds
             Button(
+                modifier = buttonModifier,
                 onClick = {
                     dispatch(
                         if (hasVolume) {
@@ -263,7 +446,34 @@ private fun HeaderBar(
                 Text(if (hasVolume) strings.closeVolumeWindow else strings.openVolumeWindow)
             }
 
+            val hasDevTools = WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR in state.openWindowIds
             Button(
+                modifier = buttonModifier,
+                onClick = {
+                    dispatch(
+                        if (hasDevTools) {
+                            WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR)
+                        } else {
+                            WorkspaceAction.OpenAuxWindow(
+                                containerId = WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR,
+                                form = WorkspaceContainerForm.PLANAR,
+                            )
+                        },
+                    )
+                },
+            ) {
+                Text(if (hasDevTools) strings.closeDevToolsWindow else strings.openDevToolsWindow)
+            }
+
+            Button(modifier = buttonModifier, onClick = onToggleCompanion) {
+                Text(if (state.companionState.connected) strings.disconnectHostButton else strings.connectHostButton)
+            }
+        }
+
+        // Row 2: Spatial Stage, Theme, Virtual Keybar, and Bilingual Switcher
+        HeaderActions { buttonModifier ->
+            Button(
+                modifier = buttonModifier,
                 onClick = {
                     dispatch(
                         if (state.activeStageMode == StageImmersionMode.MIXED) {
@@ -278,6 +488,7 @@ private fun HeaderBar(
             }
 
             Button(
+                modifier = buttonModifier,
                 onClick = {
                     dispatch(
                         if (state.activeStageMode == StageImmersionMode.FULL) {
@@ -291,15 +502,19 @@ private fun HeaderBar(
                 Text(if (state.activeStageMode == StageImmersionMode.FULL) strings.exitVrSpace else strings.enterVrSpace)
             }
 
-            Button(onClick = { dispatch(WorkspaceAction.CycleBackdropTheme) }) {
-                Text("${strings.themePrefix}${strings.themeName(state.backdropTheme)}")
+            Button(modifier = buttonModifier, onClick = { dispatch(WorkspaceAction.CycleEnvironmentPack) }) {
+                Text(strings.environmentPackName(state.activeEnvironmentPack))
             }
 
-            Button(onClick = { dispatch(WorkspaceAction.ToggleVirtualKeybar) }) {
+            Button(modifier = buttonModifier, onClick = { dispatch(WorkspaceAction.CycleLayoutProfile) }) {
+                Text(strings.layoutProfileName(state.customLayout.profile))
+            }
+
+            Button(modifier = buttonModifier, onClick = { dispatch(WorkspaceAction.ToggleVirtualKeybar) }) {
                 Text(if (state.virtualKeybarVisible) strings.hideKeys else strings.showKeys)
             }
 
-            Button(onClick = { dispatch(WorkspaceAction.CycleLanguage()) }) {
+            Button(modifier = buttonModifier, onClick = { dispatch(WorkspaceAction.CycleLanguage()) }) {
                 Text(strings.languageButtonLabel)
             }
         }

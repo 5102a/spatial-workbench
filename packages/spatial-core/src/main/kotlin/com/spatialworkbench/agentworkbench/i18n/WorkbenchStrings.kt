@@ -1,20 +1,21 @@
 package com.spatialworkbench.agentworkbench.i18n
 
+import com.spatialworkbench.agentworkbench.input.InputTargetEndpoint
 import com.spatialworkbench.agentworkbench.input.InputSourceModality
 import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
+import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec
+import com.spatialworkbench.agentworkbench.spatialkit.MrSurfaceKind
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialLayoutProfile
 import com.spatialworkbench.agentworkbench.workspace.AgentSession
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerId
+import com.spatialworkbench.agentworkbench.workspace.WorkspacePreset
 import java.util.Locale
 
-/**
- * User-selectable language preference. [SYSTEM] follows the device/OS locale
- * (Simplified Chinese for `zh*` locales, English otherwise).
- */
 enum class AppLanguage {
     SYSTEM,
     ZH_CN,
@@ -50,6 +51,12 @@ data class WorkbenchStrings(
     val closeStreamWindow: String,
     val openVolumeWindow: String,
     val closeVolumeWindow: String,
+    val openCinemaWindow: String,
+    val closeCinemaWindow: String,
+    val openDashboardWindow: String,
+    val closeDashboardWindow: String,
+    val openDevToolsWindow: String,
+    val closeDevToolsWindow: String,
     val enterMrSpace: String,
     val exitMrSpace: String,
     val enterVrSpace: String,
@@ -73,6 +80,10 @@ data class WorkbenchStrings(
     val closeButton: String,
     val streamPromptPlaceholder: String,
     val sendKeyButton: String,
+    val connectHostButton: String,
+    val disconnectHostButton: String,
+    val livePcFeedBadge: String,
+    val loopbackFeedBadge: String,
     val volumeWindowLabel: String,
     val volumeActivePrefix: String,
     val rotateButton: String,
@@ -81,6 +92,38 @@ data class WorkbenchStrings(
     val nextThemeButton: String,
     val focusedButton: String,
     val focusButton: String,
+    val cinemaTitle: String,
+    val playButton: String,
+    val pauseButton: String,
+    val theaterDimOn: String,
+    val theaterDimOff: String,
+    val duckingOn: String,
+    val duckingOff: String,
+    val cinemaUrlPlaceholder: String,
+    val loadUrlButton: String,
+    val dashboardTitle: String,
+    val metricsTab: String,
+    val webAppTab: String,
+    val addPanelButton: String,
+    val reloadButton: String,
+    val presetsHeading: String,
+    val devToolsTitle: String,
+    val injectClickButton: String,
+    val injectInterruptButton: String,
+    val pingHostButton: String,
+    val saveMrAnchorButton: String,
+    val mrAnchorsHeading: String,
+    val inputRouterHeading: String,
+    val environmentPacksHeading: String,
+    val customLayoutHeading: String,
+    val nextEnvButton: String,
+    val nextLayoutButton: String,
+    val widerLayoutButton: String,
+    val closerLayoutButton: String,
+    val toggleWingsButton: String,
+    val importPackButton: String,
+    val leftWingTitle: String,
+    val rightWingTitle: String,
     val initialSystemLog: String,
     val initialLastEvent: String,
 ) {
@@ -106,9 +149,79 @@ data class WorkbenchStrings(
             SpatialBackdropTheme.STUDIO_TWILIGHT -> "暮光工作室"
             SpatialBackdropTheme.CYBER_OPS -> "赛博运维"
             SpatialBackdropTheme.WARM_ATELIER -> "暖色工坊"
+            SpatialBackdropTheme.CINEMA_DARK -> "影院暗场"
         }
 
         ResolvedLanguage.EN_US -> theme.displayName
+    }
+
+    fun environmentPackName(pack: EnvironmentPackSpec): String = when (language) {
+        ResolvedLanguage.ZH_CN -> pack.nameZh
+        ResolvedLanguage.EN_US -> pack.nameEn
+    }
+
+    fun layoutProfileName(profile: SpatialLayoutProfile): String = when (language) {
+        ResolvedLanguage.ZH_CN -> when (profile) {
+            SpatialLayoutProfile.CURVED_SURROUND -> "环绕弧形"
+            SpatialLayoutProfile.CINEMA_FOCUS -> "影院巨幕焦点"
+            SpatialLayoutProfile.WIDE_TRIPTYCH -> "宽屏三联"
+            SpatialLayoutProfile.COMPACT_DESK -> "紧凑桌面"
+        }
+
+        ResolvedLanguage.EN_US -> when (profile) {
+            SpatialLayoutProfile.CURVED_SURROUND -> "Curved Surround"
+            SpatialLayoutProfile.CINEMA_FOCUS -> "Cinema Focus"
+            SpatialLayoutProfile.WIDE_TRIPTYCH -> "Wide Triptych"
+            SpatialLayoutProfile.COMPACT_DESK -> "Compact Desk"
+        }
+    }
+
+    fun presetName(preset: WorkspacePreset): String = when (language) {
+        ResolvedLanguage.ZH_CN -> when (preset) {
+            WorkspacePreset.CINEMA_AND_WATCH -> "观影+AI盯盘"
+            WorkspacePreset.MULTI_SCREEN_DEV -> "多屏开发"
+            WorkspacePreset.MR_DESK_COMPANION -> "MR桌面伴侣"
+            WorkspacePreset.ALL_IN_ONE -> "全能混排"
+        }
+
+        ResolvedLanguage.EN_US -> when (preset) {
+            WorkspacePreset.CINEMA_AND_WATCH -> "Cinema + Watch"
+            WorkspacePreset.MULTI_SCREEN_DEV -> "Multi-Screen Dev"
+            WorkspacePreset.MR_DESK_COMPANION -> "MR Desk"
+            WorkspacePreset.ALL_IN_ONE -> "All-in-One"
+        }
+    }
+
+    fun endpointLabel(endpoint: InputTargetEndpoint): String = when (language) {
+        ResolvedLanguage.ZH_CN -> when (endpoint) {
+            InputTargetEndpoint.LOOPBACK -> "本地回环"
+            InputTargetEndpoint.REMOTE_PC -> "宿主机 PC"
+            InputTargetEndpoint.AGENT_TERMINAL -> "Agent 终端"
+            InputTargetEndpoint.WEB_PANEL -> "Web 面板"
+            InputTargetEndpoint.CINEMA_PLAYER -> "观影播放器"
+        }
+
+        ResolvedLanguage.EN_US -> when (endpoint) {
+            InputTargetEndpoint.LOOPBACK -> "Loopback"
+            InputTargetEndpoint.REMOTE_PC -> "Remote PC"
+            InputTargetEndpoint.AGENT_TERMINAL -> "Agent Terminal"
+            InputTargetEndpoint.WEB_PANEL -> "Web Panel"
+            InputTargetEndpoint.CINEMA_PLAYER -> "Cinema Player"
+        }
+    }
+
+    fun surfaceKindLabel(kind: MrSurfaceKind): String = when (language) {
+        ResolvedLanguage.ZH_CN -> when (kind) {
+            MrSurfaceKind.DESK_HORIZONTAL -> "水平桌面"
+            MrSurfaceKind.WALL_VERTICAL -> "垂直墙面"
+            MrSurfaceKind.WORLD_FREE -> "自由空间"
+        }
+
+        ResolvedLanguage.EN_US -> when (kind) {
+            MrSurfaceKind.DESK_HORIZONTAL -> "Desk Surface"
+            MrSurfaceKind.WALL_VERTICAL -> "Wall Surface"
+            MrSurfaceKind.WORLD_FREE -> "Free Space"
+        }
     }
 
     fun healthLabel(health: AppHealthState): String = when (language) {
@@ -212,6 +325,9 @@ data class WorkbenchStrings(
                 WorkspaceContainerId.AUX_LOG_PLANAR -> "独立串流窗"
                 WorkspaceContainerId.ASSET_PREVIEW_VOLUMETRIC -> "3D 体积窗"
                 WorkspaceContainerId.IMMERSIVE_STAGE -> "沉浸舞台空间"
+                WorkspaceContainerId.CINEMA_PLAYER_PLANAR -> "空间观影窗"
+                WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR -> "可视化应用面板"
+                WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR -> "底层调试台"
                 else -> baseId
             }
 
@@ -220,6 +336,9 @@ data class WorkbenchStrings(
                 WorkspaceContainerId.AUX_LOG_PLANAR -> "Stream Surface"
                 WorkspaceContainerId.ASSET_PREVIEW_VOLUMETRIC -> "3D Volume"
                 WorkspaceContainerId.IMMERSIVE_STAGE -> "Immersive Stage"
+                WorkspaceContainerId.CINEMA_PLAYER_PLANAR -> "Cinema Player"
+                WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR -> "Visual Dashboard"
+                WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR -> "Spatial DevTools"
                 else -> baseId
             }
         }
@@ -238,12 +357,8 @@ data class WorkbenchStrings(
 
     fun streamTitleWithIndex(index: Int): String = "$streamWindowDefaultTitle #$index"
 
-    fun appStatusTitle(summary: AppRuntimeSummary): String = when (language) {
-        ResolvedLanguage.ZH_CN ->
-            "$appStatusLabel · ${healthLabel(summary.health)} · $themePrefix${themeName(summary.theme)}"
-        ResolvedLanguage.EN_US ->
-            "$appStatusLabel · ${healthLabel(summary.health)} · $themePrefix${themeName(summary.theme)}"
-    }
+    fun appStatusTitle(summary: AppRuntimeSummary): String =
+        "$appStatusLabel · ${healthLabel(summary.health)} · $themePrefix${themeName(summary.theme)}"
 
     fun appStatusMetrics(summary: AppRuntimeSummary): String = when (language) {
         ResolvedLanguage.ZH_CN ->
@@ -307,6 +422,29 @@ data class WorkbenchStrings(
             event.startsWith("Container already closed: ") ->
                 "容器已关闭：${containerLabel(event.removePrefix("Container already closed: "))}"
             event == "Ignored empty prompt" -> "已忽略空白指令"
+            event == "Cinema paused" -> "观影已暂停"
+            event == "Companion offline" -> "宿主机伴侣已断开"
+            event.startsWith("Cinema playing") -> "正在播放观影画面"
+            event.startsWith("Companion connected") -> "已连接宿主机伴侣"
+            event.startsWith("Live Agent Bus synced") -> "实时 Agent 总线已同步"
+            event.startsWith("MR anchor saved: ") -> "已保存 MR 锚点：${event.removePrefix("MR anchor saved: ")}"
+            event == "Custom layout updated" -> "已更新自定义空间布局"
+            event.startsWith("360° Environment: ") -> "360° 全景环境：${event.removePrefix("360° Environment: ")}"
+            event.startsWith("Layout profile: ") -> {
+                val raw = event.removePrefix("Layout profile: ")
+                val p = SpatialLayoutProfile.entries.firstOrNull { it.name == raw }
+                "空间布局：${p?.let(::layoutProfileName) ?: raw}"
+            }
+            event.startsWith("Preset applied: ") -> {
+                val raw = event.removePrefix("Preset applied: ")
+                val preset = WorkspacePreset.entries.firstOrNull { it.name == raw }
+                "已切换场景预设：${preset?.let(::presetName) ?: raw}"
+            }
+            event.startsWith("Input focus: ") -> {
+                val raw = event.removePrefix("Input focus: ")
+                val ep = InputTargetEndpoint.entries.firstOrNull { it.name == raw }
+                "输入焦点：${ep?.let(::endpointLabel) ?: raw}"
+            }
             event.startsWith("Focused agent: ") ->
                 "已聚焦智能体：${localizeKnownAgentName(event.removePrefix("Focused agent: "))}"
             event.startsWith("Approved action for ") ->
@@ -350,12 +488,18 @@ data class WorkbenchStrings(
 object WorkbenchLocalizer {
     val zhCn = WorkbenchStrings(
         language = ResolvedLanguage.ZH_CN,
-        appTitle = "空间工作台 · AI Agent",
+        appTitle = "空间工作台 · AI 与娱乐平台",
         languageButtonLabel = "EN",
         openStreamWindow = "串流窗",
         closeStreamWindow = "关串流",
         openVolumeWindow = "3D 体积",
         closeVolumeWindow = "关体积",
+        openCinemaWindow = "观影窗",
+        closeCinemaWindow = "关观影",
+        openDashboardWindow = "应用面板",
+        closeDashboardWindow = "关面板",
+        openDevToolsWindow = "调试台",
+        closeDevToolsWindow = "关调试",
         enterMrSpace = "MR 空间",
         exitMrSpace = "退 MR",
         enterVrSpace = "VR 空间",
@@ -379,6 +523,10 @@ object WorkbenchLocalizer {
         closeButton = "关闭",
         streamPromptPlaceholder = "向远端串流窗输入（键鼠联动）",
         sendKeyButton = "发按键",
+        connectHostButton = "连宿主机",
+        disconnectHostButton = "断宿主机",
+        livePcFeedBadge = "实时 PC 串流",
+        loopbackFeedBadge = "本地回环画布",
         volumeWindowLabel = "3D 体积窗",
         volumeActivePrefix = "当前：",
         rotateButton = "旋转",
@@ -387,18 +535,56 @@ object WorkbenchLocalizer {
         nextThemeButton = "切主题",
         focusedButton = "已聚焦",
         focusButton = "聚焦",
+        cinemaTitle = "空间观影厅",
+        playButton = "播放",
+        pauseButton = "暂停",
+        theaterDimOn = "影院调光:开",
+        theaterDimOff = "影院调光:关",
+        duckingOn = "AI避让:开",
+        duckingOff = "AI避让:关",
+        cinemaUrlPlaceholder = "输入视频/NAS/HLS URL（留空播内置演示片）",
+        loadUrlButton = "加载",
+        dashboardTitle = "可视化应用面板",
+        metricsTab = "可视化看板",
+        webAppTab = "空间 Web 应用",
+        addPanelButton = "+ 面板",
+        reloadButton = "刷新",
+        presetsHeading = "一键场景预设",
+        devToolsTitle = "底层空间调试台",
+        injectClickButton = "注入捏合点击",
+        injectInterruptButton = "注入 Ctrl+C",
+        pingHostButton = "探测宿主机 RTT",
+        saveMrAnchorButton = "固化桌面/墙面锚点",
+        mrAnchorsHeading = "MR 空间锚点注册表",
+        inputRouterHeading = "多端输入桥焦点与抓包",
+        environmentPacksHeading = "360° 全景环境包（内置 + 自定义导入）",
+        customLayoutHeading = "自定义环绕空间布局",
+        nextEnvButton = "切360°环境",
+        nextLayoutButton = "切布局",
+        widerLayoutButton = "展开间距+",
+        closerLayoutButton = "收拢间距-",
+        toggleWingsButton = "显/隐侧翼",
+        importPackButton = "导入自定义包",
+        leftWingTitle = "左侧环绕翼 · AI 智能体",
+        rightWingTitle = "右侧环绕翼 · 环境与面板",
         initialSystemLog = "[系统] 平面工作台已就绪，支持手势、鼠标及虚拟/实体键盘输入。",
         initialLastEvent = "共享空间（平面窗口）已就绪",
     )
 
     val enUs = WorkbenchStrings(
         language = ResolvedLanguage.EN_US,
-        appTitle = "Spatial Workbench · AI Agent",
+        appTitle = "Spatial Workbench · AI & Media",
         languageButtonLabel = "中文",
-        openStreamWindow = "Stream Win",
+        openStreamWindow = "Stream",
         closeStreamWindow = "Close Stream",
-        openVolumeWindow = "3D Volume",
-        closeVolumeWindow = "Close Volume",
+        openVolumeWindow = "3D Vol",
+        closeVolumeWindow = "Close Vol",
+        openCinemaWindow = "Cinema",
+        closeCinemaWindow = "Close Cinema",
+        openDashboardWindow = "Dashboard",
+        closeDashboardWindow = "Close Dash",
+        openDevToolsWindow = "DevTools",
+        closeDevToolsWindow = "Close Debug",
         enterMrSpace = "MR Space",
         exitMrSpace = "Exit MR",
         enterVrSpace = "VR Space",
@@ -422,6 +608,10 @@ object WorkbenchLocalizer {
         closeButton = "Close",
         streamPromptPlaceholder = "Type into remote stream (linked keyboard)",
         sendKeyButton = "Send Key",
+        connectHostButton = "Connect PC",
+        disconnectHostButton = "Disconnect",
+        livePcFeedBadge = "Live PC Feed",
+        loopbackFeedBadge = "Loopback Canvas",
         volumeWindowLabel = "3D Volume",
         volumeActivePrefix = "Active: ",
         rotateButton = "Rotate",
@@ -430,6 +620,38 @@ object WorkbenchLocalizer {
         nextThemeButton = "Next Theme",
         focusedButton = "Focused",
         focusButton = "Focus",
+        cinemaTitle = "Spatial Cinema",
+        playButton = "Play",
+        pauseButton = "Pause",
+        theaterDimOn = "Dim: ON",
+        theaterDimOff = "Dim: OFF",
+        duckingOn = "Ducking: ON",
+        duckingOff = "Ducking: OFF",
+        cinemaUrlPlaceholder = "Video / NAS / HLS URL (blank for built-in demo)",
+        loadUrlButton = "Load",
+        dashboardTitle = "Visual App Dashboard",
+        metricsTab = "Live Metrics",
+        webAppTab = "Spatial WebView",
+        addPanelButton = "+ Panel",
+        reloadButton = "Reload",
+        presetsHeading = "Workspace Presets",
+        devToolsTitle = "Spatial DevTools Console",
+        injectClickButton = "Inject Pinch Click",
+        injectInterruptButton = "Inject Ctrl+C",
+        pingHostButton = "Ping Host RTT",
+        saveMrAnchorButton = "Save MR Anchors",
+        mrAnchorsHeading = "MR Spatial Anchor Registry",
+        inputRouterHeading = "Multi-Endpoint Input Router & Capture",
+        environmentPacksHeading = "360° Panoramic Environment Packs (Built-in + Custom)",
+        customLayoutHeading = "Custom Surround Spatial Layout",
+        nextEnvButton = "Next 360° Env",
+        nextLayoutButton = "Next Layout",
+        widerLayoutButton = "Spread +",
+        closerLayoutButton = "Spread -",
+        toggleWingsButton = "Toggle Wings",
+        importPackButton = "Import Pack",
+        leftWingTitle = "Left Surround Wing · AI Agents",
+        rightWingTitle = "Right Surround Wing · Env & Layout",
         initialSystemLog = "[System] Planar workbench ready. Supports hand gesture, mouse, and virtual/hardware keyboard.",
         initialLastEvent = "Shared Space (Planar) ready",
     )

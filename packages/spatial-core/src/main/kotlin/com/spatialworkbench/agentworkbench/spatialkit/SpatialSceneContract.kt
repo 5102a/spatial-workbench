@@ -4,6 +4,7 @@ import com.spatialworkbench.agentworkbench.workspace.AgentSession
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
+import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -26,12 +27,14 @@ enum class SpatialBackdropTheme(val displayName: String) {
     MR_PASSTHROUGH("MR Room"),
     STUDIO_TWILIGHT("Twilight Studio"),
     CYBER_OPS("Cyber Ops"),
-    WARM_ATELIER("Warm Atelier");
+    WARM_ATELIER("Warm Atelier"),
+    CINEMA_DARK("Cinema Dark");
 
     fun nextVirtualTheme(): SpatialBackdropTheme = when (this) {
-        MR_PASSTHROUGH, WARM_ATELIER -> STUDIO_TWILIGHT
+        MR_PASSTHROUGH, CINEMA_DARK -> STUDIO_TWILIGHT
         STUDIO_TWILIGHT -> CYBER_OPS
         CYBER_OPS -> WARM_ATELIER
+        WARM_ATELIER -> CINEMA_DARK
     }
 }
 
@@ -58,7 +61,69 @@ data class SpatialAnchorBinding(
     val objectId: String,
     val anchorId: String,
     val surfaceKind: MrSurfaceKind,
+    val position: SpatialVec3 = SpatialVec3(0f, 1.2f, -1.5f),
 )
+
+/**
+ * Pure persistence & lookup registry for MR desk/wall spatial anchors.
+ * Real PICO Space Pro devices bind these IDs to PlaneTrackingManager / WorldTrackingManager;
+ * emulators and host tests exercise the exact same serialization and binding invariants.
+ */
+object MrAnchorCodec {
+    fun encode(bindings: List<SpatialAnchorBinding>): String =
+        bindings.joinToString("\n") { b ->
+            val x = String.format(Locale.US, "%.3f", b.position.x)
+            val y = String.format(Locale.US, "%.3f", b.position.y)
+            val z = String.format(Locale.US, "%.3f", b.position.z)
+            "${b.objectId}|${b.anchorId}|${b.surfaceKind.name}|$x,$y,$z"
+        }
+
+    fun decode(raw: String): List<SpatialAnchorBinding> {
+        if (raw.isBlank()) return emptyList()
+        return raw.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .mapNotNull { line ->
+                val parts = line.split("|")
+                if (parts.size != 4) return@mapNotNull null
+                val surface = MrSurfaceKind.entries.firstOrNull { it.name == parts[2] } ?: return@mapNotNull null
+                val coords = parts[3].split(",")
+                if (coords.size != 3) return@mapNotNull null
+                val x = coords[0].toFloatOrNull() ?: return@mapNotNull null
+                val y = coords[1].toFloatOrNull() ?: return@mapNotNull null
+                val z = coords[2].toFloatOrNull() ?: return@mapNotNull null
+                if (parts[0].isBlank() || parts[1].isBlank()) return@mapNotNull null
+                SpatialAnchorBinding(
+                    objectId = parts[0],
+                    anchorId = parts[1],
+                    surfaceKind = surface,
+                    position = SpatialVec3(x, y, z),
+                )
+            }
+            .toList()
+    }
+
+    fun defaultRoomBindings(): List<SpatialAnchorBinding> = listOf(
+        SpatialAnchorBinding(
+            objectId = "cinema_screen",
+            anchorId = "wall_anchor_main",
+            surfaceKind = MrSurfaceKind.WALL_VERTICAL,
+            position = SpatialVec3(0f, 1.65f, -2.40f),
+        ),
+        SpatialAnchorBinding(
+            objectId = SpatialSceneLayout.PROP_THEME_TOTEM,
+            anchorId = "desk_anchor_totem",
+            surfaceKind = MrSurfaceKind.DESK_HORIZONTAL,
+            position = SpatialVec3(-0.92f, 0.88f, -1.18f),
+        ),
+        SpatialAnchorBinding(
+            objectId = "visual_dashboard",
+            anchorId = "wall_anchor_side",
+            surfaceKind = MrSurfaceKind.WALL_VERTICAL,
+            position = SpatialVec3(1.18f, 1.52f, -1.85f),
+        ),
+    )
+}
 
 data class SpatialThemeColors(
     val wall: SpatialColorRgba,
@@ -95,6 +160,8 @@ data class AppRuntimeSummary(
             }
             val effectiveTheme = if (state.activeStageMode == StageImmersionMode.MIXED || state.activeStageMode == null) {
                 SpatialBackdropTheme.MR_PASSTHROUGH
+            } else if (state.cinemaState.theaterDimming && state.cinemaState.isPlaying) {
+                SpatialBackdropTheme.CINEMA_DARK
             } else {
                 state.backdropTheme
             }
@@ -157,6 +224,13 @@ object SpatialScenePalette {
             floor = SpatialColorRgba(0.14f, 0.10f, 0.08f, 1f),
             pillar = SpatialColorRgba(0.36f, 0.27f, 0.20f, 1f),
             trim = SpatialColorRgba(0.76f, 0.56f, 0.32f, 1f),
+        )
+
+        SpatialBackdropTheme.CINEMA_DARK -> SpatialThemeColors(
+            wall = SpatialColorRgba(0.015f, 0.018f, 0.025f, 1f),
+            floor = SpatialColorRgba(0.010f, 0.012f, 0.018f, 1f),
+            pillar = SpatialColorRgba(0.045f, 0.052f, 0.072f, 1f),
+            trim = SpatialColorRgba(0.10f, 0.14f, 0.22f, 1f),
         )
     }
 

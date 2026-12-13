@@ -2,7 +2,13 @@
 
 English · [简体中文](README.zh-CN.md)
 
-There are no apps here yet. Give each user-facing app its own directory. Put development utilities in [tools](../tools/README.md) and reusable code in [packages](../packages/README.md).
+Give each user-facing app its own directory. Put development utilities in [tools](../tools/README.md) and reusable code in [packages](../packages/README.md).
+
+## Apps
+
+| App | Runtime | Purpose |
+| --- | --- | --- |
+| [agent-workbench/](agent-workbench/README.md) | PICO Spatial SDK 6.3 (Kotlin / Compose) | Planar-first AI Agent workbench for Pico Space Pro, extensible to Volumetric and Stage containers |
 
 ## What to verify when an app exists
 
@@ -16,4 +22,4 @@ In the app's README, describe how to start it, what environment it needs, which 
 | An installable package is available | Record the package ID and version. If the distribution channel requires signing, verify the signing identity and final package. Test a clean install, launch, permissions, and what remains after uninstalling. |
 | The app stores data or settings | Start with synthetic data in a clean environment. Interrupt a write or damage a file in an isolated copy. After a restart, verify error detection and compare the recovered data with the original. |
 
-There is no runnable app, package, or app data to test yet. Hardware, signing, installation, removal, and data recovery checks do not apply. The project name alone does not imply device support.
+See each app's README for its currently verified checks and unverified hardware items. The project name alone does not imply device support.

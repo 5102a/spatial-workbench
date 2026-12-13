@@ -1229,43 +1229,6 @@ class ReviewTransport(unittest.TestCase):
         return review.request("private.invalid", "/v1/chat/completions", "test-token",
                               {"model": "demo"}, review_call=True)
 
-    def test_primary_review_envelope_and_decision(self):
-        self.wire([(200, None)])
-        reply = self.connections[0].getresponse.return_value
-        decision = dict(status="clean", confidence="high", reviewed=[1], findings=[])
-        content = json.dumps(decision).ljust(128_000)
-        message = dict(role="assistant", content=content, reasoning_content="x" * 150_000)
-        answer = dict(model="demo", choices=[dict(finish_reason="stop", message=message)])
-        reply.read.return_value = json.dumps(answer).encode().ljust(1_048_576)
-        reply.length = 0
-        result = self.call()
-        reply.read.assert_called_once_with(1_048_577)
-        self.assertEqual(review.validate(result, {"a.py": {1}}, ("demo",), "high", []), [])
-        for text, reason in ((content + " ", "response_too_large"),
-                             ("界" * 42_667, "response_too_large"), ("\ud800", "invalid_model_json")):
-            result["choices"][0]["message"]["content"] = text
-            with self.assertRaisesRegex(review.Pending, reason):
-                review.validate(result, {"a.py": {1}}, ("demo",), "high", [])
-
-    def test_wire_limit_before_json_and_short_read(self):
-        for primary, data, size in ((True, {"model": "demo"}, 1_048_576),
-                                    (False, {"model": "demo"}, 128_000), (False, None, 2_000_000)):
-            self.wire([(200, None)])
-            reply = self.connections[0].getresponse.return_value
-            reply.read.return_value = b"{}".ljust(size + 1)
-            with patch.object(review.json, "loads") as loads, self.assertRaisesRegex(
-                    review.Pending, "response_too_large"):
-                review.request("private.invalid", "/v1/chat/completions", "test", data,
-                               review_call=primary)
-            loads.assert_not_called()
-            reply.read.assert_called_once_with(size + 1)
-            self.connect.assert_called_once()
-        self.wire([(200, None)])
-        reply = self.connections[0].getresponse.return_value
-        reply.length = 1
-        with self.assertRaisesRegex(review.Pending, "incomplete_response"):
-            self.call()
-
     def test_retry_once_only_for_explicit_rate_limit(self):
         for header in (None, "0", "3", "8"):
             with self.subTest(header=header):

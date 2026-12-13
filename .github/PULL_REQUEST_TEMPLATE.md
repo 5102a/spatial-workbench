@@ -1,18 +1,23 @@
-<!-- 请勿在公开 PR 中披露漏洞、账号信息或私人资料。安全问题请先阅读 SECURITY.md。 -->
+<!-- 用一种语言替换花括号。只勾选属实项，标注未测或不适用的原因。Fill in one language. Check only verified items and explain omissions. -->
 
-## 目的与范围
+[场景与评审模板 / PR and review templates](https://github.com/5102a/spatial-workbench/blob/main/docs/pr-review.md#templates) · [贡献指南 / Contributing](https://github.com/5102a/spatial-workbench/blob/main/CONTRIBUTING.md) · [安全问题私报 / Report privately](https://github.com/5102a/spatial-workbench/blob/main/SECURITY.md)
 
-解决了什么问题？涉及哪些目录？如有相关 Issue，请关联。
+## 目的与范围 / Scope
 
-## 验证
+- {相关 Issue 或背景、解决的问题、涉及目录 / issue or context, problem and directories}
+- {预期变化与应保留的行为 / expected change and preserved behavior}
 
-列出实际运行的命令和结果、失败样例以及尚未验证的条件。在仓库根目录可用以下命令。
+## 验证 / Verification
 
-- `python tools/check_docs.py`
-- `python -B tools/test_check_docs.py`
-- `python -I tools/check_conventions.py`（完整克隆，已同步 `origin/main`）
-- `python -B tools/test_check_conventions.py`
+在完整克隆根目录核对最新 `origin/main`，记录各项结果。 / Use a full clone with current `origin/main`. Record each result.
 
-## 风险与恢复
+- [ ] `python tools/check_docs.py`
+- [ ] `python -B tools/test_check_docs.py`
+- [ ] `python -I tools/check_conventions.py`
+- [ ] `python -B tools/test_check_conventions.py`
+- {base/head SHA、实跑命令、退出码、失败样例、脱敏输出与未测原因 / revisions, commands, exits, failing example, sanitized output and gaps}
+- {如改 README，附中英文对应示例与链接检查 / for README changes, compare both examples and links}
 
-哪些行为可能受影响？如何撤销改动或从损坏的输入中恢复？
+## 风险与恢复 / Risk and recovery
+
+- {受影响行为、撤销方法或损坏输入的恢复步骤 / affected behavior, rollback or recovery from damaged input}

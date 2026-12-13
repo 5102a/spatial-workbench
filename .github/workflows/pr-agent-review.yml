@@ -28,8 +28,16 @@ jobs:
   screen:
     if: >-
       github.repository_owner == '5102a' && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'pull_request_target' ||
-       (github.event_name == 'workflow_dispatch' && github.actor == '5102a'))
+      github.actor == '5102a' && github.triggering_actor == '5102a' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'pull_request_target' &&
+        github.event.pull_request.base.ref == 'main' &&
+        github.event.pull_request.user.login == '5102a' &&
+        github.event.pull_request.draft == false &&
+        github.event.pull_request.head.repo.fork == false &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        !(github.repository == '5102a/personal-skills' && github.event.number == 34) &&
+        !(github.repository == '5102a/AgentAutomationPlatform' && github.event.number == 16)))
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     outputs:
@@ -45,12 +53,14 @@ jobs:
           set -euo pipefail
           [[ "$GITHUB_API_URL" == https://api.github.com && "$GITHUB_SHA" == "$BASE_SHA" ]]
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
-          code=$(curl --disable --silent --fail --max-time 20 --noproxy '*' --proto '=https' \
-            --header "Authorization: Bearer $GITHUB_TOKEN" \
-            --header "Accept: application/vnd.github.raw+json" \
-            --output pr_agent_review.py --write-out '%{http_code}' \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/scripts/pr_agent_review.py?ref=$GITHUB_SHA")
-          [[ "$code" == 200 ]]
+          for file in pr_agent_review.py pr-review-roles.json; do
+            code=$(curl --disable --silent --fail --max-time 20 --noproxy '*' --proto '=https' \
+              --header "Authorization: Bearer $GITHUB_TOKEN" \
+              --header "Accept: application/vnd.github.raw+json" \
+              --output "$file" --write-out '%{http_code}' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/scripts/$file?ref=$GITHUB_SHA")
+            [[ "$code" == 200 ]]
+          done
 
       - &preflight
         name: Bind the PR and check eligibility without model credentials
@@ -102,24 +112,143 @@ jobs:
       name: pr-review
       deployment: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 31
+    outputs:
+      digest: ${{ steps.evidence.outputs.digest }}
+      proofs: ${{ steps.verify.outputs.proofs }}
     steps:
       - *trusted-script
       - *preflight
-      - name: Review public text changes
+      - name: Run independent correctness and project reviews
         if: steps.prepare.outputs.eligible == 'true'
-        timeout-minutes: 6
-        env:
+        timeout-minutes: 12
+        env: &review-env
           GITHUB_TOKEN: ${{ github.token }}
           OPENDESIGN_API_KEY: ${{ secrets.OPENDESIGN_API_KEY }}
           OPENDESIGN_BASE_URL: ${{ secrets.OPENDESIGN_BASE_URL }}
+          PR_REVIEW_STRICT_SCHEMA: ${{ vars.PR_REVIEW_STRICT_SCHEMA || 'true' }}
           PR_REVIEW_PROPOSE: ${{ vars.PR_REVIEW_PROPOSE }}
           PR_REVIEW_MODEL: ${{ vars.PR_REVIEW_MODEL }}
           PR_REVIEW_EFFORT: ${{ vars.PR_REVIEW_EFFORT }}
           PR_REVIEW_SECONDARY_MODEL: ${{ vars.PR_REVIEW_SECONDARY_MODEL }}
           PR_REVIEW_SECONDARY_EFFORT: ${{ vars.PR_REVIEW_SECONDARY_EFFORT }}
           PR_REVIEW_MODEL_ALIASES: ${{ vars.PR_REVIEW_MODEL_ALIASES }}
+          PR_REVIEW_PUBLISHER: ${{ vars.PR_REVIEW_PUBLISHER }}
         run: python3 -I -B pr_agent_review.py review
 
       - *warn
       - *upload
+
+      - name: Bind the artifact bytes
+        id: evidence
+        if: >-
+          vars.PR_REVIEW_PUBLISHER == 'bot' && github.event_name == 'pull_request_target'
+        run: echo "digest=$(sha256sum review.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - &publisher-script
+        name: Load trusted publisher at the event SHA
+        if: >-
+          vars.PR_REVIEW_PUBLISHER == 'bot' && github.event_name == 'pull_request_target'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_API_URL" == https://api.github.com && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          code=$(curl --disable --silent --fail --max-time 20 --noproxy '*' --proto '=https' \
+            --header "Authorization: Bearer $GITHUB_TOKEN" \
+            --header "Accept: application/vnd.github.raw+json" \
+            --output pr_agent_publish.py --write-out '%{http_code}' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/scripts/pr_agent_publish.py?ref=$GITHUB_SHA")
+          [[ "$code" == 200 ]]
+
+      - name: Independently reassess previously identified defects
+        id: verify
+        if: >-
+          steps.evidence.outputs.digest != '' && steps.prepare.outputs.eligible == 'true'
+        timeout-minutes: 15
+        continue-on-error: true
+        env: *review-env
+        run: REPORT_SHA256=${{ steps.evidence.outputs.digest }} python3 -I -B pr_agent_publish.py verify
+
+  publish:
+    name: PR agent publish (bot-v1)
+    needs: review
+    outputs:
+      gate: ${{ steps.comment.outputs.gate }}
+      gate_head: ${{ steps.comment.outputs.gate_head }}
+      gate_base: ${{ steps.comment.outputs.gate_base }}
+      gate_run: ${{ steps.comment.outputs.gate_run }}
+      gate_attempt: ${{ steps.comment.outputs.gate_attempt }}
+    environment:
+      name: pr-review-publish
+      deployment: false
+    if: >-
+      vars.PR_REVIEW_PUBLISHER == 'bot' &&
+      github.repository_owner == '5102a' && github.ref == 'refs/heads/main' &&
+      github.actor == '5102a' && github.triggering_actor == '5102a' &&
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.user.login == '5102a' &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.fork == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !(github.repository == '5102a/personal-skills' && github.event.number == 34) &&
+      !(github.repository == '5102a/AgentAutomationPlatform' && github.event.number == 16)
+    permissions:
+      contents: read
+      pull-requests: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - *trusted-script
+      - *publisher-script
+      - name: Retrieve only this run's review
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pr-review-v1-${{ github.event.number }}-${{ github.event.pull_request.head.sha }}
+          path: evidence
+          digest-mismatch: error
+      - name: Verify the live PR and publish discussion
+        id: comment
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_REVIEW_PUBLISHER: ${{ vars.PR_REVIEW_PUBLISHER }}
+          REPORT_SHA256: ${{ needs.review.outputs.digest }}
+          FIX_PROOFS: ${{ needs.review.outputs.proofs }}
+          PR_REVIEW_SIGNING_KEY: ${{ secrets.PR_REVIEW_SIGNING_KEY }}
+        run: python3 -I -B pr_agent_publish.py publish
+
+  gate:
+    name: PR Review Gate
+    needs: [screen, review, publish]
+    # A skipped dependent job can satisfy branch protection. Always issue an explicit verdict.
+    if: ${{ always() && github.event_name == 'pull_request_target' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Require a clean published review for this revision
+        env:
+          SCREEN: ${{ needs.screen.result }}
+          REVIEW: ${{ needs.review.result }}
+          PUBLISH: ${{ needs.publish.result }}
+          VERDICT: ${{ needs.publish.outputs.gate }}
+          REVIEWED_HEAD: ${{ needs.publish.outputs.gate_head }}
+          REVIEWED_BASE: ${{ needs.publish.outputs.gate_base }}
+          REVIEWED_RUN: ${{ needs.publish.outputs.gate_run }}
+          REVIEWED_ATTEMPT: ${{ needs.publish.outputs.gate_attempt }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$SCREEN" != success || "$REVIEW" != success || "$PUBLISH" != success ||
+                "$VERDICT" != clean || "$REVIEWED_HEAD" != "$HEAD_SHA" ||
+                "$REVIEWED_BASE" != "$BASE_SHA" || "$BASE_SHA" != "$GITHUB_SHA" ||
+                "$REVIEWED_RUN" != "$GITHUB_RUN_ID" || "$REVIEWED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ||
+                ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ || ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Review incomplete for this revision. Check the PR summary and run all jobs after correcting the cause."
+            exit 1
+          fi
+          echo "Both reviewers and all applicable fix checks passed for $HEAD_SHA." >> "$GITHUB_STEP_SUMMARY"

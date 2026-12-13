@@ -35,6 +35,15 @@ object WorkspacePrefsStore {
     private const val KEY_LEFT_WING_MODULE = "left_wing_module"
     private const val KEY_RIGHT_WING_MODULE = "right_wing_module"
     private const val KEY_ACTIVE_DIRECTION = "active_direction"
+    private const val KEY_AETHER_HOST_ID = "aether_host_id"
+    private const val KEY_AETHER_DIRECT_ADDR = "aether_direct_addr"
+    private const val KEY_AETHER_RELAY_URL = "aether_relay_url"
+
+    data class RestoredAetherTarget(
+        val hostId: String = "",
+        val directAddr: String = "",
+        val relayUrl: String = "",
+    )
 
     data class RestoredPrefs(
         val language: AppLanguage,
@@ -122,6 +131,30 @@ object WorkspacePrefsStore {
             .putString(KEY_LEFT_WING_MODULE, state.leftWingModule.name)
             .putString(KEY_RIGHT_WING_MODULE, state.rightWingModule.name)
             .putString(KEY_ACTIVE_DIRECTION, state.activeDirection?.name)
+            .apply()
+    }
+
+    fun loadAetherTarget(context: Context): RestoredAetherTarget {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return RestoredAetherTarget(
+            hostId = prefs.getString(KEY_AETHER_HOST_ID, "").orEmpty(),
+            directAddr = prefs.getString(KEY_AETHER_DIRECT_ADDR, "").orEmpty(),
+            relayUrl = prefs.getString(KEY_AETHER_RELAY_URL, "").orEmpty(),
+        )
+    }
+
+    /** Persists non-secret AetherDesk target coordinates (tokens are intentionally never stored). */
+    fun saveAetherTarget(
+        context: Context,
+        hostId: String,
+        directAddr: String,
+        relayUrl: String,
+    ) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString(KEY_AETHER_HOST_ID, hostId.trim())
+            .putString(KEY_AETHER_DIRECT_ADDR, directAddr.trim())
+            .putString(KEY_AETHER_RELAY_URL, relayUrl.trim())
             .apply()
     }
 }

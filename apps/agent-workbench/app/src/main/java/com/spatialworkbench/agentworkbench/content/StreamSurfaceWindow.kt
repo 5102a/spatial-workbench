@@ -1,11 +1,16 @@
 package com.spatialworkbench.agentworkbench.content
 
 import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
 import android.os.Bundle
+import android.view.Surface
+import android.view.TextureView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,8 +25,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -37,21 +42,28 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.nativeKeyCode
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.Button
+import androidx.compose.ui.viewinterop.AndroidView
+import com.aetherdesk.sdk.AetherConnectTarget
+import com.aetherdesk.sdk.AetherConnectionState
+import com.aetherdesk.sdk.AetherMouseButton
+import com.aetherdesk.sdk.AetherStreamState
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TextField
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
+import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
 import com.spatialworkbench.agentworkbench.i18n.WorkbenchLocalizer
 import com.spatialworkbench.agentworkbench.input.InputSourceModality
 import com.spatialworkbench.agentworkbench.input.InputTargetEndpoint
@@ -60,11 +72,21 @@ import com.spatialworkbench.agentworkbench.input.NormalizedPoint
 import com.spatialworkbench.agentworkbench.input.PointerAction
 import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.input.RemoteInputEvent
+import com.spatialworkbench.agentworkbench.platform.AetherStreamBridge
 import com.spatialworkbench.agentworkbench.platform.CompanionBridgeClient
-import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
+import com.spatialworkbench.agentworkbench.platform.WorkspacePrefsStore
+import com.spatialworkbench.agentworkbench.spatialkit.GlassButtonVariant
+import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialThemeTokens
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassButton
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassCard
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialPanelScaffold
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialStatusDot
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialStatusTag
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeProvider
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
+import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
+import com.spatialworkbench.agentworkbench.streaming.AetherTargetValidator
+import com.spatialworkbench.agentworkbench.streaming.StreamTransportMode
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerForm
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerId
@@ -75,29 +97,65 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Independent, freely movable and resizable Planar WindowContainer dedicated to remote desktop /
- * agent screen streaming with live PC Companion video frames + unified mouse/gesture/keyboard forwarding.
+ * Independent, movable and resizable flagship frosted-glass remote desktop stream window.
+ * Supports:
+ * 1) Real AetherDesk Client SDK (`AetherMultiWindowClient` + `AetherStreamSlot` + QUIC +
+ *    hardware `MediaCodec` -> GPU `TextureView` + full HID/mouse/gesture/shortcut forwarding),
+ * 2) Local Companion Host HTTP JPEG loopback mode.
  */
 @Composable
 fun StreamSurfaceWindow(bundle: Bundle? = null) {
+    val context = LocalContext.current
     val state by SpatialWorkspaceStore.state.collectAsState()
     val strings = remember(state.language) { WorkbenchLocalizer.stringsFor(state.language) }
-    val summary = remember(state) { AppRuntimeSummary.from(state) }
+    val isZh = strings.language == ResolvedLanguage.ZH_CN
     val surface = state.surfaceState
     val companion = state.companionState
     val navigator = LocalSpatialNavigator.current
     val scope = rememberCoroutineScope()
+
     val streamIndex = bundle?.getInt("STREAM_INDEX", 1) ?: 1
+    val slotId = "stream_slot_$streamIndex"
     val streamTitle = bundle?.getString("STREAM_TITLE") ?: strings.streamTitleWithIndex(streamIndex)
 
+    var transportMode by remember { mutableStateOf(StreamTransportMode.AETHERDESK_SDK) }
+    var showConnectBar by remember { mutableStateOf(true) }
     var streamDraft by remember { mutableStateOf("") }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var liveBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    val cursorText = String.format(Locale.US, "(%.2f, %.2f)", surface.cursor.x, surface.cursor.y)
 
-    // Pull live JPEG desktop frames when connected to PC Companion Host (P2).
-    LaunchedEffect(companion.connected, companion.endpointUrl) {
-        if (!companion.connected) {
+    // AetherDesk SDK client & per-window slot state
+    val aetherClient = remember(context) { AetherStreamBridge.client(context) }
+    val aetherSlot = remember(context, slotId) { AetherStreamBridge.slotFor(context, slotId) }
+    val fallbackAetherState = remember(slotId) { AetherStreamState(slotId = slotId) }
+    val aetherState by (aetherSlot?.state?.collectAsState() ?: remember { mutableStateOf(fallbackAetherState) })
+
+    val restoredTarget = remember(context) { WorkspacePrefsStore.loadAetherTarget(context) }
+    var hostInputDraft by remember { mutableStateOf(restoredTarget.hostId) }
+    var directAddrDraft by remember { mutableStateOf(restoredTarget.directAddr) }
+    var relayUrlDraft by remember { mutableStateOf(restoredTarget.relayUrl) }
+    var aetherErrorNote by remember { mutableStateOf<String?>(null) }
+    var activeSurfaceRef by remember { mutableStateOf<Surface?>(null) }
+
+    // Auto-collapse connection inputs once AetherDesk video stream connects so the desktop fills the window.
+    LaunchedEffect(aetherState.connectionState) {
+        if (aetherState.connectionState == AetherConnectionState.CONNECTED) {
+            showConnectBar = false
+            aetherErrorNote = null
+        }
+    }
+
+    DisposableEffect(slotId) {
+        onDispose {
+            aetherSlot?.detachSurface()
+            activeSurfaceRef?.release()
+            activeSurfaceRef = null
+        }
+    }
+
+    // Companion HTTP polling loop when user switches to COMPANION_HTTP mode.
+    LaunchedEffect(transportMode, companion.connected, companion.endpointUrl) {
+        if (transportMode != StreamTransportMode.COMPANION_HTTP || !companion.connected) {
             liveBitmap = null
             return@LaunchedEffect
         }
@@ -116,324 +174,609 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
         }
     }
 
-    SpatialThemeProvider(themeId = state.effectiveUiTheme) {
-        SpatialPanelScaffold(paddingDp = 20.dp) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                val feedLabel = if (companion.connected) {
-                    "${strings.livePcFeedBadge} #${companion.framesReceived} (${companion.lastRttMs ?: 0}ms)"
-                } else {
-                    strings.loopbackFeedBadge
-                }
-                Text(
-                    text = "$streamTitle · $feedLabel · ${strings.healthLabel(summary.health)}",
-                    color = PicoTheme.colorScheme.labelPrimary,
-                    style = PicoTheme.typography.titleMedium,
-                )
-                Text(
-                    text = strings.streamSubtitle(cursorText, surface.hitCount, surface.activeButton),
-                    color = PicoTheme.colorScheme.labelSecondary,
-                    style = PicoTheme.typography.labelSmall,
-                )
+    val connectAether: () -> Unit = {
+        val slot = aetherSlot
+        if (slot == null) {
+            aetherErrorNote = AetherStreamBridge.lastInitError() ?: "AetherDesk native SDK unavailable"
+        } else {
+            val rawHost = hostInputDraft.trim()
+            val parsedInvite = if (AetherTargetValidator.isPairOrConnectUri(rawHost)) {
+                AetherStreamBridge.parseInvite(context, rawHost)
+            } else {
+                null
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = {
-                        if (companion.connected) {
-                            SpatialWorkspaceStore.dispatch(
-                                WorkspaceAction.UpdateCompanionState(
-                                    companion.copy(connected = false, hostSummary = "Offline (Loopback)"),
-                                ),
-                            )
-                        } else {
-                            scope.launch {
-                                val health = CompanionBridgeClient.pingHealth(companion.endpointUrl)
-                                SpatialWorkspaceStore.dispatch(
-                                    WorkspaceAction.UpdateCompanionState(
-                                        companion.copy(
-                                            connected = health.connected,
-                                            hostSummary = health.hostSummary,
-                                            lastRttMs = health.rttMs,
-                                            lastError = health.error,
-                                        ),
-                                    ),
-                                )
-                            }
-                        }
-                    },
-                ) {
-                    Text(if (companion.connected) strings.disconnectHostButton else strings.connectHostButton)
-                }
-                Button(
-                    onClick = {
-                        val next = if (surface.activeButton == PointerButton.PRIMARY) {
-                            PointerButton.SECONDARY
-                        } else {
-                            PointerButton.PRIMARY
-                        }
-                        SpatialWorkspaceStore.dispatch(WorkspaceAction.SetPointerButton(next))
-                    },
-                ) {
-                    Text(if (surface.activeButton == PointerButton.PRIMARY) strings.leftClickLabel else strings.rightClickLabel)
-                }
-                Button(
-                    onClick = {
-                        val nextIndex = state.openWindowIds.size + 1
-                        val tag = "stream-$nextIndex"
-                        SpatialWorkspaceStore.dispatch(
-                            WorkspaceAction.OpenAuxWindow(
-                                containerId = "${WorkspaceContainerId.AUX_LOG_PLANAR}:$tag",
-                                form = WorkspaceContainerForm.PLANAR,
-                            ),
-                        )
-                        navigator.openWindowContainer(
-                            WorkspaceContainerId.AUX_LOG_PLANAR,
-                            tag,
-                            Bundle().apply { putInt("STREAM_INDEX", nextIndex) },
-                        )
-                    },
-                ) {
-                    Text(strings.addStreamButton)
-                }
-                Button(
-                    onClick = {
-                        SpatialWorkspaceStore.dispatch(
-                            WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.AUX_LOG_PLANAR),
-                        )
-                        navigator.closeWindowContainer()
-                    },
-                ) {
-                    Text(strings.closeButton)
-                }
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .clip(RoundedCornerShape(16.dp))
-                .background(Color(0xFF101520))
-                .onSizeChanged { canvasSize = it }
-                .pointerInput(surface.activeButton, canvasSize, companion.connected, companion.endpointUrl) {
-                    detectTapGestures { offset ->
-                        val point = NormalizedPoint.fromSurface(
-                            rawX = offset.x,
-                            rawY = offset.y,
-                            width = canvasSize.width.toFloat(),
-                            height = canvasSize.height.toFloat(),
-                        )
-                        val event = RemoteInputEvent.Pointer(
-                            point = point,
-                            action = PointerAction.CLICK,
-                            button = surface.activeButton,
-                            modality = InputSourceModality.GESTURE_PINCH,
-                        )
-                        forwardStreamEvent(scope, event, companion.connected, companion.endpointUrl)
-                    }
-                }
-                .pointerInput(canvasSize, companion.connected, companion.endpointUrl) {
-                    detectDragGestures { change, _ ->
-                        val point = NormalizedPoint.fromSurface(
-                            rawX = change.position.x,
-                            rawY = change.position.y,
-                            width = canvasSize.width.toFloat(),
-                            height = canvasSize.height.toFloat(),
-                        )
-                        val event = RemoteInputEvent.Pointer(
-                            point = point,
-                            action = PointerAction.MOVE,
-                            modality = InputSourceModality.VIRTUAL_MOUSE,
-                        )
-                        SpatialWorkspaceStore.dispatch(WorkspaceAction.DispatchSurfaceInput(event))
-                    }
-                }
-                .pointerInput(canvasSize, companion.connected, companion.endpointUrl) {
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull() ?: continue
-                            if (event.type == PointerEventType.Move || event.type == PointerEventType.Scroll) {
-                                val point = NormalizedPoint.fromSurface(
-                                    rawX = change.position.x,
-                                    rawY = change.position.y,
-                                    width = canvasSize.width.toFloat(),
-                                    height = canvasSize.height.toFloat(),
-                                )
-                                val action = if (event.type == PointerEventType.Scroll) {
-                                    PointerAction.SCROLL
-                                } else {
-                                    PointerAction.MOVE
-                                }
-                                val inputEvent = RemoteInputEvent.Pointer(
-                                    point = point,
-                                    action = action,
-                                    scrollDeltaY = if (action == PointerAction.SCROLL) change.scrollDelta.y else 0f,
-                                    modality = InputSourceModality.HARDWARE_MOUSE,
-                                )
-                                if (action == PointerAction.SCROLL) {
-                                    forwardStreamEvent(scope, inputEvent, companion.connected, companion.endpointUrl)
-                                } else {
-                                    SpatialWorkspaceStore.dispatch(WorkspaceAction.DispatchSurfaceInput(inputEvent))
-                                }
-                            }
-                        }
-                    }
-                },
-        ) {
-            val frame = liveBitmap
-            if (frame != null) {
-                Image(
-                    bitmap = frame.asImageBitmap(),
-                    contentDescription = streamTitle,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize(),
+            val normalized = if (parsedInvite != null) {
+                AetherTargetValidator.normalize(
+                    rawHostOrShorthand = parsedInvite.endpointId,
+                    rawDirectAddr = directAddrDraft.ifBlank { parsedInvite.directAddr },
+                    rawRelayUrl = relayUrlDraft.ifBlank { parsedInvite.relayUrl },
+                    rawRelayToken = parsedInvite.relayToken,
+                    qualityPreset = aetherState.qualityPreset,
+                    targetFps = aetherState.targetFps,
                 )
             } else {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                AetherTargetValidator.normalize(
+                    rawHostOrShorthand = rawHost,
+                    rawDirectAddr = directAddrDraft,
+                    rawRelayUrl = relayUrlDraft,
+                    qualityPreset = aetherState.qualityPreset,
+                    targetFps = aetherState.targetFps,
+                )
+            }
+            if (normalized == null) {
+                aetherErrorNote = if (isZh) "请输入有效的 Host ID、Host@IP:端口 或 aether://pair 链接" else "Enter valid Host ID, host@ip:port, or aether://pair URI"
+            } else {
+                aetherErrorNote = null
+                hostInputDraft = normalized.hostId
+                directAddrDraft = normalized.directAddr
+                relayUrlDraft = normalized.relayUrl
+                WorkspacePrefsStore.saveAetherTarget(context, normalized.hostId, normalized.directAddr, normalized.relayUrl)
+                activeSurfaceRef?.takeIf { it.isValid }?.let { slot.attachSurface(it) }
+                slot.connect(
+                    AetherConnectTarget(
+                        hostId = normalized.hostId,
+                        directAddr = normalized.directAddr,
+                        relayUrl = normalized.relayUrl,
+                        relayToken = normalized.relayToken,
+                        qualityPreset = normalized.qualityPreset,
+                        targetFps = normalized.targetFps,
+                    ),
+                )
+            }
+        }
+    }
+
+    SpatialThemeProvider(themeId = state.effectiveUiTheme) {
+        val tokens = LocalSpatialThemeTokens.current
+        SpatialPanelScaffold(paddingDp = 18.dp) {
+            // 1. Sleek Top Header Bar
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val connColor = when {
+                        transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.isConnected -> Color(0xFF23D19E)
+                        transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.connectionState == AetherConnectionState.CONNECTING -> Color(0xFFF5A629)
+                        transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.connectionState == AetherConnectionState.ERROR -> Color(0xFFEB4752)
+                        transportMode == StreamTransportMode.COMPANION_HTTP && companion.connected -> Color(0xFF23D19E)
+                        else -> Color(0xFF7FA6D6)
+                    }
+                    SpatialStatusDot(color = connColor, sizeDp = 9.dp)
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        val hostMeta = if (transportMode == StreamTransportMode.AETHERDESK_SDK) {
+                            val tel = aetherState.telemetry
+                            if (aetherState.isConnected) {
+                                val fpsStr = tel?.let { String.format(Locale.US, "%.0f fps · %.1fms", it.fps, it.rttMs) }
+                                    ?: "${aetherState.targetFps} fps"
+                                val pathStr = tel?.pathMode ?: "QUIC"
+                                "${aetherState.hostName.ifBlank { aetherState.hostId.take(10) }} · $pathStr · ${aetherState.codec.uppercase(Locale.US)} · ${aetherState.displayWidth}×${aetherState.displayHeight} · $fpsStr"
+                            } else {
+                                val viewerId = aetherClient?.shortLocalId ?: "N/A"
+                                if (isZh) "AetherDesk SDK · 本机 Viewer ID: $viewerId" else "AetherDesk SDK · Viewer ID: $viewerId"
+                            }
+                        } else {
+                            if (companion.connected) {
+                                "${strings.livePcFeedBadge} #${companion.framesReceived} (${companion.lastRttMs ?: 0}ms)"
+                            } else {
+                                strings.loopbackFeedBadge
+                            }
+                        }
+                        Text(
+                            text = "$streamTitle",
+                            color = tokens.primaryText.toComposeColor(),
+                            style = PicoTheme.typography.titleMedium,
+                        )
+                        Text(
+                            text = hostMeta,
+                            color = tokens.secondaryText.toComposeColor(),
+                            style = PicoTheme.typography.labelSmall,
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SpatialGlassButton(
+                        text = "AetherDesk",
+                        variant = if (transportMode == StreamTransportMode.AETHERDESK_SDK) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
+                        compact = true,
+                        onClick = { transportMode = StreamTransportMode.AETHERDESK_SDK },
+                    )
+                    SpatialGlassButton(
+                        text = "HTTP",
+                        variant = if (transportMode == StreamTransportMode.COMPANION_HTTP) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
+                        compact = true,
+                        onClick = { transportMode = StreamTransportMode.COMPANION_HTTP },
+                    )
+                    if (transportMode == StreamTransportMode.AETHERDESK_SDK) {
+                        SpatialGlassButton(
+                            text = if (showConnectBar) (if (isZh) "收起配置" else "Hide Setup") else (if (isZh) "连接配置" else "Setup"),
+                            variant = if (showConnectBar) GlassButtonVariant.SELECTED else GlassButtonVariant.SECONDARY,
+                            compact = true,
+                            onClick = { showConnectBar = !showConnectBar },
+                        )
+                        if (aetherState.isConnected) {
+                            SpatialGlassButton(
+                                text = if (isZh) "关键帧" else "IDR",
+                                variant = GlassButtonVariant.SUBTLE,
+                                compact = true,
+                                onClick = { aetherSlot?.requestKeyframe() },
+                            )
+                            SpatialGlassButton(
+                                text = if (isZh) "断开" else "Disconnect",
+                                variant = GlassButtonVariant.SECONDARY,
+                                compact = true,
+                                onClick = { aetherSlot?.disconnect() },
+                            )
+                        }
+                    }
+                    SpatialGlassButton(
+                        text = strings.addStreamButton,
+                        variant = GlassButtonVariant.SUBTLE,
+                        compact = true,
+                        onClick = {
+                            val nextIdx = streamIndex + 1
+                            val nextTag = "stream-$nextIdx"
+                            val instanceId = "${WorkspaceContainerId.AUX_LOG_PLANAR}:$nextTag"
+                            SpatialWorkspaceStore.dispatch(
+                                WorkspaceAction.OpenAuxWindow(instanceId, WorkspaceContainerForm.PLANAR),
+                            )
+                            navigator.openWindowContainer(
+                                WorkspaceContainerId.AUX_LOG_PLANAR,
+                                nextTag,
+                                Bundle().apply {
+                                    putInt("STREAM_INDEX", nextIdx)
+                                    putString("STREAM_TITLE", strings.streamTitleWithIndex(nextIdx))
+                                },
+                            )
+                        },
+                    )
+                    SpatialGlassButton(
+                        text = strings.closeButton,
+                        variant = GlassButtonVariant.SUBTLE,
+                        compact = true,
+                        onClick = {
+                            aetherSlot?.disconnect()
+                            SpatialWorkspaceStore.dispatch(
+                                WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.AUX_LOG_PLANAR),
+                            )
+                            navigator.closeWindowContainer(WorkspaceContainerId.AUX_LOG_PLANAR)
+                        },
+                    )
+                }
+            }
+
+            // 2. Collapsible AetherDesk Connection & Multi-Display Control Bar
+            if (transportMode == StreamTransportMode.AETHERDESK_SDK && showConnectBar) {
+                SpatialGlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadiusDp = 16.dp,
+                    contentPaddingDp = 12.dp,
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        surface.targets.take(2).forEach { target ->
-                            val focused = surface.focusedTargetId == target.id
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(if (focused) Color(0xFF2B6CB0) else Color(0xFF222D3F))
-                                    .padding(vertical = 18.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
+                        TextField(
+                            value = hostInputDraft,
+                            onValueChange = { hostInputDraft = it },
+                            placeholder = {
                                 Text(
-                                    text = strings.remoteTargetLabel(target.id, target.label),
-                                    color = Color.White,
-                                    style = PicoTheme.typography.titleSmall,
+                                    text = if (isZh) "Host Endpoint ID 或 aether://pair?..." else "Host Endpoint ID or aether://pair?...",
+                                    color = tokens.secondaryText.toComposeColor(),
+                                )
+                            },
+                            singleLine = true,
+                            modifier = Modifier.weight(1.35f),
+                        )
+                        TextField(
+                            value = directAddrDraft,
+                            onValueChange = { directAddrDraft = it },
+                            placeholder = {
+                                Text(
+                                    text = if (isZh) "直连 IP:端口 (如 10.0.2.2:端口)" else "Direct IP:PORT (e.g. 10.0.2.2:port)",
+                                    color = tokens.secondaryText.toComposeColor(),
+                                )
+                            },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        SpatialGlassButton(
+                            text = if (aetherState.connectionState == AetherConnectionState.CONNECTING) {
+                                if (isZh) "连接中..." else "Connecting..."
+                            } else {
+                                if (isZh) "连接串流" else "Connect"
+                            },
+                            variant = GlassButtonVariant.PRIMARY,
+                            onClick = connectAether,
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val fullId = aetherClient?.localEndpointId ?: (AetherStreamBridge.lastInitError() ?: "Unavailable")
+                        Text(
+                            text = if (isZh) "授权本机 ID: ${fullId.take(18)}…" else "Allow Viewer ID: ${fullId.take(18)}…",
+                            color = tokens.secondaryText.toComposeColor(),
+                            style = PicoTheme.typography.labelSmall,
+                        )
+                        AetherTargetValidator.QUALITY_PRESETS.forEach { preset ->
+                            SpatialGlassButton(
+                                text = preset,
+                                variant = if (aetherState.qualityPreset == preset) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
+                                compact = true,
+                                onClick = { aetherSlot?.updateQuality(preset, aetherState.targetFps) },
+                            )
+                        }
+                        if (aetherState.displays.size > 1) {
+                            aetherState.displays.forEach { disp ->
+                                SpatialGlassButton(
+                                    text = disp.name.ifBlank { "Display ${disp.displayId}" },
+                                    variant = if (aetherState.activeDisplayId == disp.displayId) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
+                                    compact = true,
+                                    onClick = { aetherSlot?.selectDisplay(disp.displayId) },
                                 )
                             }
                         }
                     }
 
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xFF182130))
-                            .padding(14.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
+                    val err = aetherErrorNote ?: aetherState.lastError ?: aetherState.hostNotice
+                    if (!err.isNullOrBlank()) {
                         Text(
-                            text = "stream-buf> ${surface.remoteBuffer}_",
-                            color = Color(0xFF7FD1AE),
-                            style = PicoTheme.typography.labelLarge,
+                            text = err,
+                            color = Color(0xFFFCA5A5),
+                            style = PicoTheme.typography.labelSmall,
                         )
-                        surface.committedLines.forEach { line ->
-                            Text(
-                                text = line,
-                                color = Color(0xFFD7E2F0),
-                                style = PicoTheme.typography.labelMedium,
-                            )
-                        }
                     }
                 }
             }
 
-            if (canvasSize.width > 0 && canvasSize.height > 0) {
-                val cursorX = (surface.cursor.x * canvasSize.width).roundToInt() - 8
-                val cursorY = (surface.cursor.y * canvasSize.height).roundToInt() - 8
-                Box(
-                    modifier = Modifier
-                        .offset { IntOffset(cursorX, cursorY) }
-                        .size(16.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFF38BDF8)),
-                )
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TextField(
-                value = streamDraft,
-                onValueChange = { streamDraft = it },
-                placeholder = { Text(strings.streamPromptPlaceholder) },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(
-                    onSend = {
-                        sendStreamText(scope, streamDraft, InputSourceModality.VIRTUAL_KEYBOARD, companion.connected, companion.endpointUrl)
-                        streamDraft = ""
-                    },
-                ),
+            // 3. Main Hardware-Decoded Video Surface (AetherDesk MediaCodec TextureView OR Companion HTTP)
+            val surfaceShape = RoundedCornerShape(18.dp)
+            Box(
                 modifier = Modifier
+                    .fillMaxWidth()
                     .weight(1f)
+                    .clip(surfaceShape)
+                    .background(Color(0xE0060A14))
+                    .border(1.dp, Color.White.copy(alpha = 0.22f), surfaceShape)
+                    .onSizeChanged { canvasSize = it }
                     .onPreviewKeyEvent { keyEvent ->
-                        if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.Enter) {
-                            sendStreamText(scope, streamDraft, InputSourceModality.HARDWARE_KEYBOARD, companion.connected, companion.endpointUrl)
+                        if (transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.isConnected) {
+                            val pressed = keyEvent.type == KeyEventType.KeyDown
+                            val released = keyEvent.type == KeyEventType.KeyUp
+                            if (pressed || released) {
+                                return@onPreviewKeyEvent aetherSlot?.sendAndroidKeyCode(keyEvent.key.nativeKeyCode, pressed) == true
+                            }
+                        }
+                        false
+                    }
+                    .pointerInput(transportMode, surface.activeButton, aetherState.isConnected, canvasSize) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull() ?: continue
+                                if (event.type == PointerEventType.Move) {
+                                    if (transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.isConnected) {
+                                        val (nx, ny) = aetherSlot?.mapViewportPoint(
+                                            change.position.x,
+                                            change.position.y,
+                                            canvasSize.width.toFloat(),
+                                            canvasSize.height.toFloat(),
+                                        ) ?: continue
+                                        aetherSlot.sendPointerMove(nx, ny)
+                                    } else if (transportMode == StreamTransportMode.COMPANION_HTTP) {
+                                        val pt = NormalizedPoint.fromSurface(
+                                            change.position.x,
+                                            change.position.y,
+                                            canvasSize.width.toFloat(),
+                                            canvasSize.height.toFloat(),
+                                        )
+                                        forwardStreamEvent(
+                                            scope,
+                                            RemoteInputEvent.Pointer(point = pt, action = PointerAction.MOVE, button = surface.activeButton, modality = InputSourceModality.VIRTUAL_MOUSE),
+                                            companion.connected,
+                                            companion.endpointUrl,
+                                        )
+                                    }
+                                } else if (event.type == PointerEventType.Scroll && transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.isConnected) {
+                                    val delta = change.scrollDelta
+                                    aetherSlot?.sendMouseScroll(deltaX = delta.x, deltaY = delta.y)
+                                }
+                            }
+                        }
+                    }
+                    .pointerInput(transportMode, surface.activeButton, aetherState.isConnected, canvasSize) {
+                        detectTapGestures(
+                            onTap = { offset ->
+                                if (transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.isConnected) {
+                                    val (nx, ny) = aetherSlot?.mapViewportPoint(
+                                        offset.x,
+                                        offset.y,
+                                        canvasSize.width.toFloat(),
+                                        canvasSize.height.toFloat(),
+                                    ) ?: return@detectTapGestures
+                                    val btn = if (surface.activeButton == PointerButton.SECONDARY) {
+                                        AetherMouseButton.RIGHT
+                                    } else {
+                                        AetherMouseButton.LEFT
+                                    }
+                                    aetherSlot.sendMouseClick(nx, ny, btn)
+                                } else {
+                                    val pt = NormalizedPoint.fromSurface(
+                                        offset.x,
+                                        offset.y,
+                                        canvasSize.width.toFloat(),
+                                        canvasSize.height.toFloat(),
+                                    )
+                                    forwardStreamEvent(
+                                        scope,
+                                        RemoteInputEvent.Pointer(point = pt, action = PointerAction.CLICK, button = surface.activeButton, modality = InputSourceModality.GESTURE_PINCH),
+                                        companion.connected,
+                                        companion.endpointUrl,
+                                    )
+                                }
+                            },
+                            onDoubleTap = { offset ->
+                                if (transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.isConnected) {
+                                    val (nx, ny) = aetherSlot?.mapViewportPoint(
+                                        offset.x,
+                                        offset.y,
+                                        canvasSize.width.toFloat(),
+                                        canvasSize.height.toFloat(),
+                                    ) ?: return@detectTapGestures
+                                    aetherSlot.sendMouseClick(nx, ny, AetherMouseButton.LEFT)
+                                    aetherSlot.sendMouseClick(nx, ny, AetherMouseButton.LEFT)
+                                }
+                            },
+                            onLongPress = { offset ->
+                                if (transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.isConnected) {
+                                    val (nx, ny) = aetherSlot?.mapViewportPoint(
+                                        offset.x,
+                                        offset.y,
+                                        canvasSize.width.toFloat(),
+                                        canvasSize.height.toFloat(),
+                                    ) ?: return@detectTapGestures
+                                    aetherSlot.sendMouseClick(nx, ny, AetherMouseButton.RIGHT)
+                                }
+                            },
+                        )
+                    }
+                    .pointerInput(transportMode, aetherState.isConnected, canvasSize) {
+                        detectDragGestures { change, _ ->
+                            change.consume()
+                            if (transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.isConnected) {
+                                val (nx, ny) = aetherSlot?.mapViewportPoint(
+                                    change.position.x,
+                                    change.position.y,
+                                    canvasSize.width.toFloat(),
+                                    canvasSize.height.toFloat(),
+                                ) ?: return@detectDragGestures
+                                aetherSlot.sendPointerMove(nx, ny)
+                            }
+                        }
+                    },
+            ) {
+                if (transportMode == StreamTransportMode.AETHERDESK_SDK) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                isOpaque = false
+                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                                        val surf = Surface(st)
+                                        activeSurfaceRef?.release()
+                                        activeSurfaceRef = surf
+                                        aetherSlot?.attachSurface(surf)
+                                    }
+
+                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) = Unit
+
+                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                        aetherSlot?.detachSurface()
+                                        activeSurfaceRef?.release()
+                                        activeSurfaceRef = null
+                                        return true
+                                    }
+
+                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                                }
+                            }
+                        },
+                    )
+
+                    if (!aetherState.isConnected) {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            SpatialStatusTag(
+                                text = when (aetherState.connectionState) {
+                                    AetherConnectionState.CONNECTING -> if (isZh) "QUIC 直连握手中…" else "QUIC Handshaking…"
+                                    AetherConnectionState.ERROR -> if (isZh) "连接失败" else "Connection Error"
+                                    else -> if (isZh) "AetherDesk 就绪 · 等待连接" else "AetherDesk Ready"
+                                },
+                                accent = when (aetherState.connectionState) {
+                                    AetherConnectionState.CONNECTING -> Color(0xFFF5A629)
+                                    AetherConnectionState.ERROR -> Color(0xFFEB4752)
+                                    else -> tokens.accent.toComposeColor()
+                                },
+                            )
+                            Text(
+                                text = if (isZh) {
+                                    "填入上方 Host ID 与直连 IP:端口（或 aether://pair 链接），即可通过硬件 MediaCodec 实时串流 60fps 桌面画面"
+                                } else {
+                                    "Enter Host ID & Direct IP:PORT (or aether://pair URI) above for live 60fps hardware MediaCodec streaming"
+                                },
+                                color = tokens.secondaryText.toComposeColor(),
+                                style = PicoTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                } else {
+                    val bmp = liveBitmap
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = strings.livePcFeedBadge,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "HTTP Companion (${companion.endpointUrl})",
+                                color = tokens.primaryText.toComposeColor(),
+                                style = PicoTheme.typography.titleSmall,
+                            )
+                            SpatialGlassButton(
+                                text = if (companion.connected) strings.disconnectHostButton else strings.connectHostButton,
+                                variant = GlassButtonVariant.PRIMARY,
+                                onClick = {
+                                    scope.launch {
+                                        val health = CompanionBridgeClient.pingHealth(companion.endpointUrl)
+                                        SpatialWorkspaceStore.dispatch(
+                                            WorkspaceAction.UpdateCompanionState(
+                                                companion.copy(
+                                                    connected = health.connected,
+                                                    hostSummary = health.hostSummary,
+                                                    lastRttMs = health.rttMs,
+                                                    lastError = health.error,
+                                                ),
+                                            ),
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+
+                // Subtle virtual pointer indicator
+                if (canvasSize.width > 0 && canvasSize.height > 0) {
+                    val cx = if (transportMode == StreamTransportMode.AETHERDESK_SDK) aetherState.cursorNormX else surface.cursor.x
+                    val cy = if (transportMode == StreamTransportMode.AETHERDESK_SDK) aetherState.cursorNormY else surface.cursor.y
+                    val cursorX = (cx * canvasSize.width).roundToInt() - 6
+                    val cursorY = (cy * canvasSize.height).roundToInt() - 6
+                    Box(
+                        modifier = Modifier
+                            .offset { IntOffset(cursorX, cursorY) }
+                            .size(12.dp)
+                            .clip(CircleShape)
+                            .background(tokens.accent.toComposeColor().copy(alpha = 0.85f)),
+                    )
+                }
+            }
+
+            // 4. Bottom Linked Keyboard & Virtual Shortcut Capsule Bar
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextField(
+                    value = streamDraft,
+                    onValueChange = { streamDraft = it },
+                    placeholder = {
+                        Text(
+                            text = strings.streamPromptPlaceholder,
+                            color = tokens.secondaryText.toComposeColor(),
+                        )
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(
+                        onSend = {
+                            if (transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.isConnected) {
+                                if (streamDraft.isNotEmpty()) {
+                                    aetherSlot?.sendText(streamDraft + "\n")
+                                    streamDraft = ""
+                                }
+                            } else {
+                                sendStreamText(scope, streamDraft, InputSourceModality.VIRTUAL_KEYBOARD, companion.connected, companion.endpointUrl)
+                                streamDraft = ""
+                            }
+                        },
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
+                SpatialGlassButton(
+                    text = strings.sendKeyButton,
+                    variant = GlassButtonVariant.PRIMARY,
+                    compact = true,
+                    onClick = {
+                        if (transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.isConnected) {
+                            if (streamDraft.isNotEmpty()) {
+                                aetherSlot?.sendText(streamDraft + "\n")
+                                streamDraft = ""
+                            }
+                        } else {
+                            sendStreamText(scope, streamDraft, InputSourceModality.VIRTUAL_KEYBOARD, companion.connected, companion.endpointUrl)
                             streamDraft = ""
-                            true
-                        } else if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.Escape) {
-                            streamDraft = ""
+                        }
+                    },
+                )
+                SpatialGlassButton(
+                    text = if (surface.activeButton == PointerButton.PRIMARY) strings.leftClickLabel else strings.rightClickLabel,
+                    variant = GlassButtonVariant.SECONDARY,
+                    compact = true,
+                    onClick = {
+                        val next = if (surface.activeButton == PointerButton.PRIMARY) PointerButton.SECONDARY else PointerButton.PRIMARY
+                        SpatialWorkspaceStore.dispatch(WorkspaceAction.SetPointerButton(next))
+                    },
+                )
+                SpatialGlassButton(
+                    text = "Ctrl+C",
+                    variant = GlassButtonVariant.SUBTLE,
+                    compact = true,
+                    onClick = {
+                        if (transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.isConnected) {
+                            aetherSlot?.sendVirtualShortcut("ctrl_c")
+                        } else {
                             forwardStreamEvent(
                                 scope,
-                                RemoteInputEvent.KeyPress(
-                                    keyName = "ESC",
-                                    modality = InputSourceModality.HARDWARE_KEYBOARD,
-                                ),
+                                RemoteInputEvent.KeyPress("C", setOf(KeyModifier.CTRL), InputSourceModality.VIRTUAL_KEYBOARD),
                                 companion.connected,
                                 companion.endpointUrl,
                             )
-                            true
-                        } else {
-                            false
                         }
                     },
-            )
-            Button(
-                onClick = {
-                    sendStreamText(
-                        scope,
-                        streamDraft.ifBlank { "ping-stream" },
-                        InputSourceModality.VIRTUAL_KEYBOARD,
-                        companion.connected,
-                        companion.endpointUrl,
-                    )
-                    streamDraft = ""
-                },
-            ) {
-                Text(strings.sendKeyButton)
+                )
+                SpatialGlassButton(
+                    text = "Alt+Tab",
+                    variant = GlassButtonVariant.SUBTLE,
+                    compact = true,
+                    onClick = {
+                        if (transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.isConnected) {
+                            aetherSlot?.sendVirtualShortcut("alt_tab")
+                        }
+                    },
+                )
             }
-            Button(
-                onClick = {
-                    forwardStreamEvent(
-                        scope,
-                        RemoteInputEvent.KeyPress(
-                            keyName = "C",
-                            modifiers = setOf(KeyModifier.CTRL),
-                            modality = InputSourceModality.VIRTUAL_KEYBOARD,
-                        ),
-                        companion.connected,
-                        companion.endpointUrl,
-                    )
-                },
-            ) {
-                Text("Ctrl+C")
-            }
-        }
         }
     }
 }

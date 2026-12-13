@@ -26,6 +26,7 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialVec3
 import com.spatialworkbench.agentworkbench.spatialkit.WingSlotModule
 import com.spatialworkbench.agentworkbench.spatialkit.WingSlotSide
+import com.spatialworkbench.agentworkbench.streaming.AetherTargetValidator
 import com.spatialworkbench.agentworkbench.workspace.AgentSession
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.CinemaAspectRatio
@@ -269,5 +270,24 @@ class SpatialPlatformCoreTest {
             assertEquals(56, tokens.multiWindowGapDp)
             assertTrue(tokens.panelFill.a in 0.70f..0.95f)
         }
+    }
+
+    @Test
+    fun aetherTargetValidatorParsesShorthandAndRejectsInvalidInputs() {
+        val shorthand = AetherTargetValidator.normalize("abc123endpoint@10.0.2.2:55123", qualityPreset = "SHARP", targetFps = 90)
+        assertTrue(shorthand != null)
+        assertEquals("abc123endpoint", shorthand!!.hostId)
+        assertEquals("10.0.2.2:55123", shorthand.directAddr)
+        assertEquals("sharp", shorthand.qualityPreset)
+        assertEquals(90, shorthand.targetFps)
+
+        val clamped = AetherTargetValidator.normalize("host_id_1", "192.168.1.5:4000", qualityPreset = "unknown", targetFps = 999)
+        assertEquals("smooth", clamped!!.qualityPreset)
+        assertEquals(120, clamped.targetFps)
+
+        assertTrue(AetherTargetValidator.isPairOrConnectUri("aether://pair?id=abc"))
+        assertFalse(AetherTargetValidator.isPairOrConnectUri("http://example.com"))
+        assertEquals(null, AetherTargetValidator.normalize("   "))
+        assertEquals(null, AetherTargetValidator.normalize("bad host id", "10.0.2.2:1234"))
     }
 }

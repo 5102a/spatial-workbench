@@ -17,9 +17,9 @@ import tempfile
 import urllib.request
 import zipfile
 
-TARGET_WIDTH = 4096
-TARGET_HEIGHT = 2048
-SEAM_BLEND_PX = 96
+TARGET_WIDTH = 8192
+TARGET_HEIGHT = 4096
+SEAM_BLEND_PX = 128
 
 DEFAULT_ENV_DIR = pathlib.Path("apps/agent-workbench/app/src/main/assets/environments")
 DEFAULT_PROPS_DIR = pathlib.Path("apps/agent-workbench/app/src/main/assets/props")
@@ -477,7 +477,7 @@ def normalize_equirectangular_panorama(
                 )
 
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(dst_path, format="JPEG", quality=86, optimize=True)
+    img.save(dst_path, format="JPEG", quality=82, optimize=True)
 
 
 def fetch_polyhaven_cc0_panoramas(env_dir: pathlib.Path) -> list[pathlib.Path]:
@@ -492,7 +492,7 @@ def fetch_polyhaven_cc0_panoramas(env_dir: pathlib.Path) -> list[pathlib.Path]:
                 raw_path.write_bytes(resp.read())
             dst_path = env_dir / out_name
             normalize_equirectangular_panorama(raw_path, dst_path, blend_seam=False, yaw_shift_deg=yaw_deg)
-            print(f"BUILT_4K_CC0 {dst_path} ({dst_path.stat().st_size} bytes)", flush=True)
+            print(f"BUILT_8K_CC0 {dst_path} ({dst_path.stat().st_size} bytes)", flush=True)
             results.append(dst_path)
     return results
 

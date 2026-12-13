@@ -33,6 +33,8 @@ import com.pico.spatial.ui.foundation.content.SpatialView
 import com.pico.spatial.ui.foundation.gesture.detectSpatialTapGesture
 import com.pico.spatial.ui.foundation.material.backgroundMaterial
 import com.pico.spatial.ui.platform.Material
+import com.spatialworkbench.agentworkbench.i18n.WorkbenchLocalizer
+import com.spatialworkbench.agentworkbench.i18n.WorkbenchStrings
 import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
@@ -50,6 +52,7 @@ private const val APP_STATUS_BANNER_ID = "app_status_banner"
 fun AgentSpaceStage() {
     val context = LocalContext.current
     val state by SpatialWorkspaceStore.state.collectAsState()
+    val strings = remember(state.language) { WorkbenchLocalizer.stringsFor(state.language) }
     val specs = remember(state.agents, state.activeAgentId) {
         SpatialSceneLayout.arrangeWorkbenchNodes(state.agents, state.activeAgentId)
     }
@@ -159,6 +162,7 @@ fun AgentSpaceStage() {
             AttachmentPanel(id = APP_STATUS_BANNER_ID) {
                 AppBackdropStatusPanel(
                     summary = appSummary,
+                    strings = strings,
                     onCycleTheme = {
                         SpatialWorkspaceStore.dispatch(WorkspaceAction.CycleBackdropTheme)
                     },
@@ -169,11 +173,12 @@ fun AgentSpaceStage() {
                 val agent = state.agents.firstOrNull { it.id == spec.id }
                 AttachmentPanel(id = badgeId(spec.id)) {
                     SpatialStatusPill(
-                        label = spec.label,
-                        statusText = spec.statusText,
+                        label = agent?.let(strings::agentName) ?: spec.label,
+                        statusText = agent?.let { strings.agentStatusLabel(it.status) } ?: spec.statusText,
                         visualState = spec.visualState,
                         selected = spec.selected,
                         awaitingApproval = agent?.status == AgentSessionStatus.AWAITING_APPROVAL,
+                        strings = strings,
                         onFocus = {
                             SpatialWorkspaceStore.dispatch(WorkspaceAction.SelectAgent(spec.id))
                         },
@@ -191,6 +196,7 @@ fun AgentSpaceStage() {
 @Composable
 private fun AppBackdropStatusPanel(
     summary: AppRuntimeSummary,
+    strings: WorkbenchStrings,
     onCycleTheme: () -> Unit,
 ) {
     val healthTint = when (summary.health) {
@@ -211,18 +217,18 @@ private fun AppBackdropStatusPanel(
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
-                text = "App Status · ${summary.health.name} · Theme: ${summary.theme.displayName}",
+                text = strings.appStatusTitle(summary),
                 color = PicoTheme.colorScheme.labelPrimary,
                 style = PicoTheme.typography.titleSmall,
             )
             Text(
-                text = "Running ${summary.runningAgents} · Pending ${summary.pendingApprovals} · Containers ${summary.openContainers} · Hits ${summary.remoteHits}",
+                text = strings.appStatusMetrics(summary),
                 color = PicoTheme.colorScheme.labelSecondary,
                 style = PicoTheme.typography.labelMedium,
             )
         }
         Button(onClick = onCycleTheme) {
-            Text("Next Theme")
+            Text(strings.nextThemeButton)
         }
     }
 }
@@ -234,6 +240,7 @@ private fun SpatialStatusPill(
     visualState: SpatialVisualState,
     selected: Boolean,
     awaitingApproval: Boolean,
+    strings: WorkbenchStrings,
     onFocus: () -> Unit,
     onApprove: () -> Unit,
 ) {
@@ -260,11 +267,11 @@ private fun SpatialStatusPill(
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = onFocus) {
-                Text(if (selected) "Focused" else "Focus")
+                Text(if (selected) strings.focusedButton else strings.focusButton)
             }
             if (awaitingApproval) {
                 Button(onClick = onApprove) {
-                    Text("Approve")
+                    Text(strings.approveButton)
                 }
             }
         }

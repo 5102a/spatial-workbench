@@ -37,6 +37,7 @@ import com.pico.spatial.ui.foundation.gesture.detectSpatialTapGesture
 import com.pico.spatial.ui.foundation.material.backgroundMaterial
 import com.pico.spatial.ui.platform.Material
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
+import com.spatialworkbench.agentworkbench.i18n.WorkbenchLocalizer
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialEntityFactory
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialScenePalette
@@ -56,6 +57,7 @@ fun AssetVolumeWindow() {
     val context = LocalContext.current
     val navigator = LocalSpatialNavigator.current
     val state by SpatialWorkspaceStore.state.collectAsState()
+    val strings = remember(state.language) { WorkbenchLocalizer.stringsFor(state.language) }
     val summary = remember(state) { AppRuntimeSummary.from(state) }
     var yawDegrees by remember { mutableFloatStateOf(24f) }
 
@@ -136,16 +138,16 @@ fun AssetVolumeWindow() {
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(
-                        text = "3D Volume · ${summary.health.name} · Active: ${state.activeAgent.name}",
+                        text = strings.volumeHeader(summary, state.activeAgent),
                         color = PicoTheme.colorScheme.labelPrimary,
                         style = PicoTheme.typography.labelLarge,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = { yawDegrees = (yawDegrees + 45f) % 360f }) {
-                            Text("Rotate")
+                            Text(strings.rotateButton)
                         }
                         Button(onClick = { SpatialWorkspaceStore.dispatch(WorkspaceAction.CycleBackdropTheme) }) {
-                            Text("Theme")
+                            Text(strings.themeShortButton)
                         }
                         Button(
                             onClick = {
@@ -155,7 +157,7 @@ fun AssetVolumeWindow() {
                                 navigator.closeWindowContainer()
                             },
                         ) {
-                            Text("Close")
+                            Text(strings.closeButton)
                         }
                     }
                 }

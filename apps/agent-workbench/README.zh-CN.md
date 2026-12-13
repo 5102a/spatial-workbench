@@ -10,6 +10,7 @@
 
 - **多容器混排与多主题有状态空间（Planar + 多串流窗 + 3D Volume + Stage）**：[Main.kt](app/src/main/java/com/spatialworkbench/agentworkbench/Main.kt)、[StreamSurfaceWindow.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/StreamSurfaceWindow.kt)、[AssetVolumeWindow.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/AssetVolumeWindow.kt) 与 [AgentSpaceStage.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/AgentSpaceStage.kt) 同时注册了可自由拖动缩放的多实例 Planar 串流画面窗（含鼠标/拖拽/键盘联动）、独立可缩放 3D Volumetric 体积窗，以及多主题（`Twilight Studio` / `Cyber Ops` / `Warm Atelier` / `MR Room`）动态应用状态 `Stage`（含应用健康度灯柱、USDZ 模型与顶部全景状态牌）。
 - **统一多模态键鼠与手势输入**：[InputBridgeContract.kt](app/src/main/java/com/spatialworkbench/agentworkbench/input/InputBridgeContract.kt) 与 [HomePage.kt](app/src/main/java/com/spatialworkbench/agentworkbench/content/HomePage.kt) 同步支持原生 `TextField`（唤起系统虚拟键盘并兼容物理键盘快捷键）、虚拟辅助控制键条（`Ctrl`、`Ctrl+C`、`Tab`、`Esc`、`Enter`），以及内置的 **Remote Surface 回环交互画布**，可将手势捏合/拖拽、鼠标点击与滚轮、键盘文本统一归一化为标准事件协议，便于后续直接经 WebSocket / WebRTC 转发给本机 PC 或 Agent 沙箱画面。
+- **中英双语国际化（`zh-CN` / `en-US`）**：通过标准 Android 多语言资源（`res/values/strings.xml`、`res/values-zh/strings.xml`、`res/values-zh-rCN/strings.xml`）与共享本地化契约 [WorkbenchStrings.kt](app/src/main/java/com/spatialworkbench/agentworkbench/i18n/WorkbenchStrings.kt)，默认自动跟随系统语言，并支持在主工作台一键热切换中文/英文，无需重启即可同步刷新主窗、串流窗、3D 体积窗与沉浸舞台中的全部文本与状态牌。
 
 ## 运行与构建环境
 
@@ -47,5 +48,5 @@ pico-cli app launch com.spatialworkbench.agentworkbench --device <DEVICE_ID>
 
 ## 验证口径
 
-- 宿主机 JVM 单测（`WorkspaceReducerTest`、`InputBridgeContractTest` 与 `SpatialSceneContractTest`）与 `assembleDebug` 验证容器共存不变量、归一化键鼠/手势输入路由、通用 3D 空间布局与状态同步及 PICO Spatial SDK 6.3.4 编译打包。
+- 宿主机 JVM 单测（`WorkspaceReducerTest`、`InputBridgeContractTest`、`SpatialSceneContractTest` 与 `WorkbenchStringsTest`）与 `assembleDebug` 验证容器共存不变量、归一化键鼠/手势输入路由、通用 3D 空间布局与状态同步、中英双语本地化及 PICO Spatial SDK 6.3.4 编译打包。
 - 真机双目显示舒适度、眼手交互体感、虚拟键盘体验、Spatial Mesh 与 MR 透视效果须在 Pico Space Pro 真机上单独复核，模拟器结果单列。

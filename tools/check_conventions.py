@@ -2,19 +2,66 @@
 
 import argparse
 import ast
+from collections import Counter
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
+import tokenize
 
 TYPES = r"(?:feat|fix|docs|test|ci)"
 BRANCH = re.compile(TYPES + r"/([a-z0-9]+(?:-[a-z0-9]+)*)")
 TITLE = re.compile(TYPES + r"(?:\([^\s()]+(?: [^\s()]+)*\))?!?: \S(?:[^\r\n]*\S)?")
+GOVERNANCE_TITLE = re.compile(r"^(?:ci(?:\([^\s()]+(?: [^\s()]+)*\))?|docs\(governance\))!?: ")
 SNAKE = re.compile(r"_*[a-z][a-z0-9]*(?:_[a-z0-9]+)*_?")
 CONSTANT = re.compile(r"_*[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*")
-PREFIXES = {".github/workflows": "ci", "CONTRIBUTING.md": "docs(contributing)"}
+PREFIXES = {
+    ".github/workflows": "ci",
+    ".github/scripts": "ci",
+    ".github/CODEOWNERS": "ci",
+    "CONTRIBUTING.md": "docs(contributing)",
+}
+PROTECTED_EXACT = {
+    ".github/CODEOWNERS",
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+    "LICENSE",
+    "SECURITY.md",
+    "docs/control-partition.md",
+}
+PROTECTED_PREFIXES = (".github/workflows/", ".github/scripts/")
+PRODUCT_PREFIXES = ("apps/", "packages/", "assets/")
+CODE_SUFFIXES = {".py", ".kt", ".kts", ".java", ".js", ".mjs", ".cjs", ".ts", ".tsx"}
+JVM_SUFFIXES = {".kt", ".kts", ".java"}
+# Match entire literals and comments, including those spanning unchanged lines.
+C_STYLE_TOKENS = re.compile(
+    r'(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)|"""[\s\S]*?"""'
+    r'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|\x60(?:\\[\s\S]|[^\x60\\])*\x60'
+)
+PYTHON_SUPPRESSIONS = (
+    ("noqa", re.compile(r"#\s*noqa\b", re.IGNORECASE)),
+    ("type_ignore", re.compile(r"#\s*type:\s*ignore\b", re.IGNORECASE)),
+)
+JS_SUPPRESSIONS = (
+    ("ts_ignore", re.compile(r"@ts-(?:ignore|nocheck)\b")),
+    ("eslint_disable", re.compile(r"eslint-disable\b")),
+)
+JVM_SUPPRESSIONS = (("ktlint_disable", re.compile(r"ktlint-disable\b")),)
+JVM_ANNOTATION = re.compile(r"@(?:file:)?(?:kotlin\.|java\.lang\.)?Suppress(?:Warnings)?\s*\(")
+JVM_SKIP = re.compile(r"@(?:(?:org\.junit\.|kotlin\.test\.)?Ignore|(?:org\.junit\.jupiter\.api\.)?Disabled)\b")
+JS_SKIP = re.compile(r"\b(?:it|test|describe|suite|context)\s*\.\s*skip\b")
+SECRET_PATTERNS = (
+    ("private_key", re.compile(r"-----BEGIN [A-Z ]*" + r"PRIVATE KEY-----")),
+    ("github_pat", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_" + r"[A-Za-z0-9]{20,}\b")),
+    ("aws_access_key", re.compile(r"\bAKIA" + r"[0-9A-Z]{16}\b")),
+    ("api_secret_key", re.compile(r"\bsk-(?:proj-)?" + r"[A-Za-z0-9]{20,}\b")),
+)
+ASSERTION_PATTERN = re.compile(
+    r"(?:^\s*assert\b|\bself\.assert\w*\s*\(|\bassert(?:Equals|NotEquals|True|False|Null|NotNull|Throws|Same|NotSame|That|Contains|Is)\s*\(|\bexpect\s*\(|\bpytest\.raises\s*\()"
+)
 
 
 def git(*args):
@@ -72,10 +119,102 @@ def python_errors(path, text):
                     yield f"{path!r}:{node.lineno}: invalid constant name"
 
 
+def is_protected(name):
+    path = PurePosixPath(name)
+    checker = path.parent == PurePosixPath("tools") and path.match("check_*.py")
+    checker_test = path.parent == PurePosixPath("tools") and path.match("test_check_*.py")
+    return name in PROTECTED_EXACT or name.startswith(PROTECTED_PREFIXES) or checker or checker_test
+
+
+def is_product(name):
+    return any(name.startswith(prefix) for prefix in PRODUCT_PREFIXES)
+
+
+def is_test_file(path):
+    posix = path.as_posix()
+    name = path.name
+    if "src/test/" in posix or "src/androidTest/" in posix:
+        return True
+    return (
+        (name.startswith("test_") and name.endswith(".py"))
+        or name.endswith("_test.py")
+        or name.endswith(("Test.kt", "Tests.kt", "Test.java", "Tests.java"))
+        or ".test." in name
+        or ".spec." in name
+    )
+
+
+def python_checks(text, markers):
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        # python_errors reports invalid candidates. Allow repairs to invalid old files.
+        return 0
+    for token in tokenize.generate_tokens(io.StringIO(text).readline):
+        if token.type == tokenize.COMMENT:
+            for label, pattern in PYTHON_SUPPRESSIONS:
+                if pattern.search(token.string):
+                    markers[("lint/type suppression", label, token.line.strip())] += 1
+
+    skip_names = {"unittest.skip", "unittest.skipIf", "unittest.skipUnless", "self.skipTest",
+                  "pytest.mark.skip", "pytest.mark.skipif", "pytest.skip"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "unittest":
+            for alias in node.names:
+                if "unittest." + alias.name in skip_names:
+                    skip_names.add(alias.asname or alias.name)
+
+    assertions = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert):
+            assertions += 1
+        if isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute)):
+            callee = ast.unparse(node.func)
+            if re.fullmatch(r"self\.assert\w*|pytest\.raises", callee):
+                assertions += 1
+            if callee in skip_names:
+                markers[("test skip", "python_skip", callee)] += 1
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for decorator in node.decorator_list:
+                if isinstance(decorator, (ast.Name, ast.Attribute)) and ast.unparse(decorator) in skip_names:
+                    markers[("test skip", "python_skip", ast.unparse(decorator))] += 1
+    return assertions
+
+
+def source_checks(path, text):
+    """Compare whole files so unchanged lines inside new block comments do not count."""
+    markers = Counter()
+    if path.suffix.lower() == ".py":
+        return python_checks(text, markers), markers
+
+    jvm = path.suffix.lower() in JVM_SUFFIXES
+    comments = JVM_SUPPRESSIONS if jvm else JS_SUPPRESSIONS
+
+    def mask(match):
+        comment = match.group("comment")
+        if comment:
+            for label, pattern in comments:
+                if pattern.search(comment):
+                    markers[("lint/type suppression", label, comment.strip())] += 1
+        return " " + "\n" * match[0].count("\n")
+
+    code = C_STYLE_TOKENS.sub(mask, text)
+    if jvm:
+        markers[("lint/type suppression", "kotlin_suppress", "")] = len(JVM_ANNOTATION.findall(code))
+    label, pattern = ("junit_skip", JVM_SKIP) if jvm else ("js_skip", JS_SKIP)
+    markers[("test skip", label, "")] = len(pattern.findall(code))
+    return sum(1 for line in code.splitlines() if ASSERTION_PATTERN.search(line)), markers
+
+
 def file_errors(base, head):
-    changed = set(git("diff", "--name-only", "--no-renames", "-z", base, head).split("\0"))
+    changed = sorted(set(git("diff", "--name-only", "--no-renames", "-z", base, head).split("\0")) - {""})
+    previous = set(git("ls-tree", "-r", "--name-only", "-z", base).split("\0"))
     present = set(git("ls-tree", "-r", "--name-only", "-z", head).split("\0"))
-    for name in sorted(changed - {""}):
+    protected_touched = [name for name in changed if is_protected(name)]
+    product_touched = [name for name in changed if is_product(name)]
+    if protected_touched and product_touched:
+        yield "Separate protected governance changes from apps/, packages/, or assets/ changes"
+    for name in changed:
         path = PurePosixPath(name)
         if path.name in {"README.md", "README.zh-CN.md"}:
             other = "README.md" if path.name == "README.zh-CN.md" else "README.zh-CN.md"
@@ -86,12 +225,25 @@ def file_errors(base, head):
             test = str(path.with_name("test_" + path.name))
             if test not in changed or (test in present) != (name in present):
                 yield f"Update the matching tests: {test!r}"
+        if path.suffix.lower() in CODE_SUFFIXES:
+            old = git("show", f"{base}:{name}") if name in previous else ""
+            new = git("show", f"{head}:{name}") if name in present else ""
+            for line in Counter(new.split("\n")) - Counter(old.split("\n")):
+                for label, pattern in SECRET_PATTERNS:
+                    if pattern.search(line):
+                        yield f"{name!r}: potential secret detected ({label})"
+            before, old_markers = source_checks(path, old)
+            after, new_markers = source_checks(path, new)
+            for category, label, _ in new_markers - old_markers:
+                yield f"{name!r}: prohibited {category} ({label})"
+            if is_test_file(path) and after < before:
+                yield f"{name!r}: net assertion decrease ({before} -> {after})"
         if name not in present:
             continue
         if "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
             yield f"{name!r}: remove Python cache files"
         if path.suffix == ".py":
-            yield from python_errors(path, git("show", f"{head}:{name}"))
+            yield from python_errors(path, new)
 
 
 def check(branch, base, head):
@@ -106,12 +258,15 @@ def check(branch, base, head):
         title = git("cat-file", "commit", rev).partition("\n\n")[2].partition("\n")[0]
         if not valid_title(title):
             errors.append(f"{rev[:8]}: invalid title. Example: fix(tools): check links")
-        names = git("diff-tree", "--root", "-r", "--no-commit-id", "--name-only",
-                    "--no-renames", "-z", rev).split("\0")
+        names = [n for n in git("diff-tree", "--root", "-r", "--no-commit-id", "--name-only",
+                                "--no-renames", "-z", rev).split("\0") if n]
         for pattern, prefix in PREFIXES.items():
             if any(n == pattern or n.startswith(pattern + "/") for n in names):
                 if not title.startswith((prefix + ": ", prefix + "!: ")):
                     errors.append(f"{rev[:8]}: expected {prefix}: for {pattern}")
+        if not GOVERNANCE_TITLE.match(title) and any(
+                is_protected(n) and n != "CONTRIBUTING.md" for n in names):
+            errors.append(f"{rev[:8]}: protected path requires a prefix from docs/control-partition.md")
     return errors + list(file_errors(common, head))
 
 

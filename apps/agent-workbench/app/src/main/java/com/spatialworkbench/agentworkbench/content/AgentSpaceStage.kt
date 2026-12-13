@@ -13,6 +13,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -35,6 +36,7 @@ import com.pico.spatial.ui.foundation.material.backgroundMaterial
 import com.pico.spatial.ui.platform.Material
 import com.spatialworkbench.agentworkbench.i18n.WorkbenchLocalizer
 import com.spatialworkbench.agentworkbench.i18n.WorkbenchStrings
+import com.spatialworkbench.agentworkbench.platform.CompanionBridgeClient
 import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
@@ -45,19 +47,21 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialVisualState
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
+import kotlinx.coroutines.launch
 
 private const val APP_STATUS_BANNER_ID = "app_status_banner"
 
 @Composable
 fun AgentSpaceStage() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val state by SpatialWorkspaceStore.state.collectAsState()
     val strings = remember(state.language) { WorkbenchLocalizer.stringsFor(state.language) }
     val specs = remember(state.agents, state.activeAgentId) {
         SpatialSceneLayout.arrangeWorkbenchNodes(state.agents, state.activeAgentId)
     }
     val appSummary = remember(state) { AppRuntimeSummary.from(state) }
-    val activeTheme = SpatialScenePalette.backdropFor(state.activeStageMode, state.backdropTheme)
+    val activeTheme = appSummary.theme
 
     val sceneHolder = remember { StageSceneResources() }
     DisposableEffect(Unit) {
@@ -185,6 +189,16 @@ fun AgentSpaceStage() {
                         onApprove = {
                             SpatialWorkspaceStore.dispatch(WorkspaceAction.SelectAgent(spec.id))
                             SpatialWorkspaceStore.dispatch(WorkspaceAction.ApproveActiveAgent)
+                            if (state.companionState.connected) {
+                                scope.launch {
+                                    CompanionBridgeClient.approveAgent(state.companionState.endpointUrl, spec.id)
+                                        ?.let { snapshot ->
+                                            SpatialWorkspaceStore.dispatch(
+                                                WorkspaceAction.SyncLiveAgents(snapshot.agents, snapshot.lastLog),
+                                            )
+                                        }
+                                }
+                            }
                         },
                     )
                 }

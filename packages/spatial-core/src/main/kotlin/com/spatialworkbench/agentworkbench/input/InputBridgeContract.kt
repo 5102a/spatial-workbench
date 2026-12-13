@@ -33,6 +33,47 @@ enum class KeyModifier {
     META,
 }
 
+/**
+ * Target endpoint controlled by the unified multi-endpoint Input Bridge.
+ */
+enum class InputTargetEndpoint {
+    LOOPBACK,
+    REMOTE_PC,
+    AGENT_TERMINAL,
+    WEB_PANEL,
+    CINEMA_PLAYER,
+}
+
+data class InputRouteRecord(
+    val endpoint: InputTargetEndpoint,
+    val wireLine: String,
+    val rttMs: Long? = null,
+    val delivered: Boolean = true,
+)
+
+data class InputFocusRouterState(
+    val activeEndpoint: InputTargetEndpoint = InputTargetEndpoint.LOOPBACK,
+    val totalDispatched: Int = 0,
+    val lastRttMs: Long? = null,
+    val recentRoutes: List<InputRouteRecord> = emptyList(),
+) {
+    fun record(
+        event: RemoteInputEvent,
+        endpoint: InputTargetEndpoint = activeEndpoint,
+        rttMs: Long? = null,
+        delivered: Boolean = true,
+    ): InputFocusRouterState {
+        val wire = RemoteInputProtocol.formatWireLine(event)
+        val next = (recentRoutes + InputRouteRecord(endpoint, wire, rttMs, delivered)).takeLast(16)
+        return copy(
+            activeEndpoint = endpoint,
+            totalDispatched = totalDispatched + 1,
+            lastRttMs = rttMs ?: lastRttMs,
+            recentRoutes = next,
+        )
+    }
+}
+
 data class NormalizedPoint(
     val x: Float,
     val y: Float,
@@ -154,6 +195,49 @@ object RemoteInputProtocol {
                     event.modifiers.sortedBy { it.name }.joinToString("+") { it.name } + "+"
                 }
                 "KEY $modPrefix${event.keyName} [${event.modality.name}]"
+            }
+        }
+    }
+
+    /**
+     * Deterministic JSON encoding for forwarding normalized input events over HTTP / WebSocket
+     * to the Companion PC host or remote Agent sandbox without external JSON libraries.
+     */
+    fun toJson(
+        event: RemoteInputEvent,
+        endpoint: InputTargetEndpoint = InputTargetEndpoint.REMOTE_PC,
+    ): String {
+        val wire = escapeJson(formatWireLine(event))
+        return when (event) {
+            is RemoteInputEvent.Pointer -> {
+                val xStr = String.format(Locale.US, "%.4f", event.point.x)
+                val yStr = String.format(Locale.US, "%.4f", event.point.y)
+                val dyStr = String.format(Locale.US, "%.2f", event.scrollDeltaY)
+                """{"type":"pointer","endpoint":"${endpoint.name}","action":"${event.action.name}","button":"${event.button.name}","x":$xStr,"y":$yStr,"scrollDeltaY":$dyStr,"modality":"${event.modality.name}","wire":"$wire"}"""
+            }
+
+            is RemoteInputEvent.TextCommit -> {
+                val escaped = escapeJson(event.text)
+                """{"type":"text","endpoint":"${endpoint.name}","text":"$escaped","modality":"${event.modality.name}","wire":"$wire"}"""
+            }
+
+            is RemoteInputEvent.KeyPress -> {
+                val mods = event.modifiers.sortedBy { it.name }.joinToString(",") { "\"${it.name}\"" }
+                val escapedKey = escapeJson(event.keyName)
+                """{"type":"key","endpoint":"${endpoint.name}","key":"$escapedKey","modifiers":[$mods],"modality":"${event.modality.name}","wire":"$wire"}"""
+            }
+        }
+    }
+
+    private fun escapeJson(value: String): String = buildString(value.length + 8) {
+        for (ch in value) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> append(ch)
             }
         }
     }

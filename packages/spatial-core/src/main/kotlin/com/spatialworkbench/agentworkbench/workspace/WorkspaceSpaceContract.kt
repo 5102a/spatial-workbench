@@ -1,12 +1,16 @@
-﻿package com.spatialworkbench.agentworkbench.workspace
+package com.spatialworkbench.agentworkbench.workspace
 
 import com.spatialworkbench.agentworkbench.i18n.AppLanguage
+import com.spatialworkbench.agentworkbench.input.InputFocusRouterState
 import com.spatialworkbench.agentworkbench.input.InputSourceModality
+import com.spatialworkbench.agentworkbench.input.InputTargetEndpoint
 import com.spatialworkbench.agentworkbench.input.KeyModifier
 import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.input.RemoteInputEvent
 import com.spatialworkbench.agentworkbench.input.SurfaceInputReducer
 import com.spatialworkbench.agentworkbench.input.SurfaceLoopbackState
+import com.spatialworkbench.agentworkbench.spatialkit.MrAnchorCodec
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialAnchorBinding
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
 import java.util.Locale
 
@@ -15,6 +19,9 @@ object WorkspaceContainerId {
     const val AUX_LOG_PLANAR = "workbench_aux_log_planar"
     const val ASSET_PREVIEW_VOLUMETRIC = "workbench_asset_volumetric"
     const val IMMERSIVE_STAGE = "workbench_immersive_stage"
+    const val CINEMA_PLAYER_PLANAR = "workbench_cinema_planar"
+    const val VISUAL_DASHBOARD_PLANAR = "workbench_dashboard_planar"
+    const val DEVTOOLS_CONSOLE_PLANAR = "workbench_devtools_planar"
 }
 
 enum class WorkspaceContainerForm {
@@ -36,6 +43,105 @@ enum class AgentSessionStatus {
     COMPLETED,
 }
 
+/**
+ * Pluggable spatial module registry kinds so work, streaming, entertainment, and debugging
+ * surfaces share one uniform lifecycle and multi-instance contract.
+ */
+enum class SurfaceModuleKind(
+    val containerId: String,
+    val form: WorkspaceContainerForm,
+    val supportsMultiInstance: Boolean,
+) {
+    AI_AGENT(WorkspaceContainerId.MAIN_PLANAR, WorkspaceContainerForm.PLANAR, false),
+    STREAM_SURFACE(WorkspaceContainerId.AUX_LOG_PLANAR, WorkspaceContainerForm.PLANAR, true),
+    VISUAL_DASHBOARD(WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR, WorkspaceContainerForm.PLANAR, true),
+    CINEMA_PLAYER(WorkspaceContainerId.CINEMA_PLAYER_PLANAR, WorkspaceContainerForm.PLANAR, false),
+    SPATIAL_VOLUME(WorkspaceContainerId.ASSET_PREVIEW_VOLUMETRIC, WorkspaceContainerForm.VOLUMETRIC, false),
+    DEVTOOLS_CONSOLE(WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR, WorkspaceContainerForm.PLANAR, false),
+}
+
+enum class WorkspacePreset(
+    val modulesToOpen: List<SurfaceModuleKind>,
+    val stageMode: StageImmersionMode?,
+    val preferredTheme: SpatialBackdropTheme,
+) {
+    CINEMA_AND_WATCH(
+        modulesToOpen = listOf(SurfaceModuleKind.CINEMA_PLAYER, SurfaceModuleKind.VISUAL_DASHBOARD),
+        stageMode = StageImmersionMode.FULL,
+        preferredTheme = SpatialBackdropTheme.CINEMA_DARK,
+    ),
+    MULTI_SCREEN_DEV(
+        modulesToOpen = listOf(
+            SurfaceModuleKind.STREAM_SURFACE,
+            SurfaceModuleKind.VISUAL_DASHBOARD,
+            SurfaceModuleKind.DEVTOOLS_CONSOLE,
+        ),
+        stageMode = StageImmersionMode.FULL,
+        preferredTheme = SpatialBackdropTheme.CYBER_OPS,
+    ),
+    MR_DESK_COMPANION(
+        modulesToOpen = listOf(SurfaceModuleKind.SPATIAL_VOLUME, SurfaceModuleKind.VISUAL_DASHBOARD),
+        stageMode = StageImmersionMode.MIXED,
+        preferredTheme = SpatialBackdropTheme.MR_PASSTHROUGH,
+    ),
+    ALL_IN_ONE(
+        modulesToOpen = listOf(
+            SurfaceModuleKind.CINEMA_PLAYER,
+            SurfaceModuleKind.STREAM_SURFACE,
+            SurfaceModuleKind.VISUAL_DASHBOARD,
+            SurfaceModuleKind.SPATIAL_VOLUME,
+        ),
+        stageMode = StageImmersionMode.FULL,
+        preferredTheme = SpatialBackdropTheme.STUDIO_TWILIGHT,
+    ),
+}
+
+enum class CinemaAspectRatio(val label: String, val ratio: Float) {
+    WIDESCREEN_16_9("16:9", 16f / 9f),
+    CINEMASCOPE_21_9("21:9", 21f / 9f),
+}
+
+data class CinemaPlaybackState(
+    val isPlaying: Boolean = true,
+    val volume: Float = 0.8f,
+    val aspectRatio: CinemaAspectRatio = CinemaAspectRatio.WIDESCREEN_16_9,
+    val theaterDimming: Boolean = true,
+    val audioDuckingEnabled: Boolean = true,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 6000L,
+    val sourceUrl: String = "",
+    val activeTitle: String = "Spatial Cinema Demo (H.264)",
+) {
+    fun effectiveVolume(attentionNeeded: Boolean): Float {
+        val base = volume.coerceIn(0f, 1f)
+        return if (audioDuckingEnabled && attentionNeeded) (base * 0.35f) else base
+    }
+}
+
+data class CompanionConnectionState(
+    val endpointUrl: String = "http://10.0.2.2:8765",
+    val connected: Boolean = false,
+    val hostSummary: String = "Offline (Loopback)",
+    val lastRttMs: Long? = null,
+    val framesReceived: Int = 0,
+    val liveAgentBusSynced: Boolean = false,
+    val remoteInputEnabled: Boolean = true,
+    val lastError: String? = null,
+)
+
+data class DevToolsTelemetry(
+    val fps: Int = 60,
+    val heapUsedMb: Int = 0,
+    val heapMaxMb: Int = 0,
+    val injectedEvents: Int = 0,
+)
+
+data class MrAnchorState(
+    val bindings: List<SpatialAnchorBinding> = MrAnchorCodec.defaultRoomBindings(),
+    val hardwareTrackingAvailable: Boolean = false,
+    val lastAnchorEvent: String = "Default desk/wall anchors loaded",
+)
+
 data class AgentSession(
     val id: String,
     val name: String,
@@ -51,6 +157,13 @@ data class WorkspaceState(
     val activeStageMode: StageImmersionMode? = null,
     val backdropTheme: SpatialBackdropTheme = SpatialBackdropTheme.STUDIO_TWILIGHT,
     val language: AppLanguage = AppLanguage.SYSTEM,
+    val activePreset: WorkspacePreset? = null,
+    val cinemaState: CinemaPlaybackState = CinemaPlaybackState(),
+    val companionState: CompanionConnectionState = CompanionConnectionState(),
+    val focusRouter: InputFocusRouterState = InputFocusRouterState(),
+    val devTools: DevToolsTelemetry = DevToolsTelemetry(),
+    val mrAnchors: MrAnchorState = MrAnchorState(),
+    val dashboardWebUrl: String = "about:dashboard",
     val promptDraft: String = "",
     val conversationLog: List<String> = listOf(
         "[System] Planar workbench ready. Supports hand gesture, mouse, and virtual/hardware keyboard.",
@@ -120,6 +233,22 @@ sealed interface WorkspaceAction {
     data object CycleBackdropTheme : WorkspaceAction
     data class SetLanguage(val language: AppLanguage) : WorkspaceAction
     data class CycleLanguage(val systemLanguage: String = Locale.getDefault().language) : WorkspaceAction
+    data class ApplyPreset(val preset: WorkspacePreset) : WorkspaceAction
+    data class UpdateCinemaState(val transform: (CinemaPlaybackState) -> CinemaPlaybackState) : WorkspaceAction
+    data class SetInputFocusEndpoint(val endpoint: InputTargetEndpoint) : WorkspaceAction
+    data class RecordInputRoute(
+        val event: RemoteInputEvent,
+        val endpoint: InputTargetEndpoint,
+        val rttMs: Long? = null,
+        val delivered: Boolean = true,
+        val injected: Boolean = false,
+    ) : WorkspaceAction
+    data class UpdateCompanionState(val state: CompanionConnectionState) : WorkspaceAction
+    data class SyncLiveAgents(val agents: List<AgentSession>, val logAppend: String? = null) : WorkspaceAction
+    data class UpdateDevToolsTelemetry(val fps: Int, val heapUsedMb: Int, val heapMaxMb: Int) : WorkspaceAction
+    data class UpdateDashboardWebUrl(val url: String) : WorkspaceAction
+    data class UpsertMrAnchor(val binding: SpatialAnchorBinding) : WorkspaceAction
+    data class RestoreMrAnchors(val bindings: List<SpatialAnchorBinding>, val hardwareAvailable: Boolean) : WorkspaceAction
     data class UpdatePromptDraft(val text: String) : WorkspaceAction
     data class SubmitPrompt(
         val modality: InputSourceModality = InputSourceModality.VIRTUAL_KEYBOARD,
@@ -193,7 +322,6 @@ object WorkspaceReducer {
             }
 
             is WorkspaceAction.EnterStage -> {
-                // PICO OS 6 allows at most one active Stage while keeping WindowContainers visible.
                 state.copy(
                     activeStageMode = action.mode,
                     lastEvent = "Entered ${WorkspaceContainerId.IMMERSIVE_STAGE} (${action.mode.name})",
@@ -239,6 +367,130 @@ object WorkspaceReducer {
                 state.copy(
                     language = next,
                     lastEvent = "Language: ${resolved.bcp47Tag}",
+                )
+            }
+
+            is WorkspaceAction.ApplyPreset -> {
+                val openIds = setOf(WorkspaceContainerId.MAIN_PLANAR) +
+                    action.preset.modulesToOpen.map { it.containerId }
+                state.copy(
+                    activePreset = action.preset,
+                    openWindowIds = openIds,
+                    activeStageMode = action.preset.stageMode,
+                    backdropTheme = action.preset.preferredTheme,
+                    lastEvent = "Preset applied: ${action.preset.name}",
+                )
+            }
+
+            is WorkspaceAction.UpdateCinemaState -> {
+                val nextCinema = action.transform(state.cinemaState)
+                state.copy(
+                    cinemaState = nextCinema,
+                    lastEvent = if (nextCinema.isPlaying) {
+                        "Cinema playing (${nextCinema.aspectRatio.label})"
+                    } else {
+                        "Cinema paused"
+                    },
+                )
+            }
+
+            is WorkspaceAction.SetInputFocusEndpoint -> {
+                state.copy(
+                    focusRouter = state.focusRouter.copy(activeEndpoint = action.endpoint),
+                    lastEvent = "Input focus: ${action.endpoint.name}",
+                )
+            }
+
+            is WorkspaceAction.RecordInputRoute -> {
+                val nextRouter = state.focusRouter.record(
+                    event = action.event,
+                    endpoint = action.endpoint,
+                    rttMs = action.rttMs,
+                    delivered = action.delivered,
+                )
+                val nextDevTools = if (action.injected) {
+                    state.devTools.copy(injectedEvents = state.devTools.injectedEvents + 1)
+                } else {
+                    state.devTools
+                }
+                state.copy(
+                    focusRouter = nextRouter,
+                    devTools = nextDevTools,
+                )
+            }
+
+            is WorkspaceAction.UpdateCompanionState -> {
+                state.copy(
+                    companionState = action.state,
+                    focusRouter = if (action.state.connected && state.focusRouter.activeEndpoint == InputTargetEndpoint.LOOPBACK) {
+                        state.focusRouter.copy(activeEndpoint = InputTargetEndpoint.REMOTE_PC)
+                    } else if (!action.state.connected && state.focusRouter.activeEndpoint == InputTargetEndpoint.REMOTE_PC) {
+                        state.focusRouter.copy(activeEndpoint = InputTargetEndpoint.LOOPBACK)
+                    } else {
+                        state.focusRouter
+                    },
+                    lastEvent = if (action.state.connected) {
+                        "Companion connected (${action.state.hostSummary})"
+                    } else {
+                        "Companion offline"
+                    },
+                )
+            }
+
+            is WorkspaceAction.SyncLiveAgents -> {
+                if (action.agents.isEmpty()) return state
+                val activeStillPresent = action.agents.any { it.id == state.activeAgentId }
+                val nextLog = if (!action.logAppend.isNullOrBlank()) {
+                    appendLog(state.conversationLog, action.logAppend)
+                } else {
+                    state.conversationLog
+                }
+                state.copy(
+                    agents = action.agents,
+                    activeAgentId = if (activeStillPresent) state.activeAgentId else action.agents.first().id,
+                    companionState = state.companionState.copy(liveAgentBusSynced = true),
+                    conversationLog = nextLog,
+                    lastEvent = "Live Agent Bus synced (${action.agents.size})",
+                )
+            }
+
+            is WorkspaceAction.UpdateDevToolsTelemetry -> {
+                state.copy(
+                    devTools = state.devTools.copy(
+                        fps = action.fps.coerceAtLeast(0),
+                        heapUsedMb = action.heapUsedMb.coerceAtLeast(0),
+                        heapMaxMb = action.heapMaxMb.coerceAtLeast(0),
+                    ),
+                )
+            }
+
+            is WorkspaceAction.UpdateDashboardWebUrl -> {
+                val trimmed = action.url.trim()
+                if (trimmed.isEmpty()) return state
+                state.copy(
+                    dashboardWebUrl = trimmed,
+                    lastEvent = "Web panel: $trimmed",
+                )
+            }
+
+            is WorkspaceAction.UpsertMrAnchor -> {
+                val updated = state.mrAnchors.bindings.filterNot { it.objectId == action.binding.objectId } + action.binding
+                state.copy(
+                    mrAnchors = state.mrAnchors.copy(
+                        bindings = updated,
+                        lastAnchorEvent = "Anchored ${action.binding.objectId} -> ${action.binding.surfaceKind.name}",
+                    ),
+                    lastEvent = "MR anchor saved: ${action.binding.objectId}",
+                )
+            }
+
+            is WorkspaceAction.RestoreMrAnchors -> {
+                state.copy(
+                    mrAnchors = state.mrAnchors.copy(
+                        bindings = if (action.bindings.isNotEmpty()) action.bindings else state.mrAnchors.bindings,
+                        hardwareTrackingAvailable = action.hardwareAvailable,
+                        lastAnchorEvent = "Restored ${action.bindings.size} anchors",
+                    ),
                 )
             }
 
@@ -301,8 +553,10 @@ object WorkspaceReducer {
 
             is WorkspaceAction.DispatchSurfaceInput -> {
                 val nextSurface = SurfaceInputReducer.reduce(state.surfaceState, action.event)
+                val nextRouter = state.focusRouter.record(action.event, state.focusRouter.activeEndpoint)
                 state.copy(
                     surfaceState = nextSurface,
+                    focusRouter = nextRouter,
                     lastEvent = nextSurface.eventLog.lastOrNull() ?: state.lastEvent,
                 )
             }

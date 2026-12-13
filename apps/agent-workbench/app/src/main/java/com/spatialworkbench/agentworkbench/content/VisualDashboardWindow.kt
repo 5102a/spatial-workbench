@@ -44,6 +44,8 @@ import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSourceType
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialLayoutProfile
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialPanelScaffold
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeProvider
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
@@ -74,12 +76,8 @@ fun VisualDashboardWindow(bundle: Bundle? = null) {
     var customPackPath by remember { mutableStateOf("environments/aurora_alpine.jpg") }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(18.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
+    SpatialThemeProvider(themeId = state.effectiveUiTheme) {
+        SpatialPanelScaffold(paddingDp = 18.dp) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -457,6 +455,7 @@ fun VisualDashboardWindow(bundle: Bundle? = null) {
                     },
                 )
             }
+        }
         }
     }
 }

@@ -7,8 +7,11 @@ import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec
 import com.spatialworkbench.agentworkbench.spatialkit.MrSurfaceKind
+import com.spatialworkbench.agentworkbench.spatialkit.SceneDirectionPreset
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialLayoutProfile
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
+import com.spatialworkbench.agentworkbench.spatialkit.WingSlotModule
 import com.spatialworkbench.agentworkbench.workspace.AgentSession
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
@@ -124,6 +127,9 @@ data class WorkbenchStrings(
     val importPackButton: String,
     val leftWingTitle: String,
     val rightWingTitle: String,
+    val swapSlotButton: String,
+    val autoSkinButton: String,
+    val nextSkinButton: String,
     val initialSystemLog: String,
     val initialLastEvent: String,
 ) {
@@ -173,6 +179,56 @@ data class WorkbenchStrings(
             SpatialLayoutProfile.CINEMA_FOCUS -> "Cinema Focus"
             SpatialLayoutProfile.WIDE_TRIPTYCH -> "Wide Triptych"
             SpatialLayoutProfile.COMPACT_DESK -> "Compact Desk"
+        }
+    }
+
+    fun sceneDirectionLabel(direction: SceneDirectionPreset): String = when (language) {
+        ResolvedLanguage.ZH_CN -> when (direction) {
+            SceneDirectionPreset.SCHEME_A_ALPINE_GLASS -> "A·自然玻璃"
+            SceneDirectionPreset.SCHEME_B_MIDNIGHT_CINEMA -> "B·暗夜影院"
+            SceneDirectionPreset.SCHEME_C_WARM_ATELIER -> "C·暖调工坊"
+            SceneDirectionPreset.SCHEME_D_MR_HYBRID -> "D·MR透视"
+        }
+
+        ResolvedLanguage.EN_US -> when (direction) {
+            SceneDirectionPreset.SCHEME_A_ALPINE_GLASS -> "A · Alpine"
+            SceneDirectionPreset.SCHEME_B_MIDNIGHT_CINEMA -> "B · Cinema"
+            SceneDirectionPreset.SCHEME_C_WARM_ATELIER -> "C · Atelier"
+            SceneDirectionPreset.SCHEME_D_MR_HYBRID -> "D · MR Desk"
+        }
+    }
+
+    fun uiThemeLabel(themeId: SpatialUiThemeId): String = when (language) {
+        ResolvedLanguage.ZH_CN -> when (themeId) {
+            SpatialUiThemeId.ALPINE_GLASS -> "自然浅玻璃"
+            SpatialUiThemeId.MIDNIGHT_COCKPIT -> "暗夜烟熏"
+            SpatialUiThemeId.WARM_ATELIER -> "暖调象牙"
+            SpatialUiThemeId.MR_ADAPTIVE -> "MR 高对比"
+        }
+
+        ResolvedLanguage.EN_US -> when (themeId) {
+            SpatialUiThemeId.ALPINE_GLASS -> "Alpine Glass"
+            SpatialUiThemeId.MIDNIGHT_COCKPIT -> "Midnight Glass"
+            SpatialUiThemeId.WARM_ATELIER -> "Warm Atelier"
+            SpatialUiThemeId.MR_ADAPTIVE -> "MR Adaptive"
+        }
+    }
+
+    fun wingModuleLabel(module: WingSlotModule): String = when (language) {
+        ResolvedLanguage.ZH_CN -> when (module) {
+            WingSlotModule.AGENT_QUEUE -> "智能体队列"
+            WingSlotModule.ENVIRONMENT_CONTROLS -> "环境与布局"
+            WingSlotModule.PC_STREAM_PREVIEW -> "PC 串流"
+            WingSlotModule.CINEMA_NOW_PLAYING -> "空间影院"
+            WingSlotModule.TELEMETRY_SUMMARY -> "实时遥测"
+        }
+
+        ResolvedLanguage.EN_US -> when (module) {
+            WingSlotModule.AGENT_QUEUE -> "Agent Queue"
+            WingSlotModule.ENVIRONMENT_CONTROLS -> "Env & Layout"
+            WingSlotModule.PC_STREAM_PREVIEW -> "PC Stream"
+            WingSlotModule.CINEMA_NOW_PLAYING -> "Cinema"
+            WingSlotModule.TELEMETRY_SUMMARY -> "Telemetry"
         }
     }
 
@@ -430,6 +486,23 @@ data class WorkbenchStrings(
             event.startsWith("MR anchor saved: ") -> "已保存 MR 锚点：${event.removePrefix("MR anchor saved: ")}"
             event == "Custom layout updated" -> "已更新自定义空间布局"
             event.startsWith("360° Environment: ") -> "360° 全景环境：${event.removePrefix("360° Environment: ")}"
+            event.startsWith("Scene direction: ") -> {
+                val raw = event.removePrefix("Scene direction: ")
+                val dir = SceneDirectionPreset.entries.firstOrNull { it.name == raw }
+                "已切换空间方案：${dir?.let(::sceneDirectionLabel) ?: raw}"
+            }
+            event == "UI skin: Auto (follow environment)" -> "界面皮肤：跟随环境自动切换"
+            event.startsWith("UI skin: ") -> {
+                val raw = event.removePrefix("UI skin: ")
+                val skin = SpatialUiThemeId.entries.firstOrNull { it.name == raw }
+                "界面皮肤：${skin?.let(::uiThemeLabel) ?: raw}"
+            }
+            event.startsWith("Wing slot ") -> {
+                val modName = event.substringAfter("-> ", "")
+                val mod = WingSlotModule.entries.firstOrNull { it.name == modName }
+                val sideZh = if (event.contains("LEFT")) "左翼" else "右翼"
+                "${sideZh}槽位已切换：${mod?.let(::wingModuleLabel) ?: modName}"
+            }
             event.startsWith("Layout profile: ") -> {
                 val raw = event.removePrefix("Layout profile: ")
                 val p = SpatialLayoutProfile.entries.firstOrNull { it.name == raw }
@@ -567,6 +640,9 @@ object WorkbenchLocalizer {
         importPackButton = "导入自定义包",
         leftWingTitle = "左侧环绕翼 · AI 智能体",
         rightWingTitle = "右侧环绕翼 · 环境与面板",
+        swapSlotButton = "换槽位",
+        autoSkinButton = "皮肤随环境",
+        nextSkinButton = "切皮肤",
         initialSystemLog = "[系统] 平面工作台已就绪，支持手势、鼠标及虚拟/实体键盘输入。",
         initialLastEvent = "共享空间（平面窗口）已就绪",
     )
@@ -652,6 +728,9 @@ object WorkbenchLocalizer {
         importPackButton = "Import Pack",
         leftWingTitle = "Left Surround Wing · AI Agents",
         rightWingTitle = "Right Surround Wing · Env & Layout",
+        swapSlotButton = "Swap Slot",
+        autoSkinButton = "Auto Skin",
+        nextSkinButton = "Next Skin",
         initialSystemLog = "[System] Planar workbench ready. Supports hand gesture, mouse, and virtual/hardware keyboard.",
         initialLastEvent = "Shared Space (Planar) ready",
     )

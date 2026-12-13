@@ -7,8 +7,11 @@ import com.spatialworkbench.agentworkbench.spatialkit.CustomLayoutConfig
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackRegistry
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec
 import com.spatialworkbench.agentworkbench.spatialkit.MrAnchorCodec
+import com.spatialworkbench.agentworkbench.spatialkit.SceneDirectionPreset
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialAnchorBinding
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
+import com.spatialworkbench.agentworkbench.spatialkit.WingSlotModule
 import com.spatialworkbench.agentworkbench.workspace.WorkspacePreset
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
 
@@ -28,6 +31,10 @@ object WorkspacePrefsStore {
     private const val KEY_THEATER_DIMMING = "theater_dimming"
     private const val KEY_AUDIO_DUCKING = "audio_ducking"
     private const val KEY_MR_ANCHORS = "mr_anchors"
+    private const val KEY_UI_THEME_OVERRIDE = "ui_theme_override"
+    private const val KEY_LEFT_WING_MODULE = "left_wing_module"
+    private const val KEY_RIGHT_WING_MODULE = "right_wing_module"
+    private const val KEY_ACTIVE_DIRECTION = "active_direction"
 
     data class RestoredPrefs(
         val language: AppLanguage,
@@ -40,6 +47,10 @@ object WorkspacePrefsStore {
         val theaterDimming: Boolean,
         val audioDucking: Boolean,
         val mrAnchors: List<SpatialAnchorBinding>,
+        val uiThemeOverride: SpatialUiThemeId?,
+        val leftWingModule: WingSlotModule,
+        val rightWingModule: WingSlotModule,
+        val activeDirection: SceneDirectionPreset?,
     )
 
     fun load(context: Context): RestoredPrefs {
@@ -66,6 +77,16 @@ object WorkspacePrefsStore {
             ?: "http://10.0.2.2:8765"
         val anchorsRaw = prefs.getString(KEY_MR_ANCHORS, "").orEmpty()
         val decodedAnchors = MrAnchorCodec.decode(anchorsRaw).ifEmpty { MrAnchorCodec.defaultRoomBindings() }
+        val uiThemeOverride = prefs.getString(KEY_UI_THEME_OVERRIDE, null)
+            ?.let { name -> SpatialUiThemeId.entries.firstOrNull { it.name == name } }
+        val leftWing = prefs.getString(KEY_LEFT_WING_MODULE, null)
+            ?.let { name -> WingSlotModule.entries.firstOrNull { it.name == name } }
+            ?: WingSlotModule.AGENT_QUEUE
+        val rightWing = prefs.getString(KEY_RIGHT_WING_MODULE, null)
+            ?.let { name -> WingSlotModule.entries.firstOrNull { it.name == name } }
+            ?: WingSlotModule.ENVIRONMENT_CONTROLS
+        val activeDirection = prefs.getString(KEY_ACTIVE_DIRECTION, null)
+            ?.let { name -> SceneDirectionPreset.entries.firstOrNull { it.name == name } }
         return RestoredPrefs(
             language = lang,
             theme = theme,
@@ -77,6 +98,10 @@ object WorkspacePrefsStore {
             theaterDimming = prefs.getBoolean(KEY_THEATER_DIMMING, true),
             audioDucking = prefs.getBoolean(KEY_AUDIO_DUCKING, true),
             mrAnchors = decodedAnchors,
+            uiThemeOverride = uiThemeOverride,
+            leftWingModule = leftWing,
+            rightWingModule = rightWing,
+            activeDirection = activeDirection,
         )
     }
 
@@ -93,6 +118,10 @@ object WorkspacePrefsStore {
             .putBoolean(KEY_THEATER_DIMMING, state.cinemaState.theaterDimming)
             .putBoolean(KEY_AUDIO_DUCKING, state.cinemaState.audioDuckingEnabled)
             .putString(KEY_MR_ANCHORS, MrAnchorCodec.encode(state.mrAnchors.bindings))
+            .putString(KEY_UI_THEME_OVERRIDE, state.uiThemeOverride?.name)
+            .putString(KEY_LEFT_WING_MODULE, state.leftWingModule.name)
+            .putString(KEY_RIGHT_WING_MODULE, state.rightWingModule.name)
+            .putString(KEY_ACTIVE_DIRECTION, state.activeDirection?.name)
             .apply()
     }
 }

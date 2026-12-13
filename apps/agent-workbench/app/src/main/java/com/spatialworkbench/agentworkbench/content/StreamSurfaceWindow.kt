@@ -62,6 +62,8 @@ import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.input.RemoteInputEvent
 import com.spatialworkbench.agentworkbench.platform.CompanionBridgeClient
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialPanelScaffold
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeProvider
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerForm
@@ -114,12 +116,8 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
+    SpatialThemeProvider(themeId = state.effectiveUiTheme) {
+        SpatialPanelScaffold(paddingDp = 20.dp) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -435,6 +433,7 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
             ) {
                 Text("Ctrl+C")
             }
+        }
         }
     }
 }

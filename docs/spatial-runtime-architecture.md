@@ -1,0 +1,41 @@
+# Universal Spatial Runtime Architecture (L1–L5)
+
+本文档定义 Spatial Workbench 面向 PICO OS 6（及后续空间计算平台）的 **5 层通用渲染、主题与布局解耦架构**，确保切换 360° 全景环境、MR 透视、UI 玻璃皮肤、3D 实体道具或空间布局时，底层业务能力（AI Agent 总线、PC 串流、空间影院、可视化面板、多端输入桥、DevTools）零中断且无需重复开发。
+
+## 1. 分层边界
+
+```mermaid
+flowchart TB
+    L5["L5 · 业务能力模块层 (apps/agent-workbench 等)<br/>AI Agent / PC Stream / Cinema / Dashboard / WebView / DevTools"]
+    L4["L4 · 通用空间 UI 设计系统 (SpatialUiKit + Design Tokens)<br/>Vibrant 浅/暗/暖/MR 四套皮肤 · 32dp 圆角壳 · 外挂 Augment 胶囊栏"]
+    L3["L3 · 空间槽位与布局编排层 (SpatialLayoutEngine + WingSlotModule)<br/>弧形环绕 / 影院主位 / 宽屏三联 / 紧凑桌面 · 槽位动态绑定"]
+    L2["L2 · 通用 3D 场景运行时 (SpatialSceneRuntime)<br/>360° SkySphere + IBL · OpenUSD (.usdz/.usda) 道具槽 · 暗场与状态光效"]
+    L1["L1 · 纯 Kotlin 空间契约内核 (packages/spatial-core)<br/>ScenePack Manifest · ThemeTokens · SlotBinding · State Reducer · i18n"]
+
+    L5 --> L4
+    L5 --> L3
+    L4 --> L1
+    L3 --> L1
+    L2 --> L1
+```
+
+## 2. 核心解耦协议（L1）
+
+1. **Scene Pack 清单（`EnvironmentPackSpec`）**：
+   - 将视觉环境收敛为纯数据描述：`sourceType`（`ASSET_PANORAMA` / `FILE_PANORAMA` / `PASSTHROUGH`）、`panoramaPath`、`iblIntensity`、`theaterDimIblIntensity`、默认 `uiThemeId`、默认 `defaultLayoutProfile` 以及前景 OpenUSD 3D 道具槽（`foregroundPropAsset` / `foregroundPropScale`）。
+   - 新增一套 360° 环境或 3D 工作室，只需提供资产文件与清单项，不改动场景渲染代码。
+2. **空间 UI 设计 Token（`SpatialUiThemeId` + `SpatialSurfaceTokens`）**：
+   - 预置 4 套对齐 PICO OS 6 舒适度规范的玻璃皮肤：`ALPINE_GLASS`（自然浅透）、`MIDNIGHT_COCKPIT`（暗夜低眩光）、`WARM_ATELIER`（暖调象牙）、`MR_ADAPTIVE`（MR 透视高对比）。
+   - 支持跟随 Scene Pack 自动联动，也支持用户独立锁定任意皮肤；所有窗口共享同一套 Token，可直接与 OpenDesign 等设计工具双向对齐。
+3. **动态槽位编排（`SpatialLayoutProfile` + `WingSlotModule`）**：
+   - 将 3D 空间位姿与具体业务内容解耦。左右环绕翼（`LEFT_WING` / `RIGHT_WING`）可动态绑定到 `AGENT_QUEUE`、`ENVIRONMENT_CONTROLS`、`PC_STREAM_PREVIEW`、`CINEMA_NOW_PLAYING` 或 `TELEMETRY_SUMMARY`。
+   - 一键切换 **方案 A / B / C / D**（`ApplySceneDirection`）只更新空间呈现配置，不中断进行中的 Agent 会话、PC 串流连接或影院播放进度。
+
+## 3. 资产规范与复用约定（L2 + 资产管线）
+
+- **360° 全景图**：`2:1` Equirectangular（推荐 `2048×1024` 或 `4096×2048`），地平线严格位于垂直中线（50%），左右边缘无缝拼接；SkySphere 在 PICO Spatial SDK 6.3 上配合 `EulerAngles(90f, 0f, 0f)` 与 `MaterialCullingMode.FRONT` 渲染，并生成 IBL 供 3D 物体反射。
+- **前景 3D 实体道具**：统一采用 OpenUSD `.usdz` / `.usda`（`UsdPreviewSurface` PBR 材质），使用真实米制尺寸与合理面数以保障多窗 90Hz 渲染。可由 `tools/build_spatial_assets.py` 或 PICO Spatial Editor (`pico-cli editor pack`) 生成与打包。
+- **验证分层**：
+  - 确定性契约（L1）：`packages/spatial-core` JVM 单测覆盖红绿正反例与编解码不变量；
+  - 空间呈现（L2–L4）：PICO Emulator 6.3.1 `--spatial` 多主题实机截图验收；
+  - 物理硬件体感（MR 透视融合、真机 90Hz 与双目舒适度）：明确单列待 Pico Space Pro 真机复核。

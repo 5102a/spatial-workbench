@@ -13,9 +13,14 @@ import com.spatialworkbench.agentworkbench.spatialkit.CustomLayoutConfig
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackRegistry
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec
 import com.spatialworkbench.agentworkbench.spatialkit.MrAnchorCodec
+import com.spatialworkbench.agentworkbench.spatialkit.SceneDirectionPreset
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialAnchorBinding
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignSystemRegistry
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialLayoutProfile
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
+import com.spatialworkbench.agentworkbench.spatialkit.WingSlotModule
+import com.spatialworkbench.agentworkbench.spatialkit.WingSlotSide
 import java.util.Locale
 
 object WorkspaceContainerId {
@@ -173,6 +178,10 @@ data class WorkspaceState(
     val environmentPacks: List<EnvironmentPackSpec> = EnvironmentPackRegistry.builtInPacks,
     val activeEnvironmentPackId: String = EnvironmentPackRegistry.ID_AURORA_ALPINE,
     val customLayout: CustomLayoutConfig = CustomLayoutConfig(),
+    val uiThemeOverride: SpatialUiThemeId? = null,
+    val leftWingModule: WingSlotModule = WingSlotModule.AGENT_QUEUE,
+    val rightWingModule: WingSlotModule = WingSlotModule.ENVIRONMENT_CONTROLS,
+    val activeDirection: SceneDirectionPreset? = SceneDirectionPreset.SCHEME_A_ALPINE_GLASS,
     val language: AppLanguage = AppLanguage.SYSTEM,
     val activePreset: WorkspacePreset? = null,
     val cinemaState: CinemaPlaybackState = CinemaPlaybackState(),
@@ -205,6 +214,14 @@ data class WorkspaceState(
 
     val activeEnvironmentPack: EnvironmentPackSpec
         get() = EnvironmentPackRegistry.findById(activeEnvironmentPackId, environmentPacks)
+
+    val effectiveUiTheme: SpatialUiThemeId
+        get() = SpatialDesignSystemRegistry.resolveTheme(
+            override = uiThemeOverride,
+            pack = activeEnvironmentPack,
+            stageMode = activeStageMode,
+            theaterDimActive = cinemaState.theaterDimming && cinemaState.isPlaying && activeStageMode == StageImmersionMode.FULL,
+        )
 
     companion object {
         fun initial(): WorkspaceState {
@@ -258,6 +275,11 @@ sealed interface WorkspaceAction {
     data class SelectLayoutProfile(val profile: SpatialLayoutProfile) : WorkspaceAction
     data object CycleLayoutProfile : WorkspaceAction
     data class UpdateCustomLayout(val transform: (CustomLayoutConfig) -> CustomLayoutConfig) : WorkspaceAction
+    data class SetUiThemeOverride(val themeId: SpatialUiThemeId?) : WorkspaceAction
+    data object CycleUiTheme : WorkspaceAction
+    data class BindWingSlot(val side: WingSlotSide, val module: WingSlotModule) : WorkspaceAction
+    data class CycleWingSlot(val side: WingSlotSide) : WorkspaceAction
+    data class ApplySceneDirection(val direction: SceneDirectionPreset) : WorkspaceAction
     data class SetLanguage(val language: AppLanguage) : WorkspaceAction
     data class CycleLanguage(val systemLanguage: String = Locale.getDefault().language) : WorkspaceAction
     data class ApplyPreset(val preset: WorkspacePreset) : WorkspaceAction
@@ -460,6 +482,87 @@ object WorkspaceReducer {
                 state.copy(
                     customLayout = nextLayout,
                     lastEvent = "Custom layout updated",
+                )
+            }
+
+            is WorkspaceAction.SetUiThemeOverride -> {
+                state.copy(
+                    uiThemeOverride = action.themeId,
+                    lastEvent = if (action.themeId == null) {
+                        "UI skin: Auto (follow environment)"
+                    } else {
+                        "UI skin: ${action.themeId.name}"
+                    },
+                )
+            }
+
+            WorkspaceAction.CycleUiTheme -> {
+                val next = SpatialDesignSystemRegistry.nextTheme(state.effectiveUiTheme)
+                state.copy(
+                    uiThemeOverride = next,
+                    lastEvent = "UI skin: ${next.name}",
+                )
+            }
+
+            is WorkspaceAction.BindWingSlot -> {
+                when (action.side) {
+                    WingSlotSide.LEFT -> state.copy(
+                        leftWingModule = action.module,
+                        lastEvent = "Wing slot LEFT -> ${action.module.name}",
+                    )
+
+                    WingSlotSide.RIGHT -> state.copy(
+                        rightWingModule = action.module,
+                        lastEvent = "Wing slot RIGHT -> ${action.module.name}",
+                    )
+                }
+            }
+
+            is WorkspaceAction.CycleWingSlot -> {
+                when (action.side) {
+                    WingSlotSide.LEFT -> {
+                        val next = state.leftWingModule.next()
+                        state.copy(
+                            leftWingModule = next,
+                            lastEvent = "Wing slot LEFT -> ${next.name}",
+                        )
+                    }
+
+                    WingSlotSide.RIGHT -> {
+                        val next = state.rightWingModule.next()
+                        state.copy(
+                            rightWingModule = next,
+                            lastEvent = "Wing slot RIGHT -> ${next.name}",
+                        )
+                    }
+                }
+            }
+
+            is WorkspaceAction.ApplySceneDirection -> {
+                val dir = action.direction
+                val mappedBackdrop = when (dir) {
+                    SceneDirectionPreset.SCHEME_A_ALPINE_GLASS -> SpatialBackdropTheme.STUDIO_TWILIGHT
+                    SceneDirectionPreset.SCHEME_B_MIDNIGHT_CINEMA -> SpatialBackdropTheme.CINEMA_DARK
+                    SceneDirectionPreset.SCHEME_C_WARM_ATELIER -> SpatialBackdropTheme.WARM_ATELIER
+                    SceneDirectionPreset.SCHEME_D_MR_HYBRID -> SpatialBackdropTheme.MR_PASSTHROUGH
+                }
+                state.copy(
+                    activeDirection = dir,
+                    activeStageMode = dir.stageMode,
+                    backdropTheme = mappedBackdrop,
+                    activeEnvironmentPackId = dir.environmentPackId,
+                    uiThemeOverride = null,
+                    leftWingModule = dir.leftWingModule,
+                    rightWingModule = dir.rightWingModule,
+                    customLayout = state.customLayout.copy(
+                        profile = dir.layoutProfile,
+                        spreadDeltaMeters = 0f,
+                        distanceDeltaMeters = 0f,
+                        elevationDeltaMeters = 0f,
+                        surroundWingsVisible = true,
+                    ),
+                    cinemaState = state.cinemaState.copy(theaterDimming = dir.theaterDimming),
+                    lastEvent = "Scene direction: ${dir.name}",
                 )
             }
 

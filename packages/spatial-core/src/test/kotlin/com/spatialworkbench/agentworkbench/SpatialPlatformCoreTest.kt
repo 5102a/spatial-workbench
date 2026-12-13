@@ -15,12 +15,17 @@ import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackRegistry
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSourceType
 import com.spatialworkbench.agentworkbench.spatialkit.MrAnchorCodec
 import com.spatialworkbench.agentworkbench.spatialkit.MrSurfaceKind
+import com.spatialworkbench.agentworkbench.spatialkit.SceneDirectionPreset
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialAnchorBinding
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignSystemRegistry
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialLayoutEngine
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialLayoutProfile
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSceneLayout
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialVec3
+import com.spatialworkbench.agentworkbench.spatialkit.WingSlotModule
+import com.spatialworkbench.agentworkbench.spatialkit.WingSlotSide
 import com.spatialworkbench.agentworkbench.workspace.AgentSession
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.CinemaAspectRatio
@@ -186,5 +191,83 @@ class SpatialPlatformCoreTest {
         val decoded = CustomLayoutCodec.decode(encoded)
         assertEquals(wide.clamped(), decoded)
         assertEquals(null, CustomLayoutCodec.decode("corrupt"))
+    }
+
+    @Test
+    fun sceneDirectionSwitchingDecouplesPresentationFromActiveBusinessSessions() {
+        val connected = WorkspaceReducer.reduce(
+            WorkspaceState.initial(),
+            WorkspaceAction.UpdateCompanionState(
+                CompanionConnectionState(connected = true, hostSummary = "Win11 Host", framesReceived = 42),
+            ),
+        )
+        val withPrompt = WorkspaceReducer.reduce(
+            WorkspaceReducer.reduce(connected, WorkspaceAction.UpdatePromptDraft("deploy")),
+            WorkspaceAction.SubmitPrompt(),
+        )
+
+        val schemeB = WorkspaceReducer.reduce(
+            withPrompt,
+            WorkspaceAction.ApplySceneDirection(SceneDirectionPreset.SCHEME_B_MIDNIGHT_CINEMA),
+        )
+        assertEquals(SceneDirectionPreset.SCHEME_B_MIDNIGHT_CINEMA, schemeB.activeDirection)
+        assertEquals(EnvironmentPackRegistry.ID_DEEP_NEBULA_CINEMA, schemeB.activeEnvironmentPackId)
+        assertEquals(StageImmersionMode.FULL, schemeB.activeStageMode)
+        assertEquals(SpatialLayoutProfile.CINEMA_FOCUS, schemeB.customLayout.profile)
+        assertEquals(SpatialUiThemeId.MIDNIGHT_COCKPIT, schemeB.effectiveUiTheme)
+        assertEquals(WingSlotModule.PC_STREAM_PREVIEW, schemeB.leftWingModule)
+        assertEquals(WingSlotModule.TELEMETRY_SUMMARY, schemeB.rightWingModule)
+        // Business session state remains intact across scene/layout/skin switches
+        assertTrue(schemeB.companionState.connected)
+        assertEquals(42, schemeB.companionState.framesReceived)
+        assertTrue(schemeB.conversationLog.last().contains("deploy"))
+
+        val schemeC = WorkspaceReducer.reduce(
+            schemeB,
+            WorkspaceAction.ApplySceneDirection(SceneDirectionPreset.SCHEME_C_WARM_ATELIER),
+        )
+        assertEquals(SpatialUiThemeId.WARM_ATELIER, schemeC.effectiveUiTheme)
+        assertEquals("props/atelier_desk.usdz", schemeC.activeEnvironmentPack.foregroundPropAsset)
+
+        val schemeD = WorkspaceReducer.reduce(
+            schemeC,
+            WorkspaceAction.ApplySceneDirection(SceneDirectionPreset.SCHEME_D_MR_HYBRID),
+        )
+        assertEquals(StageImmersionMode.MIXED, schemeD.activeStageMode)
+        assertEquals(SpatialUiThemeId.MR_ADAPTIVE, schemeD.effectiveUiTheme)
+        assertEquals("props/mr_desk_badge.usdz", schemeD.activeEnvironmentPack.foregroundPropAsset)
+    }
+
+    @Test
+    fun uiThemeOverrideAndWingSlotRebindingWorkIndependentlyOfEnvironmentPack() {
+        val initial = WorkspaceState.initial()
+        val lockedWarm = WorkspaceReducer.reduce(
+            initial,
+            WorkspaceAction.SetUiThemeOverride(SpatialUiThemeId.WARM_ATELIER),
+        )
+        assertEquals(SpatialUiThemeId.WARM_ATELIER, lockedWarm.effectiveUiTheme)
+
+        val cycledSkin = WorkspaceReducer.reduce(lockedWarm, WorkspaceAction.CycleUiTheme)
+        assertEquals(SpatialUiThemeId.MR_ADAPTIVE, cycledSkin.effectiveUiTheme)
+
+        val autoFollow = WorkspaceReducer.reduce(cycledSkin, WorkspaceAction.SetUiThemeOverride(null))
+        assertEquals(SpatialUiThemeId.ALPINE_GLASS, autoFollow.effectiveUiTheme)
+
+        val boundLeft = WorkspaceReducer.reduce(
+            autoFollow,
+            WorkspaceAction.BindWingSlot(WingSlotSide.LEFT, WingSlotModule.CINEMA_NOW_PLAYING),
+        )
+        assertEquals(WingSlotModule.CINEMA_NOW_PLAYING, boundLeft.leftWingModule)
+
+        val cycledRight = WorkspaceReducer.reduce(boundLeft, WorkspaceAction.CycleWingSlot(WingSlotSide.RIGHT))
+        assertEquals(WingSlotModule.PC_STREAM_PREVIEW, cycledRight.rightWingModule)
+
+        // Verify all 4 design token sets adhere to PICO OS 6 32dp corner radius and 56dp multi-window gap
+        SpatialUiThemeId.entries.forEach { themeId ->
+            val tokens = SpatialDesignSystemRegistry.tokensFor(themeId)
+            assertEquals(32, tokens.windowCornerRadiusDp)
+            assertEquals(56, tokens.multiWindowGapDp)
+            assertTrue(tokens.panelFill.a in 0.70f..0.95f)
+        }
     }
 }

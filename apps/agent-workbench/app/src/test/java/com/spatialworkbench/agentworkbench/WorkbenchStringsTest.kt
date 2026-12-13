@@ -7,7 +7,11 @@ import com.spatialworkbench.agentworkbench.input.InputSourceModality
 import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
+import com.spatialworkbench.agentworkbench.spatialkit.SceneDirectionPreset
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
+import com.spatialworkbench.agentworkbench.spatialkit.WingSlotModule
+import com.spatialworkbench.agentworkbench.spatialkit.WingSlotSide
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
@@ -146,5 +150,36 @@ class WorkbenchStringsTest {
         )
         assertTrue(zh.localizeLastEvent(approved.lastEvent).contains("开发助手"))
         assertTrue(zh.localizeLogEntry(approved.conversationLog.last()).contains("开发助手"))
+    }
+
+    @Test
+    fun sceneDirectionSkinsAndWingSlotsHaveDistinctBilingualLabels() {
+        val zh = WorkbenchLocalizer.zhCn
+        val en = WorkbenchLocalizer.enUs
+
+        SceneDirectionPreset.entries.forEach { dir ->
+            assertTrue(zh.sceneDirectionLabel(dir).isNotBlank())
+            assertTrue(en.sceneDirectionLabel(dir).isNotBlank())
+            assertNotEquals(zh.sceneDirectionLabel(dir), en.sceneDirectionLabel(dir))
+        }
+        SpatialUiThemeId.entries.forEach { skin ->
+            assertNotEquals(zh.uiThemeLabel(skin), en.uiThemeLabel(skin))
+        }
+        WingSlotModule.entries.forEach { mod ->
+            assertNotEquals(zh.wingModuleLabel(mod), en.wingModuleLabel(mod))
+        }
+
+        val switched = WorkspaceReducer.reduce(
+            WorkspaceState.initial(),
+            WorkspaceAction.ApplySceneDirection(SceneDirectionPreset.SCHEME_C_WARM_ATELIER),
+        )
+        assertTrue(zh.localizeLastEvent(switched.lastEvent).contains("暖调工坊"))
+
+        val swapped = WorkspaceReducer.reduce(
+            switched,
+            WorkspaceAction.BindWingSlot(WingSlotSide.LEFT, WingSlotModule.TELEMETRY_SUMMARY),
+        )
+        assertTrue(zh.localizeLastEvent(swapped.lastEvent).contains("左翼"))
+        assertTrue(zh.localizeLastEvent(swapped.lastEvent).contains("实时遥测"))
     }
 }

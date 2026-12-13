@@ -7,36 +7,12 @@
 ## 宿主机伴侣与实时 Agent 总线
 
 - [companion_host](companion_host/README.zh-CN.md) — 本地 PC 伴侣服务，提供实时 JPEG 画面串流、归一化输入事件接收与实时 Agent 总线联调。
-- `generate_panoramas.py` — 可复现的 Pillow 生成脚本，用于在 `apps/agent-workbench/app/src/main/assets/environments/` 生成 4 套 `2048×1024` 360° 等距柱状全景环境贴图（`python tools/generate_panoramas.py`）。
+- `generate_panoramas.py` — 离线兜底的程序化 Pillow 脚本，用于生成 `2048×1024` 合成 360° 全景天空球（`python tools/generate_panoramas.py`）。
+- `build_spatial_assets.py` — 纯 Python 标准库 OpenUSD `.usdz` 前景道具生成器（`status_pedestal.usdz`、`atelier_desk.usdz`、`mr_desk_badge.usdz`），并支持用 Pillow 将 360° 全景图标准化为 `2048×1024` 与左右 ±180° 无缝羽化拼接（`python tools/build_spatial_assets.py`）。
 
-## 离线复现内置演示媒体
+## 离线复现内置 OpenUSD 道具与演示媒体
 
-应用内置四张 2048×1024 全景图，以及一段带 220 Hz 测试音的 640×360 六秒视频。仅复验时需要 Python 3.12.10、Pillow 12.3.0（libjpeg-turbo 3.1.4.1）和 PATH 中的 FFmpeg 9.0 full build（libx264 core 165 r3223）。在仓库根目录运行下列 Python 代码。脚本在自动清理的临时目录生成文件，逐字节比对后应显示五行 OK。若有差异，请先核对编码器版本，保留原始资源。
-
-```python
-from pathlib import Path
-from tempfile import TemporaryDirectory
-import runpy
-import subprocess
-
-media = Path("apps/agent-workbench/app/src/main")
-with TemporaryDirectory() as tmp:
-    files = runpy.run_path("tools/generate_panoramas.py")["generate_all"](Path(tmp))
-    clip = Path(tmp) / "demo_cinema.mp4"
-    options = (
-        "-nostdin -v error -f lavfi -i testsrc2=size=640x360:rate=24:duration=6 "
-        "-f lavfi -i sine=frequency=220:sample_rate=44100:duration=6 "
-        "-c:v libx264 -profile:v baseline -level 3.0 -crf 28 -threads:v 11 "
-        "-pix_fmt yuv420p -c:a aac -b:a 64k -movflags +faststart"
-    )
-    subprocess.run(["ffmpeg", *options.split(), clip], check=True, timeout=30,
-                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    for generated in [*files, clip]:
-        folder = "res/raw" if generated == clip else "assets/environments"
-        if generated.read_bytes() != (media / folder / generated.name).read_bytes():
-            raise SystemExit(f"Mismatch: {generated.name}")
-        print("OK", generated.name)
-```
+运行 `python tools/build_spatial_assets.py --props-dir <临时目录>` 仅靠 Python 3.12+ 标准库即可逐字节复现 3 个 OpenUSD `.usdz` 前景道具。`apps/agent-workbench/app/src/main/assets/environments/` 下的 4 套高画质 `2048×1024` 360° 全景环境图由定制生成的等距全景经 `build_spatial_assets.py` 标准化与无缝接缝处理产出（`generate_panoramas.py` 保留作程序化离线兜底）。6 秒 `640×360` H.264 演示片（`demo_cinema.mp4`）可由 FFmpeg（`libx264` baseline + 220 Hz 测试音）复现。
 
 ## 离线检查
 

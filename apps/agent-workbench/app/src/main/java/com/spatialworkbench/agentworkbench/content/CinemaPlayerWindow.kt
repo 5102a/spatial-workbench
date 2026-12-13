@@ -40,6 +40,8 @@ import com.spatialworkbench.agentworkbench.i18n.WorkbenchLocalizer
 import com.spatialworkbench.agentworkbench.input.InputTargetEndpoint
 import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialPanelScaffold
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeProvider
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
 import com.spatialworkbench.agentworkbench.workspace.CinemaAspectRatio
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
@@ -149,12 +151,8 @@ fun CinemaPlayerWindow() {
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(18.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
+    SpatialThemeProvider(themeId = state.effectiveUiTheme) {
+        SpatialPanelScaffold(paddingDp = 18.dp) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -338,6 +336,7 @@ fun CinemaPlayerWindow() {
             ) {
                 Text(strings.loadUrlButton)
             }
+        }
         }
     }
 }

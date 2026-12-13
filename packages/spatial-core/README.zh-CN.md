@@ -8,7 +8,7 @@
 
 - `com.spatialworkbench.agentworkbench.workspace.*`：`WorkspaceState`、`WorkspaceAction`、`WorkspaceReducer`、`SurfaceModuleKind`、`WorkspacePreset`、`CinemaPlaybackState`、`CompanionConnectionState`、`DevToolsTelemetry`、`MrAnchorState`。
 - `com.spatialworkbench.agentworkbench.input.*`：`NormalizedPoint`、`RemoteInputEvent`、`RemoteInputProtocol`（`formatWireLine`、`toJson`）、`InputFocusRouterState`、`SurfaceInputReducer`。
-- `com.spatialworkbench.agentworkbench.spatialkit.*`：`SpatialBackdropTheme`、`AppRuntimeSummary`、`SpatialScenePalette`、`SpatialSceneLayout`、`SpatialAnchorBinding`、`MrAnchorCodec`、`EnvironmentPackSpec`、`EnvironmentPackRegistry`、`SpatialLayoutProfile`、`CustomLayoutConfig`、`SpatialLayoutEngine`、`CustomLayoutCodec`。
+- `com.spatialworkbench.agentworkbench.spatialkit.*`：`SpatialBackdropTheme`、`AppRuntimeSummary`、`SpatialScenePalette`、`SpatialSceneLayout`、`SpatialAnchorBinding`、`MrAnchorCodec`、`EnvironmentPackSpec`、`EnvironmentPackRegistry`、`SpatialLayoutProfile`、`CustomLayoutConfig`、`SpatialLayoutEngine`、`CustomLayoutCodec`、`SpatialUiThemeId`、`SceneDirectionPreset`、`WingSlotSide`、`WingSlotModule`、`SpatialSurfaceTokens`、`SpatialDesignSystemRegistry`。
 - `com.spatialworkbench.agentworkbench.i18n.*`：`AppLanguage`、`WorkbenchStrings`、`WorkbenchLocalizer`。
 
 ## 依赖与运行时

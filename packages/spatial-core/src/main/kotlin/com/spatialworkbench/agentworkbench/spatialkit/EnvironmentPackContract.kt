@@ -26,6 +26,11 @@ data class EnvironmentPackSpec(
     val panoramaPath: String,
     val iblIntensity: Float = 5.5f,
     val isCustom: Boolean = false,
+    val uiThemeId: SpatialUiThemeId = SpatialUiThemeId.ALPINE_GLASS,
+    val defaultLayoutProfile: SpatialLayoutProfile = SpatialLayoutProfile.CURVED_SURROUND,
+    val foregroundPropAsset: String = "props/status_pedestal.usdz",
+    val foregroundPropScale: Float = 0.52f,
+    val theaterDimIblIntensity: Float = 1.6f,
 )
 
 object EnvironmentPackRegistry {
@@ -40,39 +45,59 @@ object EnvironmentPackRegistry {
     val builtInPacks: List<EnvironmentPackSpec> = listOf(
         EnvironmentPackSpec(
             id = ID_AURORA_ALPINE,
-            nameEn = "Aurora Alpine 360°",
-            nameZh = "极光雪山 360°",
+            nameEn = "Alpine Glass Pavilion 360°",
+            nameZh = "极光雪山玻璃舱 360°",
             category = EnvironmentCategory.NATURE,
             sourceType = EnvironmentPackSourceType.ASSET_PANORAMA,
             panoramaPath = "environments/aurora_alpine.jpg",
             iblIntensity = 5.8f,
+            uiThemeId = SpatialUiThemeId.ALPINE_GLASS,
+            defaultLayoutProfile = SpatialLayoutProfile.CURVED_SURROUND,
+            foregroundPropAsset = "props/status_pedestal.usdz",
+            foregroundPropScale = 0.48f,
+            theaterDimIblIntensity = 1.8f,
         ),
         EnvironmentPackSpec(
             id = ID_CYBER_METROPOLIS,
-            nameEn = "Cyber Metropolis 360°",
-            nameZh = "赛博霓虹城 360°",
+            nameEn = "Cyber Observatory 360°",
+            nameZh = "赛博观测台 360°",
             category = EnvironmentCategory.SCI_FI,
             sourceType = EnvironmentPackSourceType.ASSET_PANORAMA,
             panoramaPath = "environments/cyber_metropolis.jpg",
             iblIntensity = 5.4f,
+            uiThemeId = SpatialUiThemeId.MIDNIGHT_COCKPIT,
+            defaultLayoutProfile = SpatialLayoutProfile.WIDE_TRIPTYCH,
+            foregroundPropAsset = "props/status_pedestal.usdz",
+            foregroundPropScale = 0.52f,
+            theaterDimIblIntensity = 1.5f,
         ),
         EnvironmentPackSpec(
             id = ID_SUNSET_ATELIER,
-            nameEn = "Sunset Atelier 360°",
-            nameZh = "日落云海工坊 360°",
+            nameEn = "Warm Sunset Atelier 360°",
+            nameZh = "暖调日落工坊 360°",
             category = EnvironmentCategory.STUDIO,
             sourceType = EnvironmentPackSourceType.ASSET_PANORAMA,
             panoramaPath = "environments/sunset_atelier.jpg",
             iblIntensity = 6.2f,
+            uiThemeId = SpatialUiThemeId.WARM_ATELIER,
+            defaultLayoutProfile = SpatialLayoutProfile.WIDE_TRIPTYCH,
+            foregroundPropAsset = "props/atelier_desk.usdz",
+            foregroundPropScale = 0.85f,
+            theaterDimIblIntensity = 1.9f,
         ),
         EnvironmentPackSpec(
             id = ID_DEEP_NEBULA_CINEMA,
-            nameEn = "Deep Nebula Cinema 360°",
-            nameZh = "深空影院穹顶 360°",
+            nameEn = "Midnight Ocean Cinema 360°",
+            nameZh = "暗夜海天影院 360°",
             category = EnvironmentCategory.CINEMA,
             sourceType = EnvironmentPackSourceType.ASSET_PANORAMA,
             panoramaPath = "environments/deep_nebula_cinema.jpg",
             iblIntensity = 3.2f,
+            uiThemeId = SpatialUiThemeId.MIDNIGHT_COCKPIT,
+            defaultLayoutProfile = SpatialLayoutProfile.CINEMA_FOCUS,
+            foregroundPropAsset = "props/status_pedestal.usdz",
+            foregroundPropScale = 0.50f,
+            theaterDimIblIntensity = 1.2f,
         ),
         EnvironmentPackSpec(
             id = ID_MR_PASSTHROUGH,
@@ -82,6 +107,11 @@ object EnvironmentPackRegistry {
             sourceType = EnvironmentPackSourceType.PASSTHROUGH,
             panoramaPath = "",
             iblIntensity = 0f,
+            uiThemeId = SpatialUiThemeId.MR_ADAPTIVE,
+            defaultLayoutProfile = SpatialLayoutProfile.COMPACT_DESK,
+            foregroundPropAsset = "props/mr_desk_badge.usdz",
+            foregroundPropScale = 0.36f,
+            theaterDimIblIntensity = 0f,
         ),
     )
 
@@ -212,6 +242,7 @@ data class SurroundLayoutResult(
     val leftBeacon: SpatialVec3,
     val rightBeacon: SpatialVec3,
     val totem: SpatialVec3,
+    val foregroundProp: SpatialVec3 = SpatialVec3(0f, 0.78f, -1.36f),
 )
 
 object SpatialLayoutEngine {
@@ -230,12 +261,13 @@ object SpatialLayoutEngine {
                 yawDegrees = -yaw,
             ),
             topBanner = SpatialPanelPose(
-                position = SpatialVec3(0f, elev + 0.92f, -dist - 0.08f),
+                position = SpatialVec3(0f, elev + 1.18f, -dist - 0.14f),
                 yawDegrees = 0f,
             ),
-            leftBeacon = SpatialVec3(-(spread + 0.34f), elev + 0.62f, -dist - 0.14f),
-            rightBeacon = SpatialVec3(spread + 0.34f, elev + 0.62f, -dist - 0.14f),
+            leftBeacon = SpatialVec3(-(spread + 0.36f), elev + 0.72f, -dist - 0.16f),
+            rightBeacon = SpatialVec3(spread + 0.36f, elev + 0.72f, -dist - 0.16f),
             totem = SpatialVec3(-spread * 0.86f, elev - 0.56f, -dist + 0.28f),
+            foregroundProp = SpatialVec3(0f, elev - 0.58f, -dist + 0.32f),
         )
     }
 }

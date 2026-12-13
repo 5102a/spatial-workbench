@@ -9,6 +9,7 @@ import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.input.RemoteInputEvent
 import com.spatialworkbench.agentworkbench.input.SurfaceInputReducer
 import com.spatialworkbench.agentworkbench.input.SurfaceLoopbackState
+import com.spatialworkbench.agentworkbench.spatialkit.CenterDeckModule
 import com.spatialworkbench.agentworkbench.spatialkit.CustomLayoutConfig
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackRegistry
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec
@@ -21,6 +22,7 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialLayoutProfile
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
 import com.spatialworkbench.agentworkbench.spatialkit.WingSlotModule
 import com.spatialworkbench.agentworkbench.spatialkit.WingSlotSide
+import com.spatialworkbench.agentworkbench.spatialkit.WorkspaceWindowTopology
 import java.util.Locale
 
 object WorkspaceContainerId {
@@ -28,9 +30,12 @@ object WorkspaceContainerId {
     const val AUX_LOG_PLANAR = "workbench_aux_log_planar"
     const val ASSET_PREVIEW_VOLUMETRIC = "workbench_asset_volumetric"
     const val IMMERSIVE_STAGE = "workbench_immersive_stage"
+    const val MR_MIXED_STAGE = "workbench_mr_mixed_stage"
     const val CINEMA_PLAYER_PLANAR = "workbench_cinema_planar"
     const val VISUAL_DASHBOARD_PLANAR = "workbench_dashboard_planar"
     const val DEVTOOLS_CONSOLE_PLANAR = "workbench_devtools_planar"
+    const val LEFT_WING_WINDOW = "workbench_left_wing_planar"
+    const val RIGHT_WING_WINDOW = "workbench_right_wing_planar"
 }
 
 enum class WorkspaceContainerForm {
@@ -50,6 +55,16 @@ enum class AgentSessionStatus {
     RUNNING,
     AWAITING_APPROVAL,
     COMPLETED,
+}
+
+enum class StreamControlMode {
+    EYE_GAZE_PINCH,
+    HAND_LASER_PRECISION;
+
+    fun toggle(): StreamControlMode = when (this) {
+        EYE_GAZE_PINCH -> HAND_LASER_PRECISION
+        HAND_LASER_PRECISION -> EYE_GAZE_PINCH
+    }
 }
 
 /**
@@ -178,9 +193,21 @@ data class WorkspaceState(
     val environmentPacks: List<EnvironmentPackSpec> = EnvironmentPackRegistry.builtInPacks,
     val activeEnvironmentPackId: String = EnvironmentPackRegistry.ID_AURORA_ALPINE,
     val customLayout: CustomLayoutConfig = CustomLayoutConfig(),
+    val activeWindowTopology: WorkspaceWindowTopology = WorkspaceWindowTopology.SOLO_COCKPIT,
+    val centerDeckModule: CenterDeckModule = CenterDeckModule.AGENT_WORKBENCH,
+    val expandedTopDeck: Boolean = false,
+    val wingCurveDegreesOverride: Float? = null,
+    val wingWidthDpOverride: Int? = null,
+    val streamMouseModeEnabled: Boolean = true,
+    val eyeGazeCursorEnabled: Boolean = true,
+    val streamControlMode: StreamControlMode = StreamControlMode.EYE_GAZE_PINCH,
+    val longPinchRightClickEnabled: Boolean = true,
+    val hybridOverlayMode: Boolean = false,
     val uiThemeOverride: SpatialUiThemeId? = null,
     val leftWingModule: WingSlotModule = WingSlotModule.AGENT_QUEUE,
     val rightWingModule: WingSlotModule = WingSlotModule.ENVIRONMENT_CONTROLS,
+    val leftWingVisible: Boolean = true,
+    val rightWingVisible: Boolean = true,
     val activeDirection: SceneDirectionPreset? = SceneDirectionPreset.SCHEME_A_ALPINE_GLASS,
     val language: AppLanguage = AppLanguage.SYSTEM,
     val activePreset: WorkspacePreset? = null,
@@ -214,6 +241,12 @@ data class WorkspaceState(
 
     val activeEnvironmentPack: EnvironmentPackSpec
         get() = EnvironmentPackRegistry.findById(activeEnvironmentPackId, environmentPacks)
+
+    val effectiveWingCurveDegrees: Float
+        get() = (wingCurveDegreesOverride ?: customLayout.profile.wingYawDegrees).coerceIn(10f, 38f)
+
+    val effectiveWingWidthDp: Int
+        get() = (wingWidthDpOverride ?: 360).coerceIn(280, 520)
 
     val effectiveUiTheme: SpatialUiThemeId
         get() = SpatialDesignSystemRegistry.resolveTheme(
@@ -269,16 +302,29 @@ sealed interface WorkspaceAction {
     data class SetBackdropTheme(val theme: SpatialBackdropTheme) : WorkspaceAction
     data object CycleBackdropTheme : WorkspaceAction
     data class SelectEnvironmentPack(val packId: String) : WorkspaceAction
+    data class SwitchSceneOnly(val packId: String) : WorkspaceAction
     data object CycleEnvironmentPack : WorkspaceAction
     data class ImportCustomEnvironmentPack(val name: String, val path: String) : WorkspaceAction
     data class RestoreCustomEnvironmentPacks(val packs: List<EnvironmentPackSpec>) : WorkspaceAction
     data class SelectLayoutProfile(val profile: SpatialLayoutProfile) : WorkspaceAction
+    data class ApplyLayoutTopology(val topology: WorkspaceWindowTopology) : WorkspaceAction
+    data class SetCenterDeckModule(val module: CenterDeckModule) : WorkspaceAction
+    data object ToggleExpandedTopDeck : WorkspaceAction
+    data class SetWingCurveDegrees(val degrees: Float?) : WorkspaceAction
+    data class SetWingWidthDp(val widthDp: Int?) : WorkspaceAction
+    data object ToggleStreamMouseMode : WorkspaceAction
+    data object ToggleEyeGazeCursor : WorkspaceAction
+    data class SetStreamControlMode(val mode: StreamControlMode) : WorkspaceAction
+    data object ToggleLongPinchRightClick : WorkspaceAction
+    data object ToggleHybridOverlayMode : WorkspaceAction
     data object CycleLayoutProfile : WorkspaceAction
     data class UpdateCustomLayout(val transform: (CustomLayoutConfig) -> CustomLayoutConfig) : WorkspaceAction
     data class SetUiThemeOverride(val themeId: SpatialUiThemeId?) : WorkspaceAction
     data object CycleUiTheme : WorkspaceAction
     data class BindWingSlot(val side: WingSlotSide, val module: WingSlotModule) : WorkspaceAction
     data class CycleWingSlot(val side: WingSlotSide) : WorkspaceAction
+    data class SetWingVisible(val side: WingSlotSide, val visible: Boolean) : WorkspaceAction
+    data class ToggleWingVisible(val side: WingSlotSide) : WorkspaceAction
     data class ApplySceneDirection(val direction: SceneDirectionPreset) : WorkspaceAction
     data class SetLanguage(val language: AppLanguage) : WorkspaceAction
     data class CycleLanguage(val systemLanguage: String = Locale.getDefault().language) : WorkspaceAction
@@ -427,6 +473,32 @@ object WorkspaceReducer {
                 )
             }
 
+            is WorkspaceAction.SwitchSceneOnly -> {
+                val target = state.environmentPacks.firstOrNull { it.id == action.packId }
+                    ?: return state.copy(lastEvent = "Unknown environment pack: ${action.packId}")
+                val targetStageMode = if (target.sourceType == com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSourceType.PASSTHROUGH) {
+                    StageImmersionMode.MIXED
+                } else {
+                    StageImmersionMode.FULL
+                }
+                val mappedBackdrop = when (target.id) {
+                    EnvironmentPackRegistry.ID_MR_PASSTHROUGH -> SpatialBackdropTheme.MR_PASSTHROUGH
+                    EnvironmentPackRegistry.ID_CYBER_METROPOLIS -> SpatialBackdropTheme.CYBER_OPS
+                    EnvironmentPackRegistry.ID_SUNSET_ATELIER -> SpatialBackdropTheme.WARM_ATELIER
+                    EnvironmentPackRegistry.ID_DEEP_NEBULA_CINEMA -> SpatialBackdropTheme.CINEMA_DARK
+                    else -> SpatialBackdropTheme.STUDIO_TWILIGHT
+                }
+                // Preserve user's active UI theme & layout strictly when switching only the outer 360°/MR scene.
+                val preservedTheme = state.uiThemeOverride ?: state.effectiveUiTheme
+                state.copy(
+                    activeEnvironmentPackId = target.id,
+                    activeStageMode = targetStageMode,
+                    backdropTheme = mappedBackdrop,
+                    uiThemeOverride = preservedTheme,
+                    lastEvent = "360° Environment: ${target.nameEn}",
+                )
+            }
+
             WorkspaceAction.CycleEnvironmentPack -> {
                 val next = EnvironmentPackRegistry.nextVirtualPack(state.activeEnvironmentPackId, state.environmentPacks)
                 state.copy(
@@ -464,6 +536,127 @@ object WorkspaceReducer {
                 )
             }
 
+            is WorkspaceAction.ApplyLayoutTopology -> {
+                val openIds = when (action.topology) {
+                    WorkspaceWindowTopology.SOLO_COCKPIT,
+                    WorkspaceWindowTopology.FOCUS_SINGLE,
+                    WorkspaceWindowTopology.CUSTOM_COCKPIT -> setOf(WorkspaceContainerId.MAIN_PLANAR)
+                    WorkspaceWindowTopology.STREAM_WORKSTATION -> setOf(
+                        WorkspaceContainerId.MAIN_PLANAR,
+                        WorkspaceContainerId.AUX_LOG_PLANAR,
+                    )
+                    WorkspaceWindowTopology.CINEMA_MONITOR -> setOf(
+                        WorkspaceContainerId.MAIN_PLANAR,
+                        WorkspaceContainerId.CINEMA_PLAYER_PLANAR,
+                        WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR,
+                    )
+                    WorkspaceWindowTopology.MULTI_WINDOW_PRO -> setOf(
+                        WorkspaceContainerId.MAIN_PLANAR,
+                        WorkspaceContainerId.AUX_LOG_PLANAR,
+                        WorkspaceContainerId.CINEMA_PLAYER_PLANAR,
+                        WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR,
+                    )
+                }
+                if (action.topology == WorkspaceWindowTopology.CUSTOM_COCKPIT) {
+                    state.copy(
+                        activeWindowTopology = action.topology,
+                        lastEvent = "Layout topology: ${action.topology.name}",
+                    )
+                } else {
+                    state.copy(
+                        activeWindowTopology = action.topology,
+                        centerDeckModule = action.topology.centerModule,
+                        leftWingModule = action.topology.defaultLeftWing,
+                        rightWingModule = action.topology.defaultRightWing,
+                        leftWingVisible = action.topology.wingsVisible,
+                        rightWingVisible = action.topology.wingsVisible,
+                        expandedTopDeck = action.topology.expandedTopDeck,
+                        wingCurveDegreesOverride = null,
+                        openWindowIds = openIds,
+                        customLayout = state.customLayout.copy(
+                            profile = action.topology.layoutProfile,
+                            spreadDeltaMeters = 0f,
+                            distanceDeltaMeters = 0f,
+                            elevationDeltaMeters = 0f,
+                            surroundWingsVisible = action.topology.wingsVisible,
+                        ),
+                        lastEvent = "Layout topology: ${action.topology.name}",
+                    )
+                }
+            }
+
+            is WorkspaceAction.SetCenterDeckModule -> {
+                state.copy(
+                    activeWindowTopology = WorkspaceWindowTopology.CUSTOM_COCKPIT,
+                    centerDeckModule = action.module,
+                    lastEvent = "Center deck: ${action.module.name}",
+                )
+            }
+
+            WorkspaceAction.ToggleExpandedTopDeck -> {
+                val next = !state.expandedTopDeck
+                state.copy(
+                    activeWindowTopology = WorkspaceWindowTopology.CUSTOM_COCKPIT,
+                    expandedTopDeck = next,
+                    lastEvent = if (next) "Overhead dashboard expanded" else "Overhead status compact",
+                )
+            }
+
+            is WorkspaceAction.SetWingCurveDegrees -> {
+                val clamped = action.degrees?.coerceIn(10f, 38f)
+                state.copy(
+                    wingCurveDegreesOverride = clamped,
+                    lastEvent = "Cockpit curve: ${clamped?.toInt() ?: state.customLayout.profile.wingYawDegrees.toInt()}°",
+                )
+            }
+
+            is WorkspaceAction.SetWingWidthDp -> {
+                val clamped = action.widthDp?.coerceIn(280, 520)
+                state.copy(
+                    wingWidthDpOverride = clamped,
+                    lastEvent = "Wing width: ${clamped ?: 360}dp",
+                )
+            }
+
+            WorkspaceAction.ToggleStreamMouseMode -> {
+                val next = !state.streamMouseModeEnabled
+                state.copy(
+                    streamMouseModeEnabled = next,
+                    lastEvent = if (next) "Stream mouse mode ON" else "Stream mouse mode OFF",
+                )
+            }
+
+            WorkspaceAction.ToggleEyeGazeCursor -> {
+                val next = !state.eyeGazeCursorEnabled
+                state.copy(
+                    eyeGazeCursorEnabled = next,
+                    lastEvent = if (next) "Live eye-gaze cursor ON" else "Live eye-gaze cursor OFF",
+                )
+            }
+
+            is WorkspaceAction.SetStreamControlMode -> {
+                state.copy(
+                    streamControlMode = action.mode,
+                    lastEvent = "Stream control mode: ${action.mode.name}",
+                )
+            }
+
+            WorkspaceAction.ToggleLongPinchRightClick -> {
+                val next = !state.longPinchRightClickEnabled
+                state.copy(
+                    longPinchRightClickEnabled = next,
+                    lastEvent = if (next) "Long-pinch right click ON" else "Long-pinch right click OFF",
+                )
+            }
+
+            WorkspaceAction.ToggleHybridOverlayMode -> {
+                val next = !state.hybridOverlayMode
+                state.copy(
+                    hybridOverlayMode = next,
+                    lastEvent = if (next) "Hybrid overlay preview ON" else "Hybrid side-by-side split",
+                )
+            }
+
             WorkspaceAction.CycleLayoutProfile -> {
                 val next = state.customLayout.profile.next()
                 state.copy(
@@ -479,8 +672,11 @@ object WorkspaceReducer {
 
             is WorkspaceAction.UpdateCustomLayout -> {
                 val nextLayout = action.transform(state.customLayout).clamped()
+                val wingsChanged = nextLayout.surroundWingsVisible != state.customLayout.surroundWingsVisible
                 state.copy(
                     customLayout = nextLayout,
+                    leftWingVisible = if (wingsChanged) nextLayout.surroundWingsVisible else state.leftWingVisible,
+                    rightWingVisible = if (wingsChanged) nextLayout.surroundWingsVisible else state.rightWingVisible,
                     lastEvent = "Custom layout updated",
                 )
             }
@@ -536,6 +732,28 @@ object WorkspaceReducer {
                         )
                     }
                 }
+            }
+
+            is WorkspaceAction.SetWingVisible -> {
+                val nextLeft = if (action.side == WingSlotSide.LEFT) action.visible else state.leftWingVisible
+                val nextRight = if (action.side == WingSlotSide.RIGHT) action.visible else state.rightWingVisible
+                state.copy(
+                    leftWingVisible = nextLeft,
+                    rightWingVisible = nextRight,
+                    customLayout = state.customLayout.copy(surroundWingsVisible = nextLeft || nextRight),
+                    lastEvent = "Wing ${action.side.name} -> ${if (action.visible) "open" else "closed"}",
+                )
+            }
+
+            is WorkspaceAction.ToggleWingVisible -> {
+                val nextLeft = if (action.side == WingSlotSide.LEFT) !state.leftWingVisible else state.leftWingVisible
+                val nextRight = if (action.side == WingSlotSide.RIGHT) !state.rightWingVisible else state.rightWingVisible
+                state.copy(
+                    leftWingVisible = nextLeft,
+                    rightWingVisible = nextRight,
+                    customLayout = state.customLayout.copy(surroundWingsVisible = nextLeft || nextRight),
+                    lastEvent = "Wing ${action.side.name} toggled",
+                )
             }
 
             is WorkspaceAction.ApplySceneDirection -> {

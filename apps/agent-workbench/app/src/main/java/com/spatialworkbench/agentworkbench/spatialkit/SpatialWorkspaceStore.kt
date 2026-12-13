@@ -8,13 +8,37 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
+data class SpatialLoadingTask(
+    val id: String,
+    val labelZh: String,
+    val labelEn: String,
+)
+
+data class AetherPairedHostSummary(
+    val hostId: String = "",
+    val hostName: String = "",
+    val directAddr: String = "",
+    val autoConnect: Boolean = true,
+    val connected: Boolean = false,
+    val connecting: Boolean = false,
+) {
+    val isPaired: Boolean
+        get() = hostId.isNotBlank()
+}
+
 /**
  * Process-scoped reactive store shared across Spatial containers (Planar WindowContainer,
- * Volumetric WindowContainer, and Stage) so UI panels and 3D entities stay bidirectionally synced.
+ * Volumetric WindowContainer, and Stage) so UI panels, loading indicators, and 3D entities stay synced.
  */
 object SpatialWorkspaceStore {
     private val mutableState = MutableStateFlow(WorkspaceState.initial())
     val state: StateFlow<WorkspaceState> = mutableState.asStateFlow()
+
+    private val mutableLoading = MutableStateFlow<SpatialLoadingTask?>(null)
+    val loadingTask: StateFlow<SpatialLoadingTask?> = mutableLoading.asStateFlow()
+
+    private val mutableAetherHost = MutableStateFlow(AetherPairedHostSummary())
+    val aetherHost: StateFlow<AetherPairedHostSummary> = mutableAetherHost.asStateFlow()
 
     fun dispatch(action: WorkspaceAction): WorkspaceState {
         var nextState = mutableState.value
@@ -24,7 +48,23 @@ object SpatialWorkspaceStore {
         return nextState
     }
 
+    fun beginLoading(id: String, labelZh: String, labelEn: String) {
+        mutableLoading.value = SpatialLoadingTask(id = id, labelZh = labelZh, labelEn = labelEn)
+    }
+
+    fun endLoading(id: String? = null) {
+        if (id == null || mutableLoading.value?.id == id) {
+            mutableLoading.value = null
+        }
+    }
+
+    fun updateAetherHost(transform: (AetherPairedHostSummary) -> AetherPairedHostSummary) {
+        mutableAetherHost.update(transform)
+    }
+
     fun reset(initialState: WorkspaceState = WorkspaceState.initial()) {
         mutableState.value = initialState
+        mutableLoading.value = null
+        mutableAetherHost.value = AetherPairedHostSummary()
     }
 }

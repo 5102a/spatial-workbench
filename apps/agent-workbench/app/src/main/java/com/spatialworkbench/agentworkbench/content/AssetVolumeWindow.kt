@@ -28,7 +28,6 @@ import com.pico.spatial.core.ecs.resource.MeshResource
 import com.pico.spatial.core.ecs.resource.UnlitMaterial
 import com.pico.spatial.core.math.EulerAngles
 import com.pico.spatial.core.math.Vector3
-import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.content.SpatialView
@@ -39,10 +38,15 @@ import com.pico.spatial.ui.platform.Material
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import com.spatialworkbench.agentworkbench.i18n.WorkbenchLocalizer
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
+import com.spatialworkbench.agentworkbench.spatialkit.GlassButtonVariant
+import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialThemeTokens
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialEntityFactory
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialScenePalette
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeProvider
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialVisualState
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
+import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerId
 
@@ -127,37 +131,50 @@ fun AssetVolumeWindow() {
         },
         attachments = {
             AttachmentPanel(id = VOLUME_CONTROL_BAR_ID) {
-                Column(
-                    modifier = Modifier
-                        .size(width = 460.dp, height = 104.dp)
-                        .clip(RoundedCornerShape(22.dp))
-                        .backgroundMaterial(true, Material.Regular)
-                        .background(Color(0x99121722))
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.SpaceBetween,
-                    horizontalAlignment = Alignment.CenterHorizontally,
+                SpatialThemeProvider(
+                    themeId = state.effectiveUiTheme,
+                    eyeGazeCursorEnabled = state.eyeGazeCursorEnabled,
                 ) {
-                    Text(
-                        text = strings.volumeHeader(summary, state.activeAgent),
-                        color = PicoTheme.colorScheme.labelPrimary,
-                        style = PicoTheme.typography.labelLarge,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { yawDegrees = (yawDegrees + 45f) % 360f }) {
-                            Text(strings.rotateButton)
-                        }
-                        Button(onClick = { SpatialWorkspaceStore.dispatch(WorkspaceAction.CycleBackdropTheme) }) {
-                            Text(strings.themeShortButton)
-                        }
-                        Button(
-                            onClick = {
-                                SpatialWorkspaceStore.dispatch(
-                                    WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.ASSET_PREVIEW_VOLUMETRIC),
-                                )
-                                navigator.closeWindowContainer()
-                            },
-                        ) {
-                            Text(strings.closeButton)
+                    val tokens = LocalSpatialThemeTokens.current
+                    Column(
+                        modifier = Modifier
+                            .size(width = 480.dp, height = 108.dp)
+                            .clip(RoundedCornerShape(22.dp))
+                            .backgroundMaterial(true, Material.Regular)
+                            .background(tokens.panelFill.toComposeColor(alphaScale = 0.72f))
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.SpaceBetween,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            text = strings.volumeHeader(summary, state.activeAgent),
+                            color = tokens.primaryText.toComposeColor(),
+                            style = PicoTheme.typography.labelLarge,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SpatialGlassButton(
+                                text = strings.rotateButton,
+                                variant = GlassButtonVariant.PRIMARY,
+                                compact = true,
+                                onClick = { yawDegrees = (yawDegrees + 45f) % 360f },
+                            )
+                            SpatialGlassButton(
+                                text = strings.themeShortButton,
+                                variant = GlassButtonVariant.SECONDARY,
+                                compact = true,
+                                onClick = { SpatialWorkspaceStore.dispatch(WorkspaceAction.CycleBackdropTheme) },
+                            )
+                            SpatialGlassButton(
+                                text = strings.closeButton,
+                                variant = GlassButtonVariant.SUBTLE,
+                                compact = true,
+                                onClick = {
+                                    SpatialWorkspaceStore.dispatch(
+                                        WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.ASSET_PREVIEW_VOLUMETRIC),
+                                    )
+                                    navigator.closeWindowContainer()
+                                },
+                            )
                         }
                     }
                 }

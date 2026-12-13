@@ -8,11 +8,12 @@ This directory holds development, debugging, and maintenance tools. Document eac
 
 - [companion_host](companion_host/README.md) — local PC companion server for live JPEG screen streaming, normalized input forwarding, and Live Agent Bus verification.
 - `generate_panoramas.py` — fallback procedural Pillow generator for synthetic `2048x1024` equirectangular skyboxes (`python tools/generate_panoramas.py`).
-- `build_spatial_assets.py` — pure-stdlib OpenUSD `.usdz` prop builder (`status_pedestal.usdz`, `atelier_desk.usdz`, `mr_desk_badge.usdz`) plus `--fetch-polyhaven-cc0` to build crisp `8192x4096` (8K) equirectangular 360-degree panoramas from Poly Haven CC0 real-camera masters (`lago_disola`, `rogland_clear_night`, `aft_lounge`, `shanghai_bund`).
+- `build_spatial_assets.py` — pure-stdlib OpenUSD `.usdz` prop builder (`status_pedestal.usdz`, `atelier_desk.usdz`, `mr_desk_badge.usdz`) plus optional `--fetch-polyhaven-cc0` helper for local `8192x4096` panorama tests. At runtime on PICO OS 6, `agent-workbench` uses native PICO System Environments (`com.picoxr.systemenv`) and MR Passthrough directly to keep the APK lightweight and sharp.
+- `pair_aetherdesk_pico.py` — pure-stdlib ADB provisioning helper that reads an `aether-host --print-addr-file` output and writes a device-local `aether_autopair.json` into the headset's app-external storage so `StreamSurfaceWindow` auto-connects to the paired PC without storing host IDs or LAN IPs in git.
 
-## Reproduce the bundled OpenUSD props & 8K CC0 panoramas
+## Reproduce the bundled OpenUSD props
 
-Run `python tools/build_spatial_assets.py --props-dir <tmp>` to reproduce the three OpenUSD `.usdz` foreground props byte for byte using only Python 3.12+ standard library. The four bundled `8192×4096` (8K) camera-captured equirectangular panoramas in `apps/agent-workbench/app/src/main/assets/environments/` are derived from **Poly Haven** CC0 Public Domain assets (`lago_disola`, `rogland_clear_night`, `aft_lounge`, `shanghai_bund`) via `python tools/build_spatial_assets.py --fetch-polyhaven-cc0` (with `generate_panoramas.py` retained as a procedural offline fallback). The six-second `640×360` H.264 clip (`demo_cinema.mp4`) can be reproduced with FFmpeg (`libx264` baseline, 220 Hz sine tone).
+Run `python tools/build_spatial_assets.py --props-dir <tmp>` to reproduce the three OpenUSD `.usdz` foreground props byte for byte using only Python 3.12+ standard library. Runtime 360-degree environments rely on PICO OS 6's native System Environments (`com.picoxr.systemenv`) and MR Passthrough instead of bundling large panorama JPEGs in the APK (optional local panorama generation remains available via `build_spatial_assets.py --fetch-polyhaven-cc0` and `generate_panoramas.py`). The six-second `640×360` H.264 clip (`demo_cinema.mp4`) can be reproduced with FFmpeg (`libx264` baseline, 220 Hz sine tone).
 
 ## Offline checks
 

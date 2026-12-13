@@ -15,9 +15,13 @@ import com.pico.spatial.core.ecs.resource.ShapeResource
 import com.pico.spatial.core.ecs.resource.UnlitMaterial
 import com.pico.spatial.core.math.Color4
 import com.pico.spatial.core.math.EulerAngles
+import com.pico.spatial.core.math.Vector2
 import com.pico.spatial.core.math.Vector3
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 
 /**
  * Reusable PICO Spatial SDK 6.3 3D entity, collider/interaction, and themed backdrop builder kit.
@@ -49,6 +53,105 @@ object SpatialEntityFactory {
         return MeshResource.createWithMeshModel(
             model = model,
             bounds = computeBounds(positions),
+            name = name,
+        )
+    }
+
+    /**
+     * Builds a mathematically exact, high-density inward-facing equirectangular 360° sky dome.
+     * - Y-up zenith (+Y), level horizon (Y = 0), nadir (-Y) — zero Euler rotation hack.
+     * - Image center (u = 0.5) faces dead-ahead (-Z); u increases left-to-right from inside (un-mirrored).
+     * - Standard inward CCW triangle winding so MaterialCullingMode.BACK renders cleanly with zero distortion.
+     */
+    fun createEquirectangularSkyDomeMesh(
+        radius: Float = 60.0f,
+        lonSegments: Int = 72,
+        latSegments: Int = 36,
+        name: String = "equirectangular_skydome_72x36",
+    ): MeshResource = createEquirectangularSkyDomeSliceMesh(
+        radius = radius,
+        startU = 0f,
+        endU = 1f,
+        lonSegments = lonSegments,
+        latSegments = latSegments,
+        uvEdgeInset = 0f,
+        name = name,
+    )
+
+    /**
+     * Builds a mathematically exact inward-facing equirectangular sky-dome longitude wedge
+     * spanning [startU, endU] (in [0, 1]) so a true 16K (16384x8192) panorama can be rendered
+     * seamlessly as 4x 4096x8192 tiles (170.67 MB each, safely below PICO OS 6's 256 MB per-texture limit).
+     */
+    fun createEquirectangularSkyDomeSliceMesh(
+        radius: Float = 60.0f,
+        startU: Float,
+        endU: Float,
+        lonSegments: Int = 24,
+        latSegments: Int = 48,
+        uvEdgeInset: Float = 0.00025f,
+        name: String = "equirectangular_skydome_slice",
+    ): MeshResource {
+        val positions = ArrayList<Vector3>((latSegments + 1) * (lonSegments + 1))
+        val normals = ArrayList<Vector3>((latSegments + 1) * (lonSegments + 1))
+        val uvs = ArrayList<Vector2>((latSegments + 1) * (lonSegments + 1))
+        val indices = ArrayList<Int>(latSegments * lonSegments * 6)
+
+        for (lat in 0..latSegments) {
+            val v = lat.toFloat() / latSegments.toFloat()
+            val phi = PI * v
+            val sinPhi = sin(phi).toFloat()
+            val cosPhi = cos(phi).toFloat()
+
+            for (lon in 0..lonSegments) {
+                val t = lon.toFloat() / lonSegments.toFloat()
+                val uGlobal = startU + (endU - startU) * t
+                val uLocal = uvEdgeInset + (1f - 2f * uvEdgeInset) * t
+                // uGlobal = 0.5 -> theta = 0 -> (0, 0, -radius) straight ahead of user
+                val theta = (uGlobal - 0.5f) * (2.0 * PI)
+                val sinTheta = sin(theta).toFloat()
+                val cosTheta = cos(theta).toFloat()
+
+                val nx = sinPhi * sinTheta
+                val ny = cosPhi
+                val nz = -sinPhi * cosTheta
+
+                positions.add(Vector3(radius * nx, radius * ny, radius * nz))
+                normals.add(Vector3(-nx, -ny, -nz))
+                // PICO TextureResource uses OpenGL bottom-up V (v=1 top zenith, v=0 bottom nadir)
+                uvs.add(Vector2(uLocal, 1f - v))
+            }
+        }
+
+        val stride = lonSegments + 1
+        for (lat in 0 until latSegments) {
+            for (lon in 0 until lonSegments) {
+                val p00 = lat * stride + lon
+                val p10 = (lat + 1) * stride + lon
+                val p01 = lat * stride + (lon + 1)
+                val p11 = (lat + 1) * stride + (lon + 1)
+                indices.add(p00)
+                indices.add(p10)
+                indices.add(p11)
+
+                indices.add(p00)
+                indices.add(p11)
+                indices.add(p01)
+            }
+        }
+
+        val model = MeshModel(
+            positions = positions,
+            triangleIndices = indices,
+            normals = normals,
+            uv0 = uvs,
+        )
+        return MeshResource.createWithMeshModel(
+            model = model,
+            bounds = BoundingBox(
+                center = Vector3(0f, 0f, 0f),
+                halfExtent = Vector3(radius, radius, radius),
+            ),
             name = name,
         )
     }

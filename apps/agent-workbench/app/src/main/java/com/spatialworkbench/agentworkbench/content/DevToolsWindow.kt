@@ -11,6 +11,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -23,7 +24,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
@@ -36,14 +36,20 @@ import com.spatialworkbench.agentworkbench.input.PointerAction
 import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.input.RemoteInputEvent
 import com.spatialworkbench.agentworkbench.platform.CompanionBridgeClient
+import com.spatialworkbench.agentworkbench.platform.SpatialEyeGazeMonitor
 import com.spatialworkbench.agentworkbench.platform.WorkspacePrefsStore
+import com.spatialworkbench.agentworkbench.spatialkit.GlassButtonVariant
+import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialThemeTokens
 import com.spatialworkbench.agentworkbench.spatialkit.MrSurfaceKind
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialAnchorBinding
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassButton
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassCard
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialPanelScaffold
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSceneLayout
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeProvider
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialVec3
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
+import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerId
 import kotlinx.coroutines.launch
@@ -58,7 +64,13 @@ fun DevToolsWindow() {
     val navigator = LocalSpatialNavigator.current
     val scope = rememberCoroutineScope()
     val state by SpatialWorkspaceStore.state.collectAsState()
+    val eyeTelemetry by SpatialEyeGazeMonitor.telemetry.collectAsState()
     val strings = remember(state.language) { WorkbenchLocalizer.stringsFor(state.language) }
+
+    DisposableEffect(Unit) {
+        SpatialEyeGazeMonitor.acquire()
+        onDispose { SpatialEyeGazeMonitor.release() }
+    }
 
     // Live FPS + JVM heap telemetry sampler while DevTools window is open.
     LaunchedEffect(Unit) {
@@ -83,7 +95,11 @@ fun DevToolsWindow() {
         }
     }
 
-    SpatialThemeProvider(themeId = state.effectiveUiTheme) {
+    SpatialThemeProvider(
+        themeId = state.effectiveUiTheme,
+        eyeGazeCursorEnabled = state.eyeGazeCursorEnabled,
+    ) {
+        val tokens = LocalSpatialThemeTokens.current
         SpatialPanelScaffold(paddingDp = 18.dp) {
             Column(
                 modifier = Modifier
@@ -99,56 +115,58 @@ fun DevToolsWindow() {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = strings.devToolsTitle,
-                    color = PicoTheme.colorScheme.labelPrimary,
+                    color = tokens.primaryText.toComposeColor(),
                     style = PicoTheme.typography.titleMedium,
                 )
                 Text(
-                    text = "FPS ${state.devTools.fps} · Heap ${state.devTools.heapUsedMb}/${state.devTools.heapMaxMb} MB · Containers ${state.openWindowIds.size + if (state.isInImmersiveSpace) 1 else 0} · Injected ${state.devTools.injectedEvents}",
-                    color = PicoTheme.colorScheme.labelSecondary,
+                    text = "FPS ${state.devTools.fps} · Heap ${state.devTools.heapUsedMb}/${state.devTools.heapMaxMb} MB · Containers ${state.openWindowIds.size + if (state.isInImmersiveSpace) 1 else 0} · EyeTracking: ${eyeTelemetry.statusText}",
+                    color = tokens.secondaryText.toComposeColor(),
                     style = PicoTheme.typography.labelSmall,
                 )
             }
-            Button(
+            SpatialGlassButton(
+                text = strings.closeButton,
+                variant = GlassButtonVariant.SUBTLE,
+                compact = true,
                 onClick = {
                     SpatialWorkspaceStore.dispatch(
                         WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR),
                     )
                     navigator.closeWindowContainer()
                 },
-            ) {
-                Text(strings.closeButton)
-            }
+            )
         }
 
         // Multi-Endpoint Input Router & Injection Tools
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(PicoTheme.colorScheme.fillSecondary)
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        SpatialGlassCard(
+            modifier = Modifier.fillMaxWidth(),
+            cornerRadiusDp = 16.dp,
+            contentPaddingDp = 14.dp,
         ) {
             Text(
                 text = "${strings.inputRouterHeading} · Active: ${strings.endpointLabel(state.focusRouter.activeEndpoint)} · RTT: ${state.focusRouter.lastRttMs?.let { "${it}ms" } ?: "--"} · Total: ${state.focusRouter.totalDispatched}",
-                color = PicoTheme.colorScheme.labelPrimary,
+                color = tokens.primaryText.toComposeColor(),
                 style = PicoTheme.typography.titleSmall,
             )
 
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 InputTargetEndpoint.entries.forEach { ep ->
-                    Button(
+                    SpatialGlassButton(
+                        text = strings.endpointLabel(ep),
+                        variant = if (ep == state.focusRouter.activeEndpoint) GlassButtonVariant.SELECTED else GlassButtonVariant.SECONDARY,
+                        compact = true,
                         onClick = {
                             SpatialWorkspaceStore.dispatch(WorkspaceAction.SetInputFocusEndpoint(ep))
                         },
-                    ) {
-                        Text(strings.endpointLabel(ep))
-                    }
+                    )
                 }
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
+                SpatialGlassButton(
+                    text = strings.injectClickButton,
+                    variant = GlassButtonVariant.PRIMARY,
+                    compact = true,
                     onClick = {
                         val event = RemoteInputEvent.Pointer(
                             point = NormalizedPoint(0.18f, 0.22f),
@@ -177,11 +195,12 @@ fun DevToolsWindow() {
                             )
                         }
                     },
-                ) {
-                    Text(strings.injectClickButton)
-                }
+                )
 
-                Button(
+                SpatialGlassButton(
+                    text = strings.injectInterruptButton,
+                    variant = GlassButtonVariant.SECONDARY,
+                    compact = true,
                     onClick = {
                         val event = RemoteInputEvent.KeyPress(
                             keyName = "C",
@@ -198,11 +217,12 @@ fun DevToolsWindow() {
                             ),
                         )
                     },
-                ) {
-                    Text(strings.injectInterruptButton)
-                }
+                )
 
-                Button(
+                SpatialGlassButton(
+                    text = strings.pingHostButton,
+                    variant = GlassButtonVariant.SUBTLE,
+                    compact = true,
                     onClick = {
                         scope.launch {
                             val health = CompanionBridgeClient.pingHealth(state.companionState.endpointUrl)
@@ -218,9 +238,7 @@ fun DevToolsWindow() {
                             )
                         }
                     },
-                ) {
-                    Text(strings.pingHostButton)
-                }
+                )
             }
 
             Column(
@@ -252,13 +270,10 @@ fun DevToolsWindow() {
         }
 
         // P4 MR Spatial Anchor Registry & Persistence
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(PicoTheme.colorScheme.fillSecondary)
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        SpatialGlassCard(
+            modifier = Modifier.fillMaxWidth(),
+            cornerRadiusDp = 16.dp,
+            contentPaddingDp = 14.dp,
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -267,10 +282,13 @@ fun DevToolsWindow() {
             ) {
                 Text(
                     text = "${strings.mrAnchorsHeading} (${state.mrAnchors.bindings.size}) · HW PlaneTracking: ${if (state.mrAnchors.hardwareTrackingAvailable) "ON" else "Simulated/Emulator"}",
-                    color = PicoTheme.colorScheme.labelPrimary,
+                    color = tokens.primaryText.toComposeColor(),
                     style = PicoTheme.typography.titleSmall,
                 )
-                Button(
+                SpatialGlassButton(
+                    text = strings.saveMrAnchorButton,
+                    variant = GlassButtonVariant.SECONDARY,
+                    compact = true,
                     onClick = {
                         val updatedAnchor = SpatialAnchorBinding(
                             objectId = SpatialSceneLayout.PROP_THEME_TOTEM,
@@ -281,15 +299,13 @@ fun DevToolsWindow() {
                         SpatialWorkspaceStore.dispatch(WorkspaceAction.UpsertMrAnchor(updatedAnchor))
                         WorkspacePrefsStore.save(context, SpatialWorkspaceStore.state.value)
                     },
-                ) {
-                    Text(strings.saveMrAnchorButton)
-                }
+                )
             }
 
             state.mrAnchors.bindings.forEach { anchor ->
                 Text(
                     text = "• ${anchor.objectId} -> ${strings.surfaceKindLabel(anchor.surfaceKind)} [${anchor.anchorId}] (${anchor.position.x}, ${anchor.position.y}, ${anchor.position.z})",
-                    color = PicoTheme.colorScheme.labelSecondary,
+                    color = tokens.secondaryText.toComposeColor(),
                     style = PicoTheme.typography.labelSmall,
                 )
             }

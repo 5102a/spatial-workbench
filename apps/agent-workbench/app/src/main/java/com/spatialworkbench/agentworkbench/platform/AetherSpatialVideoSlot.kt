@@ -44,7 +44,7 @@ class AetherSpatialVideoSlot(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
-    private val decoder = SpatialMediaCodecDecoder()
+    private val decoder = SpatialMediaCodecDecoder(onRequestKeyframe = { requestKeyframe() })
 
     private var currentGen: Long = 0L
     private var connectedGen: Long = 0L
@@ -66,9 +66,10 @@ class AetherSpatialVideoSlot(
         }
     }
 
-    fun detachSurface() {
+    fun detachSurface(surface: Surface? = null) {
         synchronized(lock) {
             if (released) return
+            if (surface != null && attachedSurface !== surface) return
             attachedSurface = null
             decoder.detachSurface()
             _state.value = _state.value.copy(hasAttachedSurface = false)
@@ -137,15 +138,14 @@ class AetherSpatialVideoSlot(
             }
 
             override fun onVideoFrame(frame: MobileEncodedFrame) {
-                synchronized(lock) {
-                    if (released || currentGen != gen) return
-                    decoder.submitFrame(
-                        codecName = frame.codec,
-                        isKeyframe = frame.isKeyframe,
-                        timestampUs = frame.timestampUs.toLong(),
-                        annexB = frame.payload,
-                    )
-                }
+                val active = synchronized(lock) { !released && currentGen == gen }
+                if (!active) return
+                decoder.submitFrame(
+                    codecName = frame.codec,
+                    isKeyframe = frame.isKeyframe,
+                    timestampUs = frame.timestampUs.toLong(),
+                    annexB = frame.payload,
+                )
             }
 
             override fun onDisplaysUpdated(displays: List<MobileDisplayInfo>) {
@@ -324,6 +324,17 @@ class AetherSpatialVideoSlot(
         }
     }
 
+    fun sendMouseButton(normX: Float, normY: Float, button: AetherMouseButton = AetherMouseButton.LEFT, pressed: Boolean) {
+        synchronized(lock) {
+            val s = activeSessionLocked() ?: return
+            val display = _state.value.activeDisplayId
+            val x = normX.coerceIn(0f, 1f)
+            val y = normY.coerceIn(0f, 1f)
+            s.sendMouseButton(display, x, y, button.wireValue, pressed)
+            _state.value = _state.value.copy(cursorNormX = x, cursorNormY = y)
+        }
+    }
+
     fun sendMouseClick(normX: Float, normY: Float, button: AetherMouseButton = AetherMouseButton.LEFT) {
         synchronized(lock) {
             val s = activeSessionLocked() ?: return
@@ -415,7 +426,9 @@ class AetherSpatialVideoSlot(
     }
 }
 
-private class SpatialMediaCodecDecoder {
+private class SpatialMediaCodecDecoder(
+    private val onRequestKeyframe: () -> Unit,
+) {
     companion object {
         private const val TAG = "SpatialAetherDecoder"
     }
@@ -477,6 +490,7 @@ private class SpatialMediaCodecDecoder {
             if (awaitingKeyframe && !isKeyframe) return
             if (isKeyframe) awaitingKeyframe = false
 
+            var needKeyframe = false
             try {
                 val inputIndex = mc.dequeueInputBuffer(8_000L)
                 if (inputIndex >= 0) {
@@ -489,6 +503,8 @@ private class SpatialMediaCodecDecoder {
                             mc.queueInputBuffer(inputIndex, 0, annexB.size, timestampUs, flags)
                         } else {
                             mc.queueInputBuffer(inputIndex, 0, 0, timestampUs, 0)
+                            awaitingKeyframe = true
+                            needKeyframe = true
                         }
                     }
                 }
@@ -497,6 +513,10 @@ private class SpatialMediaCodecDecoder {
                 Log.w(TAG, "Decode error, resetting codec: ${e.message}")
                 releaseCodecLocked()
                 initCodecLocked(surf)
+                needKeyframe = true
+            }
+            if (needKeyframe) {
+                onRequestKeyframe()
             }
         }
     }
@@ -518,6 +538,7 @@ private class SpatialMediaCodecDecoder {
         val realHardware = candidates.firstOrNull { info ->
             val lower = info.name.lowercase()
             !lower.contains("goldfish") &&
+                !lower.contains("secure") &&
                 !lower.startsWith("c2.android.") &&
                 !lower.startsWith("omx.google.")
         }

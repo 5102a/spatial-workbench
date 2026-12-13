@@ -7,6 +7,7 @@ This directory holds development, debugging, and maintenance tools. Document eac
 ## Companion Host & Agent Bus
 
 - [companion_host](companion_host/README.md) — local PC companion server for live JPEG screen streaming, normalized input forwarding, and Live Agent Bus verification.
+- [voice_bridge](voice_bridge/README.md) — loopback-only OpenAI-compatible local Whisper CUDA STT + Edge-TTS server (`127.0.0.1:18086`) powering hands-free wake-word standby on Pico Space Pro.
 - `generate_panoramas.py` — fallback procedural Pillow generator for synthetic `2048x1024` equirectangular skyboxes (`python tools/generate_panoramas.py`).
 - `build_spatial_assets.py` — pure-stdlib OpenUSD `.usdz` prop builder (`status_pedestal.usdz`, `atelier_desk.usdz`, `mr_desk_badge.usdz`) plus optional `--fetch-polyhaven-cc0` helper for local `8192x4096` panorama tests. At runtime on PICO OS 6, `agent-workbench` uses native PICO System Environments (`com.picoxr.systemenv`) and MR Passthrough directly to keep the APK lightweight and sharp.
 - `pair_aetherdesk_pico.py` — pure-stdlib ADB provisioning helper that reads an `aether-host --print-addr-file` output and writes a device-local `aether_autopair.json` into the headset's app-external storage so `StreamSurfaceWindow` auto-connects to the paired PC without storing host IDs or LAN IPs in git.

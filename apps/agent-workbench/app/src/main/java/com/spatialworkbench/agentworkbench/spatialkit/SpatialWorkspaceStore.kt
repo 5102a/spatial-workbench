@@ -48,6 +48,11 @@ object SpatialWorkspaceStore {
         return nextState
     }
 
+    fun restoreSnapshot(snapshot: WorkspaceState): WorkspaceState {
+        mutableState.value = snapshot
+        return snapshot
+    }
+
     fun beginLoading(id: String, labelZh: String, labelEn: String) {
         mutableLoading.value = SpatialLoadingTask(id = id, labelZh = labelZh, labelEn = labelEn)
     }

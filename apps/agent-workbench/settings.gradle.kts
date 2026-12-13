@@ -33,3 +33,7 @@ rootProject.name = "AgentWorkbench"
 include(":app")
 include(":spatial-core")
 project(":spatial-core").projectDir = file("../../packages/spatial-core")
+include(":spatial-agent-core")
+project(":spatial-agent-core").projectDir = file("../../packages/spatial-agent-core")
+include(":spatial-acp")
+project(":spatial-acp").projectDir = file("../../packages/spatial-acp")

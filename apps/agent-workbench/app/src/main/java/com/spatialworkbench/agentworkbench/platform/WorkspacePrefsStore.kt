@@ -303,5 +303,9 @@ object WorkspacePrefsStore {
             .putString(KEY_AETHER_RELAY_URL, relayUrl.trim())
             .putBoolean(KEY_AETHER_AUTO_CONNECT, autoConnect)
             .apply()
+        SpatialAgentCoordinator.syncPairedPeer(
+            hostId = hostId.trim(),
+            relayUrl = relayUrl.trim(),
+        )
     }
 }

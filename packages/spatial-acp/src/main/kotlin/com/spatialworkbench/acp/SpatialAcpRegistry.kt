@@ -1,0 +1,1391 @@
+package com.spatialworkbench.acp
+
+import com.spatialworkbench.agentcore.ai.PiToolSpec
+import com.spatialworkbench.agentcore.json.JsonArray
+import com.spatialworkbench.agentcore.json.JsonObject
+import com.spatialworkbench.agentcore.json.jsonObject
+import com.spatialworkbench.agentcore.loop.PiAgentTool
+import com.spatialworkbench.agentcore.loop.PiToolOutput
+import com.spatialworkbench.agentworkbench.i18n.AppLanguage
+import com.spatialworkbench.agentworkbench.spatialkit.CenterDeckModule
+import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackRegistry
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
+import com.spatialworkbench.agentworkbench.spatialkit.WingSlotModule
+import com.spatialworkbench.agentworkbench.spatialkit.WingSlotSide
+import com.spatialworkbench.agentworkbench.spatialkit.WorkspaceWindowTopology
+import com.spatialworkbench.agentworkbench.workspace.CinemaAspectRatio
+import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
+import com.spatialworkbench.agentworkbench.workspace.StreamControlMode
+import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
+import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
+import java.util.ArrayDeque
+
+/**
+ * Self-describing App Control Protocol (ACP) registry exposing Spatial Workbench's runtime
+ * capabilities to both the built-in Pi-Core voice assistant and remote AetherDesk A2A callers.
+ */
+class SpatialAcpRegistry(
+    private val host: SpatialAcpHost,
+    private val allowRemoteControl: () -> Boolean = { true },
+) {
+    private val undoLock = Any()
+    private val undoStack = ArrayDeque<WorkspaceState>()
+    private val maxUndoDepth = 12
+
+    private data class RegisteredCommand(
+        val effect: AcpEffectClass,
+        val spec: PiToolSpec,
+        val handler: (JsonObject) -> AcpExecutionEnvelope,
+    )
+
+    private val commands: LinkedHashMap<String, RegisteredCommand> = LinkedHashMap()
+
+    init {
+        registerAll()
+    }
+
+    fun listToolSpecs(): List<PiToolSpec> = commands.values.map { it.spec }
+
+    fun catalogJson(): JsonObject = jsonObject {
+        put("protocol", "spatial-acp/1.0")
+        put("count", commands.size)
+        putArray("tools", commands.values.map { cmd ->
+            jsonObject {
+                put("name", cmd.spec.name)
+                put("effect", cmd.effect.wireId)
+                put("description", cmd.spec.description)
+                put("parameters", cmd.spec.parametersSchema)
+            }
+        })
+    }
+
+    fun asPiAgentTools(): List<PiAgentTool> = commands.values.map { cmd ->
+        object : PiAgentTool {
+            override val spec: PiToolSpec = cmd.spec
+            override fun execute(args: JsonObject): PiToolOutput {
+                val env = execute(cmd.spec.name, args)
+                return PiToolOutput(
+                    contentJson = env.toJson().stringify(),
+                    summary = env.summary,
+                    isError = !env.ok,
+                )
+            }
+        }
+    }
+
+    fun execute(toolName: String, args: JsonObject = JsonObject()): AcpExecutionEnvelope {
+        val rawName = toolName.trim()
+        val cmd = commands[rawName]
+            ?: commands[rawName.replace("__", ".")]
+            ?: return AcpExecutionEnvelope(
+                ok = false,
+                tool = toolName,
+                effect = AcpEffectClass.READ,
+                summary = "Unknown ACP command '$toolName'",
+                error = "Command '$toolName' is not registered",
+                fixHint = "Call acp.catalog to inspect valid command names.",
+            )
+        val isReadOnlySubcommand = cmd.spec.name == "stream.control" &&
+            args.str("command").orEmpty().trim().equals("status", ignoreCase = true)
+        if (cmd.effect == AcpEffectClass.REMOTE_CONTROL && !isReadOnlySubcommand && !allowRemoteControl()) {
+            return AcpExecutionEnvelope(
+                ok = false,
+                tool = cmd.spec.name,
+                effect = cmd.effect,
+                summary = "Remote control tool '${cmd.spec.name}' is disabled by user policy",
+                error = "REMOTE_CONTROL_DISABLED",
+                fixHint = "Enable remote agent control in Agent settings before calling this command.",
+            )
+        }
+        return runCatching { cmd.handler(args) }.getOrElse { err ->
+            AcpExecutionEnvelope(
+                ok = false,
+                tool = cmd.spec.name,
+                effect = cmd.effect,
+                summary = "ACP command '${cmd.spec.name}' failed: ${err.message}",
+                error = err.message ?: err.javaClass.simpleName,
+            )
+        }
+    }
+
+    private fun recordUndoPoint() {
+        val current = host.getState()
+        synchronized(undoLock) {
+            if (undoStack.size >= maxUndoDepth) undoStack.removeFirst()
+            undoStack.addLast(current)
+        }
+    }
+
+    private fun register(
+        name: String,
+        effect: AcpEffectClass,
+        description: String,
+        schema: JsonObject,
+        handler: (JsonObject) -> AcpExecutionEnvelope,
+    ) {
+        commands[name] = RegisteredCommand(
+            effect = effect,
+            spec = PiToolSpec(name = name, description = description, parametersSchema = schema),
+            handler = handler,
+        )
+    }
+
+    private fun registerAll() {
+        register(
+            name = "acp.catalog",
+            effect = AcpEffectClass.READ,
+            description = "Return the self-describing catalog of all available Spatial Workbench ACP commands.",
+            schema = emptySchema(),
+        ) {
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "acp.catalog",
+                effect = AcpEffectClass.READ,
+                summary = "Listed ${commands.size} ACP commands",
+                result = catalogJson(),
+            )
+        }
+
+        register(
+            name = "workspace.get_state",
+            effect = AcpEffectClass.READ,
+            description = "Inspect the current workspace state: layout topology, center deck, left/right wings, UI theme, environment/MR mode, input mode, open windows, cinema playback, and stream status.",
+            schema = emptySchema(),
+        ) {
+            val s = host.getState()
+            val stream = host.getStreamStatus()
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "workspace.get_state",
+                effect = AcpEffectClass.READ,
+                summary = "Workspace state snapshot (${s.activeWindowTopology.name}, ${s.centerDeckModule.name})",
+                result = stateSnapshotJson(s, stream),
+            )
+        }
+
+        register(
+            name = "workspace.list_capabilities",
+            effect = AcpEffectClass.READ,
+            description = "List all supported topologies, center decks, wing modules, UI themes, environment packs, window keys, and languages.",
+            schema = emptySchema(),
+        ) {
+            val s = host.getState()
+            val caps = jsonObject {
+                putStringArray("topologies", WorkspaceWindowTopology.entries.map { it.name })
+                putStringArray("centerDecks", CenterDeckModule.entries.map { it.name })
+                putStringArray("wingModules", WingSlotModule.entries.map { it.name })
+                putStringArray("uiThemes", listOf("AUTO") + SpatialUiThemeId.entries.map { it.name })
+                putStringArray("environments", listOf("shared_space", "mr_passthrough", "pico_system_env_picker") + s.environmentPacks.map { it.id })
+                putStringArray("windows", listOf("stream", "cinema", "dashboard", "volume", "devtools", "left_wing", "right_wing"))
+                putStringArray("languages", listOf("zh", "en", "system"))
+                putStringArray("streamControlModes", listOf("eye_gaze_pinch", "hand_laser_precision"))
+            }
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "workspace.list_capabilities",
+                effect = AcpEffectClass.READ,
+                summary = "Enumerated workspace capabilities",
+                result = caps,
+            )
+        }
+
+        register(
+            name = "workspace.undo",
+            effect = AcpEffectClass.UI_WRITE,
+            description = "Undo the most recent layout, theme, wing, or environment change.",
+            schema = emptySchema(),
+        ) {
+            val prev = synchronized(undoLock) { if (undoStack.isEmpty()) null else undoStack.removeLast() }
+            if (prev == null) {
+                AcpExecutionEnvelope(
+                    ok = false,
+                    tool = "workspace.undo",
+                    effect = AcpEffectClass.UI_WRITE,
+                    summary = "Nothing to undo",
+                    error = "UNDO_STACK_EMPTY",
+                )
+            } else {
+                val restored = host.restoreState(prev)
+                AcpExecutionEnvelope(
+                    ok = true,
+                    tool = "workspace.undo",
+                    effect = AcpEffectClass.UI_WRITE,
+                    summary = "Reverted workspace to previous state (${restored.activeWindowTopology.name})",
+                    result = stateSnapshotJson(restored, host.getStreamStatus()),
+                )
+            }
+        }
+
+        register(
+            name = "layout.apply_topology",
+            effect = AcpEffectClass.UI_WRITE,
+            description = "Apply a spatial cockpit layout topology preset (SOLO_COCKPIT, STREAM_WORKSTATION, CINEMA_MONITOR, MULTI_WINDOW_PRO, FOCUS_SINGLE, CUSTOM_COCKPIT).",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("topology") {
+                        put("type", "string")
+                        putStringArray("enum", WorkspaceWindowTopology.entries.map { it.name })
+                    }
+                }
+                putStringArray("required", listOf("topology"))
+            },
+        ) { args ->
+            val raw = args.str("topology").orEmpty().trim()
+            val topology = parseEnumLoose(WorkspaceWindowTopology.entries, raw)
+                ?: return@register invalidArg(
+                    "layout.apply_topology",
+                    AcpEffectClass.UI_WRITE,
+                    "Unknown topology '$raw'",
+                    "Use one of: ${WorkspaceWindowTopology.entries.joinToString { it.name }}",
+                )
+            recordUndoPoint()
+            val next = host.dispatch(WorkspaceAction.ApplyLayoutTopology(topology))
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "layout.apply_topology",
+                effect = AcpEffectClass.UI_WRITE,
+                summary = "Applied layout topology ${topology.name}",
+                result = jsonObject {
+                    put("topology", next.activeWindowTopology.name)
+                    put("centerDeck", next.centerDeckModule.name)
+                    put("leftWingVisible", next.leftWingVisible)
+                    put("rightWingVisible", next.rightWingVisible)
+                },
+            )
+        }
+
+        register(
+            name = "layout.set_center_deck",
+            effect = AcpEffectClass.UI_WRITE,
+            description = "Switch the primary 16:9 center panel module (AGENT_WORKBENCH, PC_STREAM_FULL, CINEMA_THEATER, HYBRID_SPLIT).",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("module") {
+                        put("type", "string")
+                        putStringArray("enum", CenterDeckModule.entries.map { it.name })
+                    }
+                }
+                putStringArray("required", listOf("module"))
+            },
+        ) { args ->
+            val raw = args.str("module").orEmpty().trim()
+            val mod = parseEnumLoose(CenterDeckModule.entries, raw)
+                ?: return@register invalidArg(
+                    "layout.set_center_deck",
+                    AcpEffectClass.UI_WRITE,
+                    "Unknown center deck '$raw'",
+                    "Use one of: ${CenterDeckModule.entries.joinToString { it.name }}",
+                )
+            recordUndoPoint()
+            val next = host.dispatch(WorkspaceAction.SetCenterDeckModule(mod))
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "layout.set_center_deck",
+                effect = AcpEffectClass.UI_WRITE,
+                summary = "Switched center deck to ${mod.name}",
+                result = jsonObject { put("centerDeck", next.centerDeckModule.name) },
+            )
+        }
+
+        register(
+            name = "layout.configure_wing",
+            effect = AcpEffectClass.UI_WRITE,
+            description = "Show/hide the left or right curved cockpit wing, change its module (AGENT_QUEUE, ENVIRONMENT_CONTROLS, PC_STREAM_PREVIEW, CINEMA_NOW_PLAYING, TELEMETRY_SUMMARY), or adjust cockpit curve degrees (10..38) and wing width dp (280..520).",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("side") {
+                        put("type", "string")
+                        putStringArray("enum", listOf("LEFT", "RIGHT"))
+                    }
+                    putObject("visible") { put("type", "boolean") }
+                    putObject("module") {
+                        put("type", "string")
+                        putStringArray("enum", WingSlotModule.entries.map { it.name })
+                    }
+                    putObject("curveDegrees") { put("type", "number") }
+                    putObject("widthDp") { put("type", "integer") }
+                }
+            },
+        ) { args ->
+            val sideRaw = args.str("side")?.trim()
+            val side = sideRaw?.let { parseEnumLoose(WingSlotSide.entries, it) }
+            val visible = args.bool("visible")
+            val moduleRaw = args.str("module")?.trim()
+            val module = moduleRaw?.let { parseEnumLoose(WingSlotModule.entries, it) }
+            val curve = args.float("curveDegrees")
+            val width = args.int("widthDp")
+
+            if (sideRaw != null && side == null) {
+                return@register invalidArg("layout.configure_wing", AcpEffectClass.UI_WRITE, "Invalid side '$sideRaw'", "Use LEFT or RIGHT")
+            }
+            if (moduleRaw != null && module == null) {
+                return@register invalidArg("layout.configure_wing", AcpEffectClass.UI_WRITE, "Invalid wing module '$moduleRaw'", "Use one of: ${WingSlotModule.entries.joinToString { it.name }}")
+            }
+            if ((visible != null || module != null) && side == null) {
+                return@register invalidArg("layout.configure_wing", AcpEffectClass.UI_WRITE, "Missing side when changing visibility or module", "Specify side='LEFT' or 'RIGHT'")
+            }
+            if (visible == null && module == null && curve == null && width == null) {
+                return@register invalidArg("layout.configure_wing", AcpEffectClass.UI_WRITE, "No wing parameter supplied", "Pass visible, module, curveDegrees, or widthDp")
+            }
+
+            recordUndoPoint()
+            var next = host.getState()
+            if (side != null && visible != null) {
+                next = host.dispatch(WorkspaceAction.SetWingVisible(side, visible))
+            }
+            if (side != null && module != null) {
+                next = host.dispatch(WorkspaceAction.BindWingSlot(side, module))
+            }
+            if (curve != null) {
+                next = host.dispatch(WorkspaceAction.SetWingCurveDegrees(curve))
+            }
+            if (width != null) {
+                next = host.dispatch(WorkspaceAction.SetWingWidthDp(width))
+            }
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "layout.configure_wing",
+                effect = AcpEffectClass.UI_WRITE,
+                summary = "Updated cockpit wing configuration",
+                result = jsonObject {
+                    put("leftVisible", next.leftWingVisible)
+                    put("leftModule", next.leftWingModule.name)
+                    put("rightVisible", next.rightWingVisible)
+                    put("rightModule", next.rightWingModule.name)
+                    put("curveDegrees", next.effectiveWingCurveDegrees)
+                    put("widthDp", next.effectiveWingWidthDp)
+                },
+            )
+        }
+
+        register(
+            name = "layout.toggle_overhead_deck",
+            effect = AcpEffectClass.UI_WRITE,
+            description = "Expand or collapse the top overhead status deck.",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("expanded") { put("type", "boolean") }
+                }
+            },
+        ) { args ->
+            val desired = args.bool("expanded")
+            val current = host.getState().expandedTopDeck
+            val next = if (desired == null || desired != current) {
+                recordUndoPoint()
+                host.dispatch(WorkspaceAction.ToggleExpandedTopDeck)
+            } else {
+                host.getState()
+            }
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "layout.toggle_overhead_deck",
+                effect = AcpEffectClass.UI_WRITE,
+                summary = if (next.expandedTopDeck) "Overhead deck expanded" else "Overhead deck collapsed",
+                result = jsonObject { put("expanded", next.expandedTopDeck) },
+            )
+        }
+
+        register(
+            name = "layout.toggle_hybrid_overlay",
+            effect = AcpEffectClass.UI_WRITE,
+            description = "Switch hybrid workspace between side-by-side split and floating HUD overlay.",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("overlay") { put("type", "boolean") }
+                }
+            },
+        ) { args ->
+            val desired = args.bool("overlay")
+            val current = host.getState().hybridOverlayMode
+            val next = if (desired == null || desired != current) {
+                recordUndoPoint()
+                host.dispatch(WorkspaceAction.ToggleHybridOverlayMode)
+            } else {
+                host.getState()
+            }
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "layout.toggle_hybrid_overlay",
+                effect = AcpEffectClass.UI_WRITE,
+                summary = if (next.hybridOverlayMode) "Hybrid overlay mode ON" else "Hybrid split mode ON",
+                result = jsonObject { put("hybridOverlayMode", next.hybridOverlayMode) },
+            )
+        }
+
+        register(
+            name = "window.set_open",
+            effect = AcpEffectClass.UI_WRITE,
+            description = "Open or close an auxiliary spatial window (stream, cinema, dashboard, volume, devtools, left_wing, right_wing).",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("window") {
+                        put("type", "string")
+                        putStringArray("enum", listOf("stream", "cinema", "dashboard", "volume", "devtools", "left_wing", "right_wing"))
+                    }
+                    putObject("open") { put("type", "boolean") }
+                }
+                putStringArray("required", listOf("window", "open"))
+            },
+        ) { args ->
+            val key = args.str("window").orEmpty().trim().lowercase()
+            val open = args.bool("open")
+                ?: return@register invalidArg("window.set_open", AcpEffectClass.UI_WRITE, "Missing boolean 'open'", "Pass open=true or open=false")
+            val outcome = host.openOrCloseWindow(key, open)
+            AcpExecutionEnvelope(
+                ok = outcome.ok,
+                tool = "window.set_open",
+                effect = AcpEffectClass.UI_WRITE,
+                summary = outcome.summary,
+                result = outcome.payload,
+                error = outcome.error,
+                fixHint = outcome.fixHint,
+            )
+        }
+
+        register(
+            name = "theme.set_ui_skin",
+            effect = AcpEffectClass.UI_WRITE,
+            description = "Switch the spatial UI glass theme (AUTO, ALPINE_GLASS, MIDNIGHT_COCKPIT, WARM_ATELIER, MR_ADAPTIVE, CYBER_HUD, ZEN_PAPER).",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("skin") {
+                        put("type", "string")
+                        putStringArray("enum", listOf("AUTO") + SpatialUiThemeId.entries.map { it.name })
+                    }
+                }
+                putStringArray("required", listOf("skin"))
+            },
+        ) { args ->
+            val raw = args.str("skin").orEmpty().trim()
+            val themeId = if (raw.equals("AUTO", ignoreCase = true) || raw.isEmpty()) {
+                null
+            } else {
+                parseEnumLoose(SpatialUiThemeId.entries, raw)
+                    ?: return@register invalidArg(
+                        "theme.set_ui_skin",
+                        AcpEffectClass.UI_WRITE,
+                        "Unknown UI skin '$raw'",
+                        "Use AUTO or one of: ${SpatialUiThemeId.entries.joinToString { it.name }}",
+                    )
+            }
+            recordUndoPoint()
+            val next = host.dispatch(WorkspaceAction.SetUiThemeOverride(themeId))
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "theme.set_ui_skin",
+                effect = AcpEffectClass.UI_WRITE,
+                summary = "Switched UI skin to ${next.effectiveUiTheme.name}",
+                result = jsonObject {
+                    put("uiThemeOverride", next.uiThemeOverride?.name ?: "AUTO")
+                    put("effectiveUiTheme", next.effectiveUiTheme.name)
+                },
+            )
+        }
+
+        register(
+            name = "environment.switch",
+            effect = AcpEffectClass.UI_WRITE,
+            description = "Switch spatial immersion/environment: 'shared_space' (PICO OS 6 native system environment), 'mr_passthrough' (Mixed Reality passthrough), 'pico_system_env_picker' (open PICO OS 6 environment picker), or a built-in pack id.",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("target") { put("type", "string") }
+                }
+                putStringArray("required", listOf("target"))
+            },
+        ) { args ->
+            val target = args.str("target").orEmpty().trim().lowercase()
+            if (target.isEmpty()) {
+                return@register invalidArg(
+                    "environment.switch",
+                    AcpEffectClass.UI_WRITE,
+                    "Missing non-empty 'target'",
+                    "Use shared_space, mr_passthrough, pico_system_env_picker, or a pack id.",
+                )
+            }
+            when (target) {
+                "shared_space", "pico_shared_space", "exit_stage" -> {
+                    recordUndoPoint()
+                    val next = host.dispatch(WorkspaceAction.ExitStage)
+                    AcpExecutionEnvelope(
+                        ok = true,
+                        tool = "environment.switch",
+                        effect = AcpEffectClass.UI_WRITE,
+                        summary = "Returned to Shared Space (native PICO OS 6 environment)",
+                        result = jsonObject { put("spaceMode", next.spaceModeLabel) },
+                    )
+                }
+                "mr", "mr_passthrough", "passthrough", EnvironmentPackRegistry.ID_MR_PASSTHROUGH -> {
+                    recordUndoPoint()
+                    val next = host.dispatch(WorkspaceAction.SwitchSceneOnly(EnvironmentPackRegistry.ID_MR_PASSTHROUGH))
+                    AcpExecutionEnvelope(
+                        ok = true,
+                        tool = "environment.switch",
+                        effect = AcpEffectClass.UI_WRITE,
+                        summary = "Entered MR Passthrough mode",
+                        result = jsonObject {
+                            put("spaceMode", next.spaceModeLabel)
+                            put("environmentPackId", next.activeEnvironmentPackId)
+                        },
+                    )
+                }
+                "pico_system_env_picker", "system_picker" -> {
+                    recordUndoPoint()
+                    host.dispatch(WorkspaceAction.ExitStage)
+                    val res = host.openPicoSystemEnvironmentPicker()
+                    AcpExecutionEnvelope(
+                        ok = res.ok,
+                        tool = "environment.switch",
+                        effect = AcpEffectClass.UI_WRITE,
+                        summary = res.summary,
+                        result = res.payload,
+                        error = res.error,
+                    )
+                }
+                else -> {
+                    val match = host.getState().environmentPacks.firstOrNull {
+                        it.id.equals(target, ignoreCase = true) ||
+                            it.nameEn.contains(target, ignoreCase = true) ||
+                            it.nameZh.contains(target, ignoreCase = true)
+                    } ?: return@register invalidArg(
+                        "environment.switch",
+                        AcpEffectClass.UI_WRITE,
+                        "Unknown environment target '$target'",
+                        "Use shared_space, mr_passthrough, pico_system_env_picker, or call workspace.list_capabilities.",
+                    )
+                    recordUndoPoint()
+                    val next = host.dispatch(WorkspaceAction.SwitchSceneOnly(match.id))
+                    AcpExecutionEnvelope(
+                        ok = true,
+                        tool = "environment.switch",
+                        effect = AcpEffectClass.UI_WRITE,
+                        summary = "Switched environment to ${match.nameEn}",
+                        result = jsonObject {
+                            put("environmentPackId", next.activeEnvironmentPackId)
+                            put("spaceMode", next.spaceModeLabel)
+                        },
+                    )
+                }
+            }
+        }
+
+        register(
+            name = "app.set_language",
+            effect = AcpEffectClass.UI_WRITE,
+            description = "Set app display language ('zh', 'en', or 'system').",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("language") {
+                        put("type", "string")
+                        putStringArray("enum", listOf("zh", "en", "system"))
+                    }
+                }
+                putStringArray("required", listOf("language"))
+            },
+        ) { args ->
+            val raw = args.str("language").orEmpty().trim().lowercase()
+            val lang = when (raw) {
+                "zh", "zh-cn", "chinese" -> AppLanguage.ZH_CN
+                "en", "en-us", "english" -> AppLanguage.EN_US
+                "system", "auto" -> AppLanguage.SYSTEM
+                else -> return@register invalidArg("app.set_language", AcpEffectClass.UI_WRITE, "Unsupported language '$raw'", "Use zh, en, or system")
+            }
+            recordUndoPoint()
+            val next = host.dispatch(WorkspaceAction.SetLanguage(lang))
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "app.set_language",
+                effect = AcpEffectClass.UI_WRITE,
+                summary = "Language set to ${next.language.name}",
+                result = jsonObject { put("language", next.language.name) },
+            )
+        }
+
+        register(
+            name = "input.configure",
+            effect = AcpEffectClass.UI_WRITE,
+            description = "Configure spatial input: controlMode ('eye_gaze_pinch' or 'hand_laser_precision'), eyeGazeCursor (bool), longPinchRightClick (bool), streamMouseMode (bool), or openSystemDialog (bool) to launch PICO OS 6 interaction settings.",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("controlMode") {
+                        put("type", "string")
+                        putStringArray("enum", listOf("eye_gaze_pinch", "hand_laser_precision"))
+                    }
+                    putObject("eyeGazeCursor") { put("type", "boolean") }
+                    putObject("longPinchRightClick") { put("type", "boolean") }
+                    putObject("streamMouseMode") { put("type", "boolean") }
+                    putObject("openSystemDialog") { put("type", "boolean") }
+                }
+            },
+        ) { args ->
+            val parsedMode = args.str("controlMode")?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                when (raw.lowercase()) {
+                    "eye_gaze_pinch", "eye", "gaze" -> StreamControlMode.EYE_GAZE_PINCH
+                    "hand_laser_precision", "hand_laser", "laser" -> StreamControlMode.HAND_LASER_PRECISION
+                    else -> return@register invalidArg("input.configure", AcpEffectClass.UI_WRITE, "Invalid controlMode '$raw'", "Use eye_gaze_pinch or hand_laser_precision")
+                }
+            }
+            val eyeCursor = args.bool("eyeGazeCursor")
+            val longPinch = args.bool("longPinchRightClick")
+            val mouseMode = args.bool("streamMouseMode")
+            val openDialog = args.bool("openSystemDialog") == true
+            var next = host.getState()
+            val willMutate = (parsedMode != null && parsedMode != next.streamControlMode) ||
+                (eyeCursor != null && eyeCursor != next.eyeGazeCursorEnabled) ||
+                (longPinch != null && longPinch != next.longPinchRightClickEnabled) ||
+                (mouseMode != null && mouseMode != next.streamMouseModeEnabled)
+            if (willMutate) recordUndoPoint()
+            parsedMode?.let { mode ->
+                if (next.streamControlMode != mode) next = host.dispatch(WorkspaceAction.SetStreamControlMode(mode))
+            }
+            eyeCursor?.let { desired ->
+                if (next.eyeGazeCursorEnabled != desired) next = host.dispatch(WorkspaceAction.ToggleEyeGazeCursor)
+            }
+            longPinch?.let { desired ->
+                if (next.longPinchRightClickEnabled != desired) next = host.dispatch(WorkspaceAction.ToggleLongPinchRightClick)
+            }
+            mouseMode?.let { desired ->
+                if (next.streamMouseModeEnabled != desired) next = host.dispatch(WorkspaceAction.ToggleStreamMouseMode)
+            }
+            var dialogNote: String? = null
+            if (openDialog) {
+                dialogNote = host.openPicoInteractionDialog().summary
+            }
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "input.configure",
+                effect = AcpEffectClass.UI_WRITE,
+                summary = dialogNote ?: "Updated spatial input configuration (${next.streamControlMode.name})",
+                result = jsonObject {
+                    put("controlMode", next.streamControlMode.name)
+                    put("eyeGazeCursor", next.eyeGazeCursorEnabled)
+                    put("longPinchRightClick", next.longPinchRightClickEnabled)
+                    put("streamMouseMode", next.streamMouseModeEnabled)
+                },
+            )
+        }
+
+        register(
+            name = "cinema.control",
+            effect = AcpEffectClass.UI_WRITE,
+            description = "Control spatial cinema playback: playing (bool), volume (0.0..1.0), aspectRatio ('16:9' or '21:9'), theaterDimming (bool), audioDucking (bool).",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("playing") { put("type", "boolean") }
+                    putObject("volume") { put("type", "number") }
+                    putObject("aspectRatio") {
+                        put("type", "string")
+                        putStringArray("enum", listOf("16:9", "21:9"))
+                    }
+                    putObject("theaterDimming") { put("type", "boolean") }
+                    putObject("audioDucking") { put("type", "boolean") }
+                }
+            },
+        ) { args ->
+            val playing = args.bool("playing")
+            val vol = args.float("volume")?.coerceIn(0f, 1f)
+            val ratio = args.str("aspectRatio")?.trim()?.let { raw ->
+                when (raw) {
+                    "16:9", "WIDESCREEN_16_9" -> CinemaAspectRatio.WIDESCREEN_16_9
+                    "21:9", "CINEMASCOPE_21_9" -> CinemaAspectRatio.CINEMASCOPE_21_9
+                    else -> return@register invalidArg("cinema.control", AcpEffectClass.UI_WRITE, "Invalid aspectRatio '$raw'", "Use 16:9 or 21:9")
+                }
+            }
+            val dim = args.bool("theaterDimming")
+            val duck = args.bool("audioDucking")
+            recordUndoPoint()
+            val next = host.dispatch(
+                WorkspaceAction.UpdateCinemaState { c ->
+                    c.copy(
+                        isPlaying = playing ?: c.isPlaying,
+                        volume = vol ?: c.volume,
+                        aspectRatio = ratio ?: c.aspectRatio,
+                        theaterDimming = dim ?: c.theaterDimming,
+                        audioDuckingEnabled = duck ?: c.audioDuckingEnabled,
+                    )
+                },
+            )
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "cinema.control",
+                effect = AcpEffectClass.UI_WRITE,
+                summary = "Cinema updated (playing=${next.cinemaState.isPlaying}, volume=${(next.cinemaState.volume * 100).toInt()}%)",
+                result = jsonObject {
+                    put("playing", next.cinemaState.isPlaying)
+                    put("volume", next.cinemaState.volume)
+                    put("aspectRatio", next.cinemaState.aspectRatio.label)
+                    put("theaterDimming", next.cinemaState.theaterDimming)
+                    put("audioDucking", next.cinemaState.audioDuckingEnabled)
+                },
+            )
+        }
+
+        register(
+            name = "stream.control",
+            effect = AcpEffectClass.REMOTE_CONTROL,
+            description = "Inspect or control the AetherDesk PC desktop stream: command ('status', 'connect', 'disconnect', 'set_quality'), optional qualityPreset ('coding_sharp', 'smooth', 'bandwidth_saver').",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("command") {
+                        put("type", "string")
+                        putStringArray("enum", listOf("status", "connect", "disconnect", "set_quality"))
+                    }
+                    putObject("qualityPreset") {
+                        put("type", "string")
+                        putStringArray("enum", listOf("coding_sharp", "smooth", "bandwidth_saver"))
+                    }
+                }
+                putStringArray("required", listOf("command"))
+            },
+        ) { args ->
+            val cmd = args.str("command").orEmpty().trim().lowercase()
+            if (cmd == "status") {
+                val st = host.getStreamStatus()
+                return@register AcpExecutionEnvelope(
+                    ok = true,
+                    tool = "stream.control",
+                    effect = AcpEffectClass.READ,
+                    summary = if (st.connected) "PC stream connected (${st.hostName})" else "PC stream disconnected",
+                    result = streamSnapshotJson(st),
+                )
+            }
+            val outcome = host.controlStream(cmd, args.str("qualityPreset"))
+            AcpExecutionEnvelope(
+                ok = outcome.ok,
+                tool = "stream.control",
+                effect = AcpEffectClass.REMOTE_CONTROL,
+                summary = outcome.summary,
+                result = outcome.payload,
+                error = outcome.error,
+                fixHint = outcome.fixHint,
+            )
+        }
+
+        register(
+            name = "stream.send_input",
+            effect = AcpEffectClass.REMOTE_CONTROL,
+            description = "Send remote input to the connected AetherDesk PC stream: action ('click', 'right_click', 'type_text', 'shortcut'), normalized x/y in [0,1], text, or shortcut ('esc', 'tab', 'ctrl_c', 'ctrl_v', 'alt_tab', 'win_d', 'task_mgr').",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("action") {
+                        put("type", "string")
+                        putStringArray("enum", listOf("click", "right_click", "type_text", "shortcut"))
+                    }
+                    putObject("x") { put("type", "number") }
+                    putObject("y") { put("type", "number") }
+                    putObject("text") { put("type", "string") }
+                    putObject("shortcut") { put("type", "string") }
+                }
+                putStringArray("required", listOf("action"))
+            },
+        ) { args ->
+            val action = args.str("action").orEmpty().trim().lowercase()
+            val outcome = host.sendStreamInput(
+                action = action,
+                x = args.float("x"),
+                y = args.float("y"),
+                button = if (action == "right_click") "right" else "left",
+                text = args.str("text"),
+                shortcut = args.str("shortcut"),
+            )
+            AcpExecutionEnvelope(
+                ok = outcome.ok,
+                tool = "stream.send_input",
+                effect = AcpEffectClass.REMOTE_CONTROL,
+                summary = outcome.summary,
+                result = outcome.payload,
+                error = outcome.error,
+                fixHint = outcome.fixHint,
+            )
+        }
+
+        register(
+            name = "a2a.discover_agents",
+            effect = AcpEffectClass.READ,
+            description = "Discover remote AI Agents (codex, claude, agy, pi, etc.) registered on paired AetherDesk A2A Hub peers over E2EE QUIC.",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("skillFilter") { put("type", "string") }
+                }
+            },
+        ) { args ->
+            val agents = host.discoverRemoteAgents(args.str("skillFilter"))
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "a2a.discover_agents",
+                effect = AcpEffectClass.READ,
+                summary = "Discovered ${agents.size} remote A2A agents",
+                result = jsonObject {
+                    put("count", agents.size)
+                    putArray("agents", agents.map { a ->
+                        jsonObject {
+                            put("peerId", a.peerId)
+                            put("peerName", a.peerName)
+                            put("agentId", a.agentId)
+                            put("name", a.name)
+                            put("description", a.description)
+                            put("adapter", a.adapter)
+                            put("available", a.available)
+                            putStringArray("skills", a.skills)
+                        }
+                    })
+                },
+            )
+        }
+
+        register(
+            name = "a2a.send_task",
+            effect = AcpEffectClass.REMOTE_CONTROL,
+            description = "Delegate a task to a remote AI Agent registered on an AetherDesk A2A Hub peer (e.g. agentId='codex', 'claude', 'agy', or 'pi').",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("agentId") { put("type", "string") }
+                    putObject("prompt") { put("type", "string") }
+                    putObject("peerRef") { put("type", "string") }
+                }
+                putStringArray("required", listOf("agentId", "prompt"))
+            },
+        ) { args ->
+            val agentId = args.str("agentId").orEmpty().trim()
+            val prompt = args.str("prompt").orEmpty().trim()
+            if (agentId.isEmpty() || prompt.isEmpty()) {
+                return@register invalidArg("a2a.send_task", AcpEffectClass.REMOTE_CONTROL, "agentId and prompt are required", "Call a2a.discover_agents first to see available agentId values.")
+            }
+            val res = host.sendRemoteA2aTask(agentId, prompt, args.str("peerRef"))
+            AcpExecutionEnvelope(
+                ok = res.ok,
+                tool = "a2a.send_task",
+                effect = AcpEffectClass.REMOTE_CONTROL,
+                summary = if (res.ok) "Remote agent '$agentId' replied (${res.state})" else "Remote agent '$agentId' failed: ${res.error}",
+                result = jsonObject {
+                    put("taskId", res.taskId)
+                    put("state", res.state)
+                    put("replyText", res.replyText)
+                },
+                error = res.error,
+            )
+        }
+
+        register(
+            name = "a2a.get_or_cancel_task",
+            effect = AcpEffectClass.REMOTE_CONTROL,
+            description = "Inspect or cancel an active remote A2A task by taskId and agentId.",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("taskId") { put("type", "string") }
+                    putObject("agentId") { put("type", "string") }
+                    putObject("cancel") { put("type", "boolean") }
+                    putObject("peerRef") { put("type", "string") }
+                }
+                putStringArray("required", listOf("taskId", "agentId"))
+            },
+        ) { args ->
+            val taskId = args.str("taskId").orEmpty().trim()
+            val agentId = args.str("agentId").orEmpty().trim()
+            val cancel = args.bool("cancel") ?: false
+            if (taskId.isEmpty() || agentId.isEmpty()) {
+                return@register invalidArg("a2a.get_or_cancel_task", AcpEffectClass.REMOTE_CONTROL, "taskId and agentId are required", "Provide taskId returned by a2a.send_task.")
+            }
+            val res = host.queryOrCancelRemoteA2aTask(taskId, agentId, cancel, args.str("peerRef"))
+            AcpExecutionEnvelope(
+                ok = res.ok,
+                tool = "a2a.get_or_cancel_task",
+                effect = AcpEffectClass.REMOTE_CONTROL,
+                summary = if (res.ok) "Task $taskId state=${res.state}" else "Task query failed: ${res.error}",
+                result = jsonObject {
+                    put("taskId", res.taskId.ifBlank { taskId })
+                    put("state", res.state)
+                    put("replyText", res.replyText)
+                },
+                error = res.error,
+            )
+        }
+
+        register(
+            name = "web.search",
+            effect = AcpEffectClass.READ,
+            description = "Search the live web for current news, documentation, weather, or factual answers. Returns structured titles, URLs, and snippets.",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("query") { put("type", "string") }
+                    putObject("maxResults") { put("type", "integer") }
+                    putObject("lang") { put("type", "string") }
+                }
+                putStringArray("required", listOf("query"))
+            },
+        ) { args ->
+            val query = args.str("query").orEmpty().trim()
+            if (query.isEmpty()) {
+                return@register invalidArg("web.search", AcpEffectClass.READ, "Missing search query", "Pass a non-empty 'query' string.")
+            }
+            val limit = (args.int("maxResults") ?: 5).coerceIn(1, 8)
+            val lang = args.str("lang")?.trim()?.ifEmpty { "zh-CN" } ?: "zh-CN"
+            val items = host.webSearch(query, limit, lang)
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "web.search",
+                effect = AcpEffectClass.READ,
+                summary = "Found ${items.size} web results for '$query'",
+                result = jsonObject {
+                    put("query", query)
+                    put("count", items.size)
+                    putArray("results", items.map { item ->
+                        jsonObject {
+                            put("title", item.title)
+                            put("url", item.url)
+                            put("snippet", item.snippet)
+                            put("source", item.source)
+                        }
+                    })
+                },
+            )
+        }
+
+        register(
+            name = "agent.spawn_subagent",
+            effect = AcpEffectClass.READ,
+            description = "Delegate one or up to 3 independent research/analysis subtasks to isolated child subagents (with web.search, A2A discovery, MCP, and Skills access; non-recursive). Pass either 'role'+'prompt' or 'tasks' array.",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("role") { put("type", "string") }
+                    putObject("prompt") { put("type", "string") }
+                    putObject("tasks") {
+                        put("type", "array")
+                        putObject("items") {
+                            put("type", "object")
+                            putObject("properties") {
+                                putObject("role") { put("type", "string") }
+                                putObject("prompt") { put("type", "string") }
+                            }
+                            putStringArray("required", listOf("prompt"))
+                        }
+                    }
+                }
+            },
+        ) { args ->
+            val parsedTasks = ArrayList<AcpSubagentTaskSpec>()
+            args.arr("tasks")?.items.orEmpty().forEachIndexed { idx, item ->
+                val obj = item as? JsonObject ?: return@forEachIndexed
+                val p = obj.str("prompt").orEmpty().trim()
+                if (p.isNotEmpty()) {
+                    parsedTasks += AcpSubagentTaskSpec(
+                        role = obj.str("role").orEmpty().trim().ifEmpty { "Subagent-${idx + 1}" },
+                        prompt = p,
+                    )
+                }
+            }
+            if (parsedTasks.isEmpty()) {
+                val p = args.str("prompt").orEmpty().trim()
+                if (p.isNotEmpty()) {
+                    parsedTasks += AcpSubagentTaskSpec(
+                        role = args.str("role").orEmpty().trim().ifEmpty { "Research Subagent" },
+                        prompt = p,
+                    )
+                }
+            }
+            if (parsedTasks.isEmpty()) {
+                return@register invalidArg(
+                    "agent.spawn_subagent",
+                    AcpEffectClass.READ,
+                    "Missing subagent prompt or tasks",
+                    "Pass prompt='...' (with optional role) or tasks=[{role, prompt}].",
+                )
+            }
+            val bounded = parsedTasks.take(3)
+            val reports = host.runSubagents(bounded)
+            val okCount = reports.count { it.ok }
+            AcpExecutionEnvelope(
+                ok = okCount > 0,
+                tool = "agent.spawn_subagent",
+                effect = AcpEffectClass.READ,
+                summary = "Completed $okCount/${reports.size} subagent task(s)",
+                result = jsonObject {
+                    put("count", reports.size)
+                    putArray("reports", reports.map { r ->
+                        jsonObject {
+                            put("role", r.role)
+                            put("ok", r.ok)
+                            put("replyText", r.replyText)
+                            put("toolCount", r.toolCount)
+                            if (r.error != null) put("error", r.error)
+                        }
+                    })
+                },
+                error = if (okCount == 0) reports.firstOrNull()?.error ?: "All subagents failed" else null,
+            )
+        }
+
+        register(
+            name = "mcp.list_servers",
+            effect = AcpEffectClass.READ,
+            description = "List configured local/remote MCP servers and discover their exposed tools via JSON-RPC 2.0 tools/list.",
+            schema = emptySchema(),
+        ) {
+            val servers = host.listMcpServers()
+            val totalTools = servers.sumOf { it.tools.size }
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "mcp.list_servers",
+                effect = AcpEffectClass.READ,
+                summary = "Inspected ${servers.size} MCP server(s), $totalTools tool(s)",
+                result = jsonObject {
+                    put("count", servers.size)
+                    putArray("servers", servers.map { s ->
+                        jsonObject {
+                            put("name", s.name)
+                            put("endpointUrl", s.endpointUrl)
+                            put("connected", s.connected)
+                            if (s.error != null) put("error", s.error)
+                            putArray("tools", s.tools.map { t ->
+                                jsonObject {
+                                    put("name", t.name)
+                                    put("description", t.description)
+                                }
+                            })
+                        }
+                    })
+                },
+            )
+        }
+
+        register(
+            name = "mcp.call_tool",
+            effect = AcpEffectClass.REMOTE_CONTROL,
+            description = "Invoke a tool on a configured MCP server via JSON-RPC 2.0 tools/call.",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("server") { put("type", "string") }
+                    putObject("tool") { put("type", "string") }
+                    putObject("arguments") { put("type", "object") }
+                }
+                putStringArray("required", listOf("server", "tool"))
+            },
+        ) { args ->
+            val server = args.str("server").orEmpty().trim()
+            val tool = args.str("tool").orEmpty().trim()
+            if (server.isEmpty() || tool.isEmpty()) {
+                return@register invalidArg("mcp.call_tool", AcpEffectClass.REMOTE_CONTROL, "server and tool are required", "Call mcp.list_servers first to inspect available servers and tools.")
+            }
+            val toolArgs = args.obj("arguments") ?: JsonObject()
+            val outcome = host.callMcpTool(server, tool, toolArgs)
+            AcpExecutionEnvelope(
+                ok = outcome.ok,
+                tool = "mcp.call_tool",
+                effect = AcpEffectClass.REMOTE_CONTROL,
+                summary = outcome.summary,
+                result = outcome.payload,
+                error = outcome.error,
+                fixHint = outcome.fixHint,
+            )
+        }
+
+        register(
+            name = "skills.list",
+            effect = AcpEffectClass.READ,
+            description = "List all available built-in, local device, and discovered remote A2A agent skills.",
+            schema = emptySchema(),
+        ) {
+            val skills = host.listSkills()
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "skills.list",
+                effect = AcpEffectClass.READ,
+                summary = "Listed ${skills.size} available skill(s)",
+                result = jsonObject {
+                    put("count", skills.size)
+                    putArray("skills", skills.map { sk ->
+                        jsonObject {
+                            put("id", sk.id)
+                            put("name", sk.name)
+                            put("description", sk.description)
+                            put("source", sk.source)
+                        }
+                    })
+                },
+            )
+        }
+
+        register(
+            name = "skills.load",
+            effect = AcpEffectClass.READ,
+            description = "Load the full instruction document for a specific skill by its skillId.",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("skillId") { put("type", "string") }
+                }
+                putStringArray("required", listOf("skillId"))
+            },
+        ) { args ->
+            val id = args.str("skillId").orEmpty().trim()
+            if (id.isEmpty()) {
+                return@register invalidArg("skills.load", AcpEffectClass.READ, "Missing skillId", "Call skills.list first.")
+            }
+            val doc = host.loadSkill(id)
+                ?: return@register AcpExecutionEnvelope(
+                    ok = false,
+                    tool = "skills.load",
+                    effect = AcpEffectClass.READ,
+                    summary = "Skill '$id' not found",
+                    error = "SKILL_NOT_FOUND",
+                    fixHint = "Call skills.list to see valid skill IDs.",
+                )
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "skills.load",
+                effect = AcpEffectClass.READ,
+                summary = "Loaded skill '${doc.name}' (${doc.source})",
+                result = jsonObject {
+                    put("id", doc.id)
+                    put("name", doc.name)
+                    put("source", doc.source)
+                    put("instructions", doc.instructions)
+                },
+            )
+        }
+
+        register(
+            name = "web.fetch",
+            effect = AcpEffectClass.READ,
+            description = "Safely fetch and extract readable text from a public HTTPS web page URL (blocks private/loopback hosts).",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("url") { put("type", "string") }
+                    putObject("maxChars") { put("type", "integer") }
+                }
+                putStringArray("required", listOf("url"))
+            },
+        ) { args ->
+            val url = args.str("url").orEmpty().trim()
+            if (url.isEmpty()) {
+                return@register invalidArg("web.fetch", AcpEffectClass.READ, "Missing url", "Pass a public https:// URL.")
+            }
+            val maxChars = (args.int("maxChars") ?: 5_000).coerceIn(500, 10_000)
+            val fetched = host.webFetch(url, maxChars)
+            AcpExecutionEnvelope(
+                ok = fetched.ok,
+                tool = "web.fetch",
+                effect = AcpEffectClass.READ,
+                summary = if (fetched.ok) "Fetched '${fetched.title.ifBlank { fetched.url }}' (${fetched.content.length} chars)" else "Web fetch failed: ${fetched.error}",
+                result = jsonObject {
+                    put("url", fetched.url)
+                    put("title", fetched.title)
+                    put("content", fetched.content)
+                },
+                error = fetched.error,
+            )
+        }
+
+        register(
+            name = "workspace.list_files",
+            effect = AcpEffectClass.READ,
+            description = "List files and notes stored inside the app-private agent workspace sandbox (e.g. notes/, skills/, tasks/).",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("subDir") { put("type", "string") }
+                }
+            },
+        ) { args ->
+            val subDir = args.str("subDir").orEmpty().trim()
+            val files = host.listWorkspaceFiles(subDir)
+            AcpExecutionEnvelope(
+                ok = true,
+                tool = "workspace.list_files",
+                effect = AcpEffectClass.READ,
+                summary = "Listed ${files.size} workspace file(s)",
+                result = jsonObject {
+                    put("subDir", subDir)
+                    put("count", files.size)
+                    putArray("files", files.map { f ->
+                        jsonObject {
+                            put("path", f.path)
+                            put("sizeBytes", f.sizeBytes)
+                            put("lastModifiedMs", f.lastModifiedMs)
+                            put("isDirectory", f.isDirectory)
+                        }
+                    })
+                },
+            )
+        }
+
+        register(
+            name = "workspace.read_file",
+            effect = AcpEffectClass.READ,
+            description = "Read UTF-8 text from a file inside the app-private agent workspace sandbox (relative path only).",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("path") { put("type", "string") }
+                    putObject("maxChars") { put("type", "integer") }
+                }
+                putStringArray("required", listOf("path"))
+            },
+        ) { args ->
+            val path = args.str("path").orEmpty().trim()
+            if (path.isEmpty()) {
+                return@register invalidArg("workspace.read_file", AcpEffectClass.READ, "Missing path", "Pass a relative path inside the workspace sandbox, e.g. 'notes/todo.md'.")
+            }
+            val maxChars = (args.int("maxChars") ?: 12_000).coerceIn(256, 32_000)
+            val outcome = host.readWorkspaceFile(path, maxChars)
+            AcpExecutionEnvelope(
+                ok = outcome.ok,
+                tool = "workspace.read_file",
+                effect = AcpEffectClass.READ,
+                summary = outcome.summary,
+                result = outcome.payload,
+                error = outcome.error,
+                fixHint = outcome.fixHint,
+            )
+        }
+
+        register(
+            name = "workspace.write_file",
+            effect = AcpEffectClass.UI_WRITE,
+            description = "Create, overwrite, or append a UTF-8 text/Markdown/JSON file inside the app-private agent workspace sandbox (max 256KB).",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("path") { put("type", "string") }
+                    putObject("content") { put("type", "string") }
+                    putObject("append") { put("type", "boolean") }
+                }
+                putStringArray("required", listOf("path", "content"))
+            },
+        ) { args ->
+            val path = args.str("path").orEmpty().trim()
+            val content = args.str("content") ?: ""
+            val append = args.bool("append") ?: false
+            if (path.isEmpty()) {
+                return@register invalidArg("workspace.write_file", AcpEffectClass.UI_WRITE, "Missing path", "Pass a relative path like 'notes/summary.md'.")
+            }
+            val outcome = host.writeWorkspaceFile(path, content, append)
+            AcpExecutionEnvelope(
+                ok = outcome.ok,
+                tool = "workspace.write_file",
+                effect = AcpEffectClass.UI_WRITE,
+                summary = outcome.summary,
+                result = outcome.payload,
+                error = outcome.error,
+                fixHint = outcome.fixHint,
+            )
+        }
+
+        register(
+            name = "workspace.delete_file",
+            effect = AcpEffectClass.UI_WRITE,
+            description = "Delete a file inside the app-private agent workspace sandbox.",
+            schema = jsonObject {
+                put("type", "object")
+                putObject("properties") {
+                    putObject("path") { put("type", "string") }
+                }
+                putStringArray("required", listOf("path"))
+            },
+        ) { args ->
+            val path = args.str("path").orEmpty().trim()
+            if (path.isEmpty()) {
+                return@register invalidArg("workspace.delete_file", AcpEffectClass.UI_WRITE, "Missing path", "Pass a relative file path to delete.")
+            }
+            val outcome = host.deleteWorkspaceFile(path)
+            AcpExecutionEnvelope(
+                ok = outcome.ok,
+                tool = "workspace.delete_file",
+                effect = AcpEffectClass.UI_WRITE,
+                summary = outcome.summary,
+                result = outcome.payload,
+                error = outcome.error,
+                fixHint = outcome.fixHint,
+            )
+        }
+    }
+
+    private fun emptySchema(): JsonObject = jsonObject {
+        put("type", "object")
+        putObject("properties") {}
+    }
+
+    private fun invalidArg(
+        tool: String,
+        effect: AcpEffectClass,
+        error: String,
+        fixHint: String,
+    ): AcpExecutionEnvelope = AcpExecutionEnvelope(
+        ok = false,
+        tool = tool,
+        effect = effect,
+        summary = error,
+        error = error,
+        fixHint = fixHint,
+    )
+
+    private fun <T : Enum<T>> parseEnumLoose(values: List<T>, raw: String): T? {
+        val norm = raw.trim().replace('-', '_').replace(' ', '_')
+        return values.firstOrNull { it.name.equals(norm, ignoreCase = true) }
+    }
+
+    private fun stateSnapshotJson(
+        s: WorkspaceState,
+        stream: AcpStreamStatusSnapshot,
+    ): JsonObject = jsonObject {
+        put("topology", s.activeWindowTopology.name)
+        put("centerDeck", s.centerDeckModule.name)
+        put("spaceMode", s.spaceModeLabel)
+        put("stageMode", s.activeStageMode?.name ?: "SHARED_SPACE")
+        put("environmentPackId", s.activeEnvironmentPackId)
+        put("uiTheme", s.effectiveUiTheme.name)
+        put("language", s.language.name)
+        put("leftWingVisible", s.leftWingVisible)
+        put("leftWingModule", s.leftWingModule.name)
+        put("rightWingVisible", s.rightWingVisible)
+        put("rightWingModule", s.rightWingModule.name)
+        put("wingCurveDegrees", s.effectiveWingCurveDegrees)
+        put("wingWidthDp", s.effectiveWingWidthDp)
+        put("expandedTopDeck", s.expandedTopDeck)
+        put("hybridOverlayMode", s.hybridOverlayMode)
+        put("streamControlMode", s.streamControlMode.name)
+        put("eyeGazeCursorEnabled", s.eyeGazeCursorEnabled)
+        put("longPinchRightClickEnabled", s.longPinchRightClickEnabled)
+        put("streamMouseModeEnabled", s.streamMouseModeEnabled)
+        putStringArray("openWindowIds", s.openWindowIds.toList().sorted())
+        putObject("cinema") {
+            put("playing", s.cinemaState.isPlaying)
+            put("volume", s.cinemaState.volume)
+            put("aspectRatio", s.cinemaState.aspectRatio.label)
+            put("theaterDimming", s.cinemaState.theaterDimming)
+            put("audioDucking", s.cinemaState.audioDuckingEnabled)
+        }
+        put("stream", streamSnapshotJson(stream))
+    }
+
+    private fun streamSnapshotJson(st: AcpStreamStatusSnapshot): JsonObject = jsonObject {
+        put("paired", st.paired)
+        put("hostId", st.hostId)
+        put("hostName", st.hostName)
+        put("directAddr", st.directAddr)
+        put("connected", st.connected)
+        put("connecting", st.connecting)
+        put("fps", st.fps)
+        put("rttMs", st.rttMs)
+        put("qualityPreset", st.qualityPreset)
+    }
+}

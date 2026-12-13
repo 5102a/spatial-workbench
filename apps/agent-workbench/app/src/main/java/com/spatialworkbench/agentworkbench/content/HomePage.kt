@@ -1,7 +1,13 @@
 package com.spatialworkbench.agentworkbench.content
 
+import android.Manifest
+import android.app.Activity
+import android.content.ContextWrapper
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.util.Log
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -13,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,6 +37,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,8 +71,13 @@ import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
 import com.spatialworkbench.agentworkbench.i18n.WorkbenchLocalizer
 import com.spatialworkbench.agentworkbench.i18n.WorkbenchStrings
 import com.spatialworkbench.agentworkbench.input.InputSourceModality
+import com.spatialworkbench.acp.AcpActionOutcome
 import com.spatialworkbench.agentworkbench.platform.AetherStreamBridge
+import com.spatialworkbench.agentworkbench.platform.AgentCoordinatorUiState
 import com.spatialworkbench.agentworkbench.platform.CompanionBridgeClient
+import com.spatialworkbench.agentworkbench.platform.SpatialAgentCoordinator
+import com.spatialworkbench.agentworkbench.platform.SpatialUiBridge
+import com.spatialworkbench.agentworkbench.platform.VoiceAssistantUiState
 import com.spatialworkbench.agentworkbench.platform.WorkspacePrefsStore
 import com.spatialworkbench.agentworkbench.spatialkit.AetherPairedHostSummary
 import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
@@ -116,6 +129,8 @@ fun HomePage() {
     val state by SpatialWorkspaceStore.state.collectAsState()
     val loadingTask by SpatialWorkspaceStore.loadingTask.collectAsState()
     val aetherHost by SpatialWorkspaceStore.aetherHost.collectAsState()
+    val agentState by SpatialAgentCoordinator.state.collectAsState()
+    val voiceState by SpatialAgentCoordinator.voiceState.collectAsState()
     val strings = remember(state.language) { WorkbenchLocalizer.stringsFor(state.language) }
     val summary = remember(state) { AppRuntimeSummary.from(state) }
     val navigator = LocalSpatialNavigator.current
@@ -127,6 +142,7 @@ fun HomePage() {
 
     LaunchedEffect(Unit) {
         AetherStreamBridge.client(context)
+        SpatialAgentCoordinator.ensureInitialized(context)
         val pairedAether = WorkspacePrefsStore.loadAetherTarget(context)
         if (pairedAether.hostId.isNotBlank()) {
             SpatialWorkspaceStore.updateAetherHost {
@@ -241,7 +257,16 @@ fun HomePage() {
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                SpatialAgentCoordinator.refreshVoicePermissions()
+                SpatialAgentCoordinator.setForegroundActive(true)
+            }
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                SpatialAgentCoordinator.setForegroundActive(false)
+            }
             if (event == Lifecycle.Event.ON_DESTROY) {
+                SpatialAgentCoordinator.setForegroundActive(false)
+                SpatialAgentCoordinator.abortCurrentRun()
                 SpatialWorkspaceStore.dispatch(WorkspaceAction.ExitStage)
                 kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate).launch {
                     runCatching { navigator.closeStage() }
@@ -249,13 +274,17 @@ fun HomePage() {
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            SpatialAgentCoordinator.setForegroundActive(false)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     val dispatch: (WorkspaceAction) -> Unit = { action ->
+        val latestState = SpatialWorkspaceStore.state.value
         when (action) {
             is WorkspaceAction.EnterStage -> {
-                val previousMode = state.activeStageMode
+                val previousMode = latestState.activeStageMode
                 val taskId = "stage:${action.mode.name}"
                 SpatialWorkspaceStore.beginLoading(
                     id = taskId,
@@ -293,8 +322,8 @@ fun HomePage() {
             }
 
             is WorkspaceAction.SwitchSceneOnly -> {
-                val previousMode = state.activeStageMode
-                val targetPack = state.environmentPacks.firstOrNull { it.id == action.packId }
+                val previousMode = latestState.activeStageMode
+                val targetPack = latestState.environmentPacks.firstOrNull { it.id == action.packId }
                 if (targetPack != null) {
                 val targetMode = if (targetPack.sourceType == EnvironmentPackSourceType.PASSTHROUGH) {
                     StageImmersionMode.MIXED
@@ -480,6 +509,77 @@ fun HomePage() {
         }
     }
 
+    val requestMicPermission: () -> Unit = {
+        val alreadyGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (alreadyGranted) {
+            SpatialAgentCoordinator.refreshVoicePermissions()
+        } else {
+            var c: android.content.Context? = context
+            var act: Activity? = null
+            while (c is ContextWrapper) {
+                if (c is Activity) {
+                    act = c
+                    break
+                }
+                c = c.baseContext
+            }
+            act?.let {
+                ActivityCompat.requestPermissions(it, arrayOf(Manifest.permission.RECORD_AUDIO), 2061)
+            }
+            SpatialAgentCoordinator.refreshVoicePermissions()
+        }
+    }
+
+    val latestDispatch by rememberUpdatedState(dispatch)
+    val latestOpenFloatingWindow by rememberUpdatedState(openFloatingWindow)
+
+    DisposableEffect(navigator) {
+        val bridge = object : SpatialUiBridge {
+            override fun dispatchAction(action: WorkspaceAction) {
+                latestDispatch(action)
+            }
+
+            override fun openOrCloseWindow(windowKey: String, open: Boolean): AcpActionOutcome {
+                return when (windowKey) {
+                    "left_wing" -> {
+                        latestDispatch(WorkspaceAction.SetWingVisible(WingSlotSide.LEFT, open))
+                        AcpActionOutcome(ok = true, summary = "Left wing visible=$open")
+                    }
+                    "right_wing" -> {
+                        latestDispatch(WorkspaceAction.SetWingVisible(WingSlotSide.RIGHT, open))
+                        AcpActionOutcome(ok = true, summary = "Right wing visible=$open")
+                    }
+                    else -> {
+                        val cid = when (windowKey) {
+                            "stream" -> WorkspaceContainerId.AUX_LOG_PLANAR
+                            "cinema" -> WorkspaceContainerId.CINEMA_PLAYER_PLANAR
+                            "dashboard" -> WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR
+                            "volume" -> WorkspaceContainerId.ASSET_PREVIEW_VOLUMETRIC
+                            "devtools" -> WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR
+                            else -> return AcpActionOutcome(
+                                ok = false,
+                                summary = "Unknown window '$windowKey'",
+                                error = "UNKNOWN_WINDOW",
+                            )
+                        }
+                        if (open) {
+                            latestOpenFloatingWindow(cid)
+                            AcpActionOutcome(ok = true, summary = "Opened window $windowKey")
+                        } else {
+                            latestDispatch(WorkspaceAction.CloseAuxWindow(cid))
+                            AcpActionOutcome(ok = true, summary = "Requested close window $windowKey")
+                        }
+                    }
+                }
+            }
+        }
+        SpatialAgentCoordinator.bindUiBridge(bridge)
+        onDispose { SpatialAgentCoordinator.unbindUiBridge(bridge) }
+    }
+
     SpatialThemeProvider(
         themeId = state.effectiveUiTheme,
         eyeGazeCursorEnabled = state.eyeGazeCursorEnabled,
@@ -640,6 +740,8 @@ fun HomePage() {
                 activePack = effectiveScenePack,
                 summary = summary,
                 loadingTask = loadingTask,
+                agentState = agentState,
+                voiceState = voiceState,
                 strings = strings,
                 showSettingsDrawer = showCustomDrawer,
                 onToggleSettingsDrawer = { showCustomDrawer = !showCustomDrawer },
@@ -650,6 +752,7 @@ fun HomePage() {
                     dispatch(WorkspaceAction.SetWingVisible(WingSlotSide.RIGHT, visible = !anyOpen))
                 },
                 onToggleEyeCursor = { dispatch(WorkspaceAction.ToggleEyeGazeCursor) },
+                onRequestMicPermission = requestMicPermission,
             )
 
             if (showCustomDrawer) {
@@ -683,11 +786,14 @@ fun HomePage() {
                         state = state,
                         summary = summary,
                         aetherHost = aetherHost,
+                        agentState = agentState,
+                        voiceState = voiceState,
                         activePack = effectiveScenePack,
                         strings = strings,
                         dispatch = dispatch,
                         onEnterStreamDeck = { dispatch(WorkspaceAction.SetCenterDeckModule(CenterDeckModule.PC_STREAM_FULL)) },
                         onEnterHybridDeck = { dispatch(WorkspaceAction.SetCenterDeckModule(CenterDeckModule.HYBRID_SPLIT)) },
+                        onRequestMicPermission = requestMicPermission,
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
@@ -854,12 +960,15 @@ private fun ProductHeaderBar(
     activePack: com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec,
     summary: AppRuntimeSummary,
     loadingTask: SpatialLoadingTask?,
+    agentState: AgentCoordinatorUiState,
+    voiceState: VoiceAssistantUiState,
     strings: WorkbenchStrings,
     showSettingsDrawer: Boolean,
     onToggleSettingsDrawer: () -> Unit,
     onSwitchCenterDeck: (CenterDeckModule) -> Unit,
     onToggleWings: () -> Unit,
     onToggleEyeCursor: () -> Unit,
+    onRequestMicPermission: () -> Unit,
 ) {
     val tokens = LocalSpatialThemeTokens.current
     val healthColor = healthColorFor(summary.health)
@@ -920,11 +1029,17 @@ private fun ProductHeaderBar(
             onSelect = { idx -> onSwitchCenterDeck(deckModules[idx]) },
         )
 
-        // Right: 3 Chromeless Ghost Utility Controls (zero box soup at rest; bloom on 90Hz eye gaze)
+        // Right: Serene Voice AI Pill + 3 Chromeless Ghost Utility Controls
         Row(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            SpatialVoiceHeaderPill(
+                agentState = agentState,
+                voiceState = voiceState,
+                strings = strings,
+                onRequestMicPermission = onRequestMicPermission,
+            )
             SpatialGhostIconButton(
                 text = if (isZh) "眼动" else "Eye",
                 active = state.eyeGazeCursorEnabled,
@@ -975,7 +1090,7 @@ private fun LowFrequencySettingsDropdown(
     val tokens = LocalSpatialThemeTokens.current
     val context = LocalContext.current
     val isZh = strings.language == ResolvedLanguage.ZH_CN
-    var activeTab by remember { mutableIntStateOf(0) } // 0=Env & Input, 1=Theme, 2=Cockpit, 3=More
+    var activeTab by remember { mutableIntStateOf(0) } // 0=Env & Input, 1=Theme, 2=Cockpit, 3=Agent & A2A, 4=More
     var searchQuery by remember { mutableStateOf("") }
     val q = searchQuery.trim().lowercase()
     val isMrMode = state.activeStageMode == StageImmersionMode.MIXED
@@ -1003,9 +1118,9 @@ private fun LowFrequencySettingsDropdown(
             )
             SpatialSegmentedControl(
                 options = if (isZh) {
-                    listOf("环境交互", "外观主题", "驾驶舱", "扩展")
+                    listOf("环境交互", "外观主题", "驾驶舱", "智能体 & A2A", "扩展")
                 } else {
-                    listOf("Space", "Themes", "Cockpit", "More")
+                    listOf("Space", "Themes", "Cockpit", "Agent & A2A", "More")
                 },
                 selectedIndex = if (q.isEmpty()) activeTab else -1,
                 compact = true,
@@ -1079,6 +1194,17 @@ private fun LowFrequencySettingsDropdown(
                         text = strings.languageButtonLabel,
                         compact = true,
                         onClick = onCycleLanguage,
+                    )
+                }
+                if ("智能体".contains(q) || "语音".contains(q) || "星澜".contains(q) || "唤醒".contains(q) || "思考".contains(q) || "nova".contains(q) || "wake".contains(q) || "reasoning".contains(q) || "agent".contains(q) || "voice".contains(q) || "a2a".contains(q) || "llm".contains(q) || "api".contains(q) || "pi".contains(q)) {
+                    SpatialGlassButton(
+                        text = if (isZh) "星澜 & A2A 配置" else "Nova & A2A Settings",
+                        variant = GlassButtonVariant.PRIMARY,
+                        compact = true,
+                        onClick = {
+                            searchQuery = ""
+                            activeTab = 3
+                        },
                     )
                 }
             }
@@ -1246,6 +1372,17 @@ private fun LowFrequencySettingsDropdown(
                     }
                 }
 
+                3 -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        AgentAndA2aSettingsSection(strings = strings)
+                    }
+                }
+
                 else -> {
                     Row(
                         modifier = Modifier
@@ -1306,11 +1443,14 @@ private fun VisualCommandDashboardDeck(
     state: WorkspaceState,
     summary: AppRuntimeSummary,
     aetherHost: AetherPairedHostSummary,
+    agentState: AgentCoordinatorUiState,
+    voiceState: VoiceAssistantUiState,
     activePack: com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec,
     strings: WorkbenchStrings,
     dispatch: (WorkspaceAction) -> Unit,
     onEnterStreamDeck: () -> Unit,
     onEnterHybridDeck: () -> Unit,
+    onRequestMicPermission: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalSpatialThemeTokens.current
@@ -1574,29 +1714,42 @@ private fun VisualCommandDashboardDeck(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = if (isZh) "实时会话与输出流 · ${strings.agentName(state.activeAgent)}" else "Live Output · ${strings.agentName(state.activeAgent)}",
+                            text = if (isZh) "星澜 · 对话" else "Nova · Conversation",
                             color = tokens.primaryText.toComposeColor(),
                             style = SpatialTypography.cardTitle,
                         )
                         SpatialStatusTag(
-                            text = strings.agentStatusLabel(state.activeAgent.status),
-                            accent = tokens.accent.toComposeColor(),
+                            text = if (agentState.a2aHostRunning) {
+                                "A2A · ${agentState.remoteAgents.size} peers"
+                            } else {
+                                strings.agentStatusLabel(state.activeAgent.status)
+                            },
+                            accent = if (agentState.a2aHostRunning) Color(0xFF23D19E) else tokens.accent.toComposeColor(),
                         )
+                    }
+                    val feedScrollState = rememberScrollState()
+                    LaunchedEffect(
+                        agentState.messages.size,
+                        agentState.isRunning,
+                        agentState.activeToolLabel,
+                        agentState.activeTurnTools.size,
+                    ) {
+                        feedScrollState.animateScrollTo(feedScrollState.maxValue)
                     }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
-                            .verticalScroll(rememberScrollState()),
+                            .verticalScroll(feedScrollState),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        state.conversationLog.takeLast(8).forEach { entry ->
-                            Text(
-                                text = strings.localizeLogEntry(entry),
-                                color = tokens.primaryText.toComposeColor(alphaScale = 0.94f),
-                                style = SpatialTypography.body,
-                            )
-                        }
+                        PiAgentConversationFeed(
+                            entries = agentState.messages,
+                            isRunning = agentState.isRunning,
+                            activeToolLabel = agentState.activeToolLabel,
+                            activeTurnTools = agentState.activeTurnTools,
+                            isZh = isZh,
+                        )
                     }
                 }
 
@@ -1604,9 +1757,16 @@ private fun VisualCommandDashboardDeck(
                     modifier = Modifier.fillMaxWidth(),
                     contentPaddingDp = 10.dp,
                 ) {
+                    val submitToPiAgent: (InputSourceModality) -> Unit = { _ ->
+                        val draft = state.promptDraft.trim()
+                        if (draft.isNotEmpty()) {
+                            dispatch(WorkspaceAction.UpdatePromptDraft(""))
+                            SpatialAgentCoordinator.submitPrompt(draft, fromVoice = false)
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         TextField(
@@ -1614,30 +1774,39 @@ private fun VisualCommandDashboardDeck(
                             onValueChange = { dispatch(WorkspaceAction.UpdatePromptDraft(it)) },
                             placeholder = {
                                 Text(
-                                    text = strings.promptPlaceholder,
+                                    text = if (isZh) "喊「星澜同学」或输入指令（如：切到串流并关右翼 / 发现远端 Agent）" else strings.promptPlaceholder,
                                     color = tokens.secondaryText.toComposeColor(),
                                 )
                             },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                             keyboardActions = KeyboardActions(
-                                onSend = { dispatch(WorkspaceAction.SubmitPrompt(InputSourceModality.VIRTUAL_KEYBOARD)) },
+                                onSend = { submitToPiAgent(InputSourceModality.VIRTUAL_KEYBOARD) },
                             ),
                             modifier = Modifier
                                 .weight(1f)
                                 .onPreviewKeyEvent { keyEvent ->
                                     if (keyEvent.type == KeyEventType.KeyUp && keyEvent.key == Key.Enter) {
-                                        dispatch(WorkspaceAction.SubmitPrompt(InputSourceModality.HARDWARE_KEYBOARD))
+                                        submitToPiAgent(InputSourceModality.HARDWARE_KEYBOARD)
                                         true
                                     } else {
                                         false
                                     }
                                 },
                         )
+                        SpatialGhostIconButton(
+                            text = if (voiceState.phase == com.spatialworkbench.agentworkbench.platform.VoiceAssistantPhase.LISTENING) "⏹" else "🎙",
+                            active = voiceState.phase == com.spatialworkbench.agentworkbench.platform.VoiceAssistantPhase.LISTENING,
+                            tooltipText = if (isZh) "语音输入" else "Voice Input",
+                            onClick = {
+                                if (!voiceState.hasMicPermission) onRequestMicPermission()
+                                else SpatialAgentCoordinator.toggleVoiceCapture()
+                            },
+                        )
                         SpatialGlassButton(
                             text = strings.sendButton,
                             variant = GlassButtonVariant.PRIMARY,
-                            onClick = { dispatch(WorkspaceAction.SubmitPrompt(InputSourceModality.VIRTUAL_KEYBOARD)) },
+                            onClick = { submitToPiAgent(InputSourceModality.VIRTUAL_KEYBOARD) },
                         )
                     }
                 }

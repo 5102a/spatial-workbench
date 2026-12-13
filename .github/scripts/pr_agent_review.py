@@ -2,7 +2,7 @@
 import ast
 import base64
 from hashlib import sha1
-from http.client import HTTPSConnection
+from http.client import HTTPSConnection, IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -88,12 +88,24 @@ def request(host, path, token, data=None, *, review_call=False, model_timeout=60
             if status == 200:
                 # Only the validated primary review may carry larger provider metadata.
                 wire_limit = 1_048_576 if review_call is True else limit
-                payload = response.read(wire_limit + 1)
+                # HTTPResponse.length is the remaining byte count and changes during read.
+                expected = getattr(response, "length", None) if review_call is True else None
+                declared = type(expected) is int and expected > 0
+                require(not declared or expected <= wire_limit, "response_too_large")
+                try:
+                    payload = response.read(wire_limit + 1)
+                except IncompleteRead:
+                    if not review_call:
+                        raise
+                    raise Pending("incomplete_response") from None
                 require(len(payload) <= wire_limit, "response_too_large")
-                if review_call is True:
-                    remaining = getattr(response, "length", None)
-                    require(type(remaining) is not int or remaining == 0, "incomplete_response")
-                return json.loads(payload.decode("utf-8"), object_pairs_hook=unique)
+                require(not declared or len(payload) == expected, "incomplete_response")
+                try:
+                    return json.loads(payload.decode("utf-8"), object_pairs_hook=unique)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    if review_call is True and not declared:
+                        raise Pending("incomplete_response") from None
+                    raise
             require(data, "github_http")
             require(status != 400, "model_bad_request")
             require(status not in (401, 403), "model_access_denied")
@@ -434,13 +446,16 @@ def model_json(answer, expected, effort, budget=3000):
             "incomplete_response")
     require("content" in message, "missing_content")
     content = message.get("content")
-    require(isinstance(content, str), "empty_model_json")
+    require(isinstance(content, str) and content.strip(), "empty_model_json")
+    # Count the untrimmed decision. A malformed character cannot hide oversized text.
+    require(len(content) <= 128_000, "response_too_large")
     try:
-        require(len(content.encode("utf-8")) <= 128_000, "response_too_large")
-    except UnicodeEncodeError:
+        size = len(content.encode("utf-8"))
+    except UnicodeError:
+        require(len(content.encode("utf-8", errors="replace")) <= 128_000, "response_too_large")
         raise Pending("invalid_model_json") from None
+    require(size <= 128_000, "response_too_large")
     content = content.strip()
-    require(content, "empty_model_json")
     # One envelope is accepted. Never scan prose for an embedded object.
     fenced = re.fullmatch(r"`{3}(?:json)?\s*\n(.*)\n`{3}", content, re.S)
     try:

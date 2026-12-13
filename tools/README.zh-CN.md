@@ -7,6 +7,7 @@
 ## 宿主机伴侣与实时 Agent 总线
 
 - [companion_host](companion_host/README.zh-CN.md) — 本地 PC 伴侣服务，提供实时 JPEG 画面串流、归一化输入事件接收与实时 Agent 总线联调。
+- `generate_panoramas.py` — 可复现的 Pillow 生成脚本，用于在 `apps/agent-workbench/app/src/main/assets/environments/` 生成 4 套 `2048×1024` 360° 等距柱状全景环境贴图（`python tools/generate_panoramas.py`）。
 
 ## 离线检查
 

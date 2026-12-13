@@ -42,6 +42,8 @@ import com.spatialworkbench.agentworkbench.i18n.WorkbenchLocalizer
 import com.spatialworkbench.agentworkbench.input.InputTargetEndpoint
 import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
+import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSourceType
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialLayoutProfile
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
@@ -68,6 +70,8 @@ fun VisualDashboardWindow(bundle: Bundle? = null) {
     val panelIndex = bundle?.getInt("PANEL_INDEX", 1) ?: 1
     var selectedTab by remember { mutableIntStateOf(0) } // 0 = Native Metrics, 1 = Spatial WebView
     var urlDraft by remember(state.dashboardWebUrl) { mutableStateOf(state.dashboardWebUrl) }
+    var customPackName by remember { mutableStateOf("") }
+    var customPackPath by remember { mutableStateOf("environments/aurora_alpine.jpg") }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
     Column(
@@ -250,6 +254,100 @@ fun VisualDashboardWindow(bundle: Bundle? = null) {
                                         .background(barColor),
                                 )
                             }
+                        }
+                    }
+                }
+
+                // 360° Panoramic Environment Packs + Custom Import + Custom Surround Layout
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(PicoTheme.colorScheme.fillSecondary)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "${strings.environmentPacksHeading} · ${strings.environmentPackName(state.activeEnvironmentPack)}",
+                        color = PicoTheme.colorScheme.labelPrimary,
+                        style = PicoTheme.typography.titleSmall,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        state.environmentPacks
+                            .filter { it.sourceType != EnvironmentPackSourceType.PASSTHROUGH }
+                            .take(4)
+                            .forEach { pack ->
+                                Button(
+                                    onClick = {
+                                        SpatialWorkspaceStore.dispatch(WorkspaceAction.SelectEnvironmentPack(pack.id))
+                                    },
+                                ) {
+                                    Text(strings.environmentPackName(pack))
+                                }
+                            }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextField(
+                            value = customPackName,
+                            onValueChange = { customPackName = it },
+                            placeholder = { Text("Pack name") },
+                            singleLine = true,
+                            modifier = Modifier.weight(0.35f),
+                        )
+                        TextField(
+                            value = customPackPath,
+                            onValueChange = { customPackPath = it },
+                            placeholder = { Text("/sdcard/.../sky_360.jpg") },
+                            singleLine = true,
+                            modifier = Modifier.weight(0.65f),
+                        )
+                        Button(
+                            onClick = {
+                                SpatialWorkspaceStore.dispatch(
+                                    WorkspaceAction.ImportCustomEnvironmentPack(
+                                        name = customPackName.ifBlank { "Custom Sky" },
+                                        path = customPackPath,
+                                    ),
+                                )
+                                customPackName = ""
+                            },
+                        ) {
+                            Text(strings.importPackButton)
+                        }
+                    }
+                    Text(
+                        text = "${strings.customLayoutHeading} · ${strings.layoutProfileName(state.customLayout.profile)} (Spread ${String.format("%.2fm", state.customLayout.effectiveSpread)})",
+                        color = PicoTheme.colorScheme.labelPrimary,
+                        style = PicoTheme.typography.labelLarge,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        SpatialLayoutProfile.entries.forEach { profile ->
+                            Button(
+                                onClick = {
+                                    SpatialWorkspaceStore.dispatch(WorkspaceAction.SelectLayoutProfile(profile))
+                                },
+                            ) {
+                                Text(strings.layoutProfileName(profile))
+                            }
+                        }
+                        Button(
+                            onClick = {
+                                SpatialWorkspaceStore.dispatch(
+                                    WorkspaceAction.UpdateCustomLayout { it.copy(surroundWingsVisible = !it.surroundWingsVisible) },
+                                )
+                            },
+                        ) {
+                            Text(strings.toggleWingsButton)
                         }
                     }
                 }

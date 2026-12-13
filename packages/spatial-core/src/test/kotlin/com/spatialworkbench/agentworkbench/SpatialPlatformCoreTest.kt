@@ -9,10 +9,16 @@ import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.input.RemoteInputEvent
 import com.spatialworkbench.agentworkbench.input.RemoteInputProtocol
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
+import com.spatialworkbench.agentworkbench.spatialkit.CustomLayoutCodec
+import com.spatialworkbench.agentworkbench.spatialkit.CustomLayoutConfig
+import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackRegistry
+import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSourceType
 import com.spatialworkbench.agentworkbench.spatialkit.MrAnchorCodec
 import com.spatialworkbench.agentworkbench.spatialkit.MrSurfaceKind
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialAnchorBinding
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialLayoutEngine
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialLayoutProfile
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSceneLayout
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialVec3
 import com.spatialworkbench.agentworkbench.workspace.AgentSession
@@ -129,5 +135,56 @@ class SpatialPlatformCoreTest {
         // Verify recovery after invalid input
         assertTrue(MrAnchorCodec.decode("invalid").isEmpty())
         assertFalse(MrAnchorCodec.decode(encoded).isEmpty())
+    }
+
+    @Test
+    fun environmentPackRegistryImportsValidPacksRejectsTraversalAndCycles() {
+        val state = WorkspaceState.initial()
+        assertEquals(EnvironmentPackRegistry.ID_AURORA_ALPINE, state.activeEnvironmentPackId)
+
+        val cycled = WorkspaceReducer.reduce(state, WorkspaceAction.CycleEnvironmentPack)
+        assertEquals(EnvironmentPackRegistry.ID_CYBER_METROPOLIS, cycled.activeEnvironmentPackId)
+
+        val imported = WorkspaceReducer.reduce(
+            cycled,
+            WorkspaceAction.ImportCustomEnvironmentPack("Mars Base", "/sdcard/Download/mars_360.jpg"),
+        )
+        assertEquals(EnvironmentPackSourceType.FILE_PANORAMA, imported.activeEnvironmentPack.sourceType)
+        assertTrue(imported.activeEnvironmentPack.isCustom)
+
+        val encoded = EnvironmentPackRegistry.encodeCustomPacks(imported.environmentPacks)
+        val decoded = EnvironmentPackRegistry.decodeCustomPacks(encoded)
+        assertEquals(1, decoded.size)
+        assertEquals("/sdcard/Download/mars_360.jpg", decoded.first().panoramaPath)
+
+        // Invalid path traversal or unsupported extension is rejected without corrupting state
+        val rejected = WorkspaceReducer.reduce(
+            imported,
+            WorkspaceAction.ImportCustomEnvironmentPack("Bad", "../secret.txt"),
+        )
+        assertEquals(imported.activeEnvironmentPackId, rejected.activeEnvironmentPackId)
+        assertEquals("Invalid custom environment path", rejected.lastEvent)
+    }
+
+    @Test
+    fun customSurroundLayoutEngineComputesNonOverlappingWingsAndRoundTripsCodec() {
+        val wide = CustomLayoutConfig(
+            profile = SpatialLayoutProfile.CINEMA_FOCUS,
+            spreadDeltaMeters = 0.25f,
+            distanceDeltaMeters = 0.10f,
+            elevationDeltaMeters = 0.05f,
+            surroundWingsVisible = true,
+        )
+        val poses = SpatialLayoutEngine.computePlacements(wide)
+        assertTrue(poses.leftWing.position.x < -1.5f)
+        assertTrue(poses.rightWing.position.x > 1.5f)
+        assertTrue(poses.leftWing.yawDegrees > 0f)
+        assertTrue(poses.rightWing.yawDegrees < 0f)
+        assertTrue(poses.topBanner.position.y > poses.leftWing.position.y)
+
+        val encoded = CustomLayoutCodec.encode(wide)
+        val decoded = CustomLayoutCodec.decode(encoded)
+        assertEquals(wide.clamped(), decoded)
+        assertEquals(null, CustomLayoutCodec.decode("corrupt"))
     }
 }

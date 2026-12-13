@@ -9,9 +9,13 @@ import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.input.RemoteInputEvent
 import com.spatialworkbench.agentworkbench.input.SurfaceInputReducer
 import com.spatialworkbench.agentworkbench.input.SurfaceLoopbackState
+import com.spatialworkbench.agentworkbench.spatialkit.CustomLayoutConfig
+import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackRegistry
+import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec
 import com.spatialworkbench.agentworkbench.spatialkit.MrAnchorCodec
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialAnchorBinding
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialLayoutProfile
 import java.util.Locale
 
 object WorkspaceContainerId {
@@ -64,11 +68,15 @@ enum class WorkspacePreset(
     val modulesToOpen: List<SurfaceModuleKind>,
     val stageMode: StageImmersionMode?,
     val preferredTheme: SpatialBackdropTheme,
+    val environmentPackId: String,
+    val layoutProfile: SpatialLayoutProfile,
 ) {
     CINEMA_AND_WATCH(
         modulesToOpen = listOf(SurfaceModuleKind.CINEMA_PLAYER, SurfaceModuleKind.VISUAL_DASHBOARD),
         stageMode = StageImmersionMode.FULL,
         preferredTheme = SpatialBackdropTheme.CINEMA_DARK,
+        environmentPackId = EnvironmentPackRegistry.ID_DEEP_NEBULA_CINEMA,
+        layoutProfile = SpatialLayoutProfile.CINEMA_FOCUS,
     ),
     MULTI_SCREEN_DEV(
         modulesToOpen = listOf(
@@ -78,11 +86,15 @@ enum class WorkspacePreset(
         ),
         stageMode = StageImmersionMode.FULL,
         preferredTheme = SpatialBackdropTheme.CYBER_OPS,
+        environmentPackId = EnvironmentPackRegistry.ID_CYBER_METROPOLIS,
+        layoutProfile = SpatialLayoutProfile.WIDE_TRIPTYCH,
     ),
     MR_DESK_COMPANION(
         modulesToOpen = listOf(SurfaceModuleKind.SPATIAL_VOLUME, SurfaceModuleKind.VISUAL_DASHBOARD),
         stageMode = StageImmersionMode.MIXED,
         preferredTheme = SpatialBackdropTheme.MR_PASSTHROUGH,
+        environmentPackId = EnvironmentPackRegistry.ID_MR_PASSTHROUGH,
+        layoutProfile = SpatialLayoutProfile.COMPACT_DESK,
     ),
     ALL_IN_ONE(
         modulesToOpen = listOf(
@@ -93,6 +105,8 @@ enum class WorkspacePreset(
         ),
         stageMode = StageImmersionMode.FULL,
         preferredTheme = SpatialBackdropTheme.STUDIO_TWILIGHT,
+        environmentPackId = EnvironmentPackRegistry.ID_AURORA_ALPINE,
+        layoutProfile = SpatialLayoutProfile.CURVED_SURROUND,
     ),
 }
 
@@ -156,6 +170,9 @@ data class WorkspaceState(
     val openWindowIds: Set<String> = setOf(WorkspaceContainerId.MAIN_PLANAR),
     val activeStageMode: StageImmersionMode? = null,
     val backdropTheme: SpatialBackdropTheme = SpatialBackdropTheme.STUDIO_TWILIGHT,
+    val environmentPacks: List<EnvironmentPackSpec> = EnvironmentPackRegistry.builtInPacks,
+    val activeEnvironmentPackId: String = EnvironmentPackRegistry.ID_AURORA_ALPINE,
+    val customLayout: CustomLayoutConfig = CustomLayoutConfig(),
     val language: AppLanguage = AppLanguage.SYSTEM,
     val activePreset: WorkspacePreset? = null,
     val cinemaState: CinemaPlaybackState = CinemaPlaybackState(),
@@ -185,6 +202,9 @@ data class WorkspaceState(
 
     val activeAgent: AgentSession
         get() = agents.firstOrNull { it.id == activeAgentId } ?: agents.first()
+
+    val activeEnvironmentPack: EnvironmentPackSpec
+        get() = EnvironmentPackRegistry.findById(activeEnvironmentPackId, environmentPacks)
 
     companion object {
         fun initial(): WorkspaceState {
@@ -231,6 +251,13 @@ sealed interface WorkspaceAction {
     data object ExitStage : WorkspaceAction
     data class SetBackdropTheme(val theme: SpatialBackdropTheme) : WorkspaceAction
     data object CycleBackdropTheme : WorkspaceAction
+    data class SelectEnvironmentPack(val packId: String) : WorkspaceAction
+    data object CycleEnvironmentPack : WorkspaceAction
+    data class ImportCustomEnvironmentPack(val name: String, val path: String) : WorkspaceAction
+    data class RestoreCustomEnvironmentPacks(val packs: List<EnvironmentPackSpec>) : WorkspaceAction
+    data class SelectLayoutProfile(val profile: SpatialLayoutProfile) : WorkspaceAction
+    data object CycleLayoutProfile : WorkspaceAction
+    data class UpdateCustomLayout(val transform: (CustomLayoutConfig) -> CustomLayoutConfig) : WorkspaceAction
     data class SetLanguage(val language: AppLanguage) : WorkspaceAction
     data class CycleLanguage(val systemLanguage: String = Locale.getDefault().language) : WorkspaceAction
     data class ApplyPreset(val preset: WorkspacePreset) : WorkspaceAction
@@ -339,17 +366,100 @@ object WorkspaceReducer {
             }
 
             is WorkspaceAction.SetBackdropTheme -> {
+                val mappedPackId = when (action.theme) {
+                    SpatialBackdropTheme.STUDIO_TWILIGHT -> EnvironmentPackRegistry.ID_AURORA_ALPINE
+                    SpatialBackdropTheme.CYBER_OPS -> EnvironmentPackRegistry.ID_CYBER_METROPOLIS
+                    SpatialBackdropTheme.WARM_ATELIER -> EnvironmentPackRegistry.ID_SUNSET_ATELIER
+                    SpatialBackdropTheme.CINEMA_DARK -> EnvironmentPackRegistry.ID_DEEP_NEBULA_CINEMA
+                    SpatialBackdropTheme.MR_PASSTHROUGH -> EnvironmentPackRegistry.ID_MR_PASSTHROUGH
+                }
                 state.copy(
                     backdropTheme = action.theme,
+                    activeEnvironmentPackId = mappedPackId,
                     lastEvent = "Backdrop theme: ${action.theme.displayName}",
                 )
             }
 
             WorkspaceAction.CycleBackdropTheme -> {
                 val next = state.backdropTheme.nextVirtualTheme()
+                val mappedPackId = when (next) {
+                    SpatialBackdropTheme.STUDIO_TWILIGHT -> EnvironmentPackRegistry.ID_AURORA_ALPINE
+                    SpatialBackdropTheme.CYBER_OPS -> EnvironmentPackRegistry.ID_CYBER_METROPOLIS
+                    SpatialBackdropTheme.WARM_ATELIER -> EnvironmentPackRegistry.ID_SUNSET_ATELIER
+                    SpatialBackdropTheme.CINEMA_DARK -> EnvironmentPackRegistry.ID_DEEP_NEBULA_CINEMA
+                    SpatialBackdropTheme.MR_PASSTHROUGH -> EnvironmentPackRegistry.ID_MR_PASSTHROUGH
+                }
                 state.copy(
                     backdropTheme = next,
+                    activeEnvironmentPackId = mappedPackId,
                     lastEvent = "Backdrop theme: ${next.displayName}",
+                )
+            }
+
+            is WorkspaceAction.SelectEnvironmentPack -> {
+                val target = state.environmentPacks.firstOrNull { it.id == action.packId }
+                    ?: return state.copy(lastEvent = "Unknown environment pack: ${action.packId}")
+                state.copy(
+                    activeEnvironmentPackId = target.id,
+                    lastEvent = "360° Environment: ${target.nameEn}",
+                )
+            }
+
+            WorkspaceAction.CycleEnvironmentPack -> {
+                val next = EnvironmentPackRegistry.nextVirtualPack(state.activeEnvironmentPackId, state.environmentPacks)
+                state.copy(
+                    activeEnvironmentPackId = next.id,
+                    lastEvent = "360° Environment: ${next.nameEn}",
+                )
+            }
+
+            is WorkspaceAction.ImportCustomEnvironmentPack -> {
+                val pack = EnvironmentPackRegistry.createCustomPack(action.name, action.path)
+                    ?: return state.copy(lastEvent = "Invalid custom environment path")
+                val updated = state.environmentPacks.filterNot { it.id == pack.id } + pack
+                state.copy(
+                    environmentPacks = updated,
+                    activeEnvironmentPackId = pack.id,
+                    lastEvent = "Imported 360° pack: ${pack.nameEn}",
+                )
+            }
+
+            is WorkspaceAction.RestoreCustomEnvironmentPacks -> {
+                if (action.packs.isEmpty()) return state
+                val merged = EnvironmentPackRegistry.builtInPacks + action.packs.filter { it.isCustom }
+                state.copy(environmentPacks = merged)
+            }
+
+            is WorkspaceAction.SelectLayoutProfile -> {
+                state.copy(
+                    customLayout = state.customLayout.copy(
+                        profile = action.profile,
+                        spreadDeltaMeters = 0f,
+                        distanceDeltaMeters = 0f,
+                        elevationDeltaMeters = 0f,
+                    ),
+                    lastEvent = "Layout profile: ${action.profile.name}",
+                )
+            }
+
+            WorkspaceAction.CycleLayoutProfile -> {
+                val next = state.customLayout.profile.next()
+                state.copy(
+                    customLayout = state.customLayout.copy(
+                        profile = next,
+                        spreadDeltaMeters = 0f,
+                        distanceDeltaMeters = 0f,
+                        elevationDeltaMeters = 0f,
+                    ),
+                    lastEvent = "Layout profile: ${next.name}",
+                )
+            }
+
+            is WorkspaceAction.UpdateCustomLayout -> {
+                val nextLayout = action.transform(state.customLayout).clamped()
+                state.copy(
+                    customLayout = nextLayout,
+                    lastEvent = "Custom layout updated",
                 )
             }
 
@@ -378,6 +488,14 @@ object WorkspaceReducer {
                     openWindowIds = openIds,
                     activeStageMode = action.preset.stageMode,
                     backdropTheme = action.preset.preferredTheme,
+                    activeEnvironmentPackId = action.preset.environmentPackId,
+                    customLayout = state.customLayout.copy(
+                        profile = action.preset.layoutProfile,
+                        spreadDeltaMeters = 0f,
+                        distanceDeltaMeters = 0f,
+                        elevationDeltaMeters = 0f,
+                        surroundWingsVisible = true,
+                    ),
                     lastEvent = "Preset applied: ${action.preset.name}",
                 )
             }

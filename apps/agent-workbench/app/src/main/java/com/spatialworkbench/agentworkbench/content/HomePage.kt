@@ -92,11 +92,14 @@ fun HomePage() {
     val coroutineScope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    // Restore persisted preferences & MR anchors once on launch.
+    // Restore persisted preferences, 360° environment packs, custom layout, & MR anchors on launch.
     LaunchedEffect(Unit) {
         val restored = WorkspacePrefsStore.load(context)
         SpatialWorkspaceStore.dispatch(WorkspaceAction.SetLanguage(restored.language))
         SpatialWorkspaceStore.dispatch(WorkspaceAction.SetBackdropTheme(restored.theme))
+        SpatialWorkspaceStore.dispatch(WorkspaceAction.RestoreCustomEnvironmentPacks(restored.customEnvironmentPacks))
+        SpatialWorkspaceStore.dispatch(WorkspaceAction.SelectEnvironmentPack(restored.environmentPackId))
+        SpatialWorkspaceStore.dispatch(WorkspaceAction.UpdateCustomLayout { restored.customLayout })
         SpatialWorkspaceStore.dispatch(
             WorkspaceAction.UpdateCinemaState {
                 it.copy(
@@ -110,10 +113,13 @@ fun HomePage() {
         )
     }
 
-    // Persist preferences whenever user updates language, theme, cinema flags, or MR anchors.
+    // Persist preferences whenever user updates language, 360° env pack, custom layout, or MR anchors.
     LaunchedEffect(
         state.language,
         state.backdropTheme,
+        state.activeEnvironmentPackId,
+        state.environmentPacks,
+        state.customLayout,
         state.activePreset,
         state.cinemaState.theaterDimming,
         state.cinemaState.audioDuckingEnabled,
@@ -475,8 +481,12 @@ private fun HeaderBar(
                 Text(if (state.activeStageMode == StageImmersionMode.FULL) strings.exitVrSpace else strings.enterVrSpace)
             }
 
-            Button(onClick = { dispatch(WorkspaceAction.CycleBackdropTheme) }) {
-                Text("${strings.themePrefix}${strings.themeName(state.backdropTheme)}")
+            Button(onClick = { dispatch(WorkspaceAction.CycleEnvironmentPack) }) {
+                Text(strings.environmentPackName(state.activeEnvironmentPack))
+            }
+
+            Button(onClick = { dispatch(WorkspaceAction.CycleLayoutProfile) }) {
+                Text(strings.layoutProfileName(state.customLayout.profile))
             }
 
             Button(onClick = { dispatch(WorkspaceAction.ToggleVirtualKeybar) }) {

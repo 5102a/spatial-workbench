@@ -7,6 +7,7 @@ This directory holds development, debugging, and maintenance tools. Document eac
 ## Companion Host & Agent Bus
 
 - [companion_host](companion_host/README.md) — local PC companion server for live JPEG screen streaming, normalized input forwarding, and Live Agent Bus verification.
+- `generate_panoramas.py` — reproducible Pillow script that synthesizes the four `2048x1024` equirectangular 360-degree environment maps into `apps/agent-workbench/app/src/main/assets/environments/` (`python tools/generate_panoramas.py`).
 
 ## Offline checks
 

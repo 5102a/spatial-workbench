@@ -4,8 +4,10 @@ import com.spatialworkbench.agentworkbench.input.InputTargetEndpoint
 import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
+import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec
 import com.spatialworkbench.agentworkbench.spatialkit.MrSurfaceKind
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialLayoutProfile
 import com.spatialworkbench.agentworkbench.workspace.AgentSession
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
@@ -111,6 +113,16 @@ data class WorkbenchStrings(
     val saveMrAnchorButton: String,
     val mrAnchorsHeading: String,
     val inputRouterHeading: String,
+    val environmentPacksHeading: String,
+    val customLayoutHeading: String,
+    val nextEnvButton: String,
+    val nextLayoutButton: String,
+    val widerLayoutButton: String,
+    val closerLayoutButton: String,
+    val toggleWingsButton: String,
+    val importPackButton: String,
+    val leftWingTitle: String,
+    val rightWingTitle: String,
     val initialSystemLog: String,
     val initialLastEvent: String,
 ) {
@@ -140,6 +152,27 @@ data class WorkbenchStrings(
         }
 
         ResolvedLanguage.EN_US -> theme.displayName
+    }
+
+    fun environmentPackName(pack: EnvironmentPackSpec): String = when (language) {
+        ResolvedLanguage.ZH_CN -> pack.nameZh
+        ResolvedLanguage.EN_US -> pack.nameEn
+    }
+
+    fun layoutProfileName(profile: SpatialLayoutProfile): String = when (language) {
+        ResolvedLanguage.ZH_CN -> when (profile) {
+            SpatialLayoutProfile.CURVED_SURROUND -> "环绕弧形"
+            SpatialLayoutProfile.CINEMA_FOCUS -> "影院巨幕焦点"
+            SpatialLayoutProfile.WIDE_TRIPTYCH -> "宽屏三联"
+            SpatialLayoutProfile.COMPACT_DESK -> "紧凑桌面"
+        }
+
+        ResolvedLanguage.EN_US -> when (profile) {
+            SpatialLayoutProfile.CURVED_SURROUND -> "Curved Surround"
+            SpatialLayoutProfile.CINEMA_FOCUS -> "Cinema Focus"
+            SpatialLayoutProfile.WIDE_TRIPTYCH -> "Wide Triptych"
+            SpatialLayoutProfile.COMPACT_DESK -> "Compact Desk"
+        }
     }
 
     fun presetName(preset: WorkspacePreset): String = when (language) {
@@ -364,6 +397,13 @@ data class WorkbenchStrings(
             event.startsWith("Companion connected") -> "已连接宿主机伴侣"
             event.startsWith("Live Agent Bus synced") -> "实时 Agent 总线已同步"
             event.startsWith("MR anchor saved: ") -> "已保存 MR 锚点：${event.removePrefix("MR anchor saved: ")}"
+            event == "Custom layout updated" -> "已更新自定义空间布局"
+            event.startsWith("360° Environment: ") -> "360° 全景环境：${event.removePrefix("360° Environment: ")}"
+            event.startsWith("Layout profile: ") -> {
+                val raw = event.removePrefix("Layout profile: ")
+                val p = SpatialLayoutProfile.entries.firstOrNull { it.name == raw }
+                "空间布局：${p?.let(::layoutProfileName) ?: raw}"
+            }
             event.startsWith("Preset applied: ") -> {
                 val raw = event.removePrefix("Preset applied: ")
                 val preset = WorkspacePreset.entries.firstOrNull { it.name == raw }
@@ -486,6 +526,16 @@ object WorkbenchLocalizer {
         saveMrAnchorButton = "固化桌面/墙面锚点",
         mrAnchorsHeading = "MR 空间锚点注册表",
         inputRouterHeading = "多端输入桥焦点与抓包",
+        environmentPacksHeading = "360° 全景环境包（内置 + 自定义导入）",
+        customLayoutHeading = "自定义环绕空间布局",
+        nextEnvButton = "切360°环境",
+        nextLayoutButton = "切布局",
+        widerLayoutButton = "展开间距+",
+        closerLayoutButton = "收拢间距-",
+        toggleWingsButton = "显/隐侧翼",
+        importPackButton = "导入自定义包",
+        leftWingTitle = "左侧环绕翼 · AI 智能体",
+        rightWingTitle = "右侧环绕翼 · 环境与面板",
         initialSystemLog = "[系统] 平面工作台已就绪，支持手势、鼠标及虚拟/实体键盘输入。",
         initialLastEvent = "共享空间（平面窗口）已就绪",
     )
@@ -561,6 +611,16 @@ object WorkbenchLocalizer {
         saveMrAnchorButton = "Save MR Anchors",
         mrAnchorsHeading = "MR Spatial Anchor Registry",
         inputRouterHeading = "Multi-Endpoint Input Router & Capture",
+        environmentPacksHeading = "360° Panoramic Environment Packs (Built-in + Custom)",
+        customLayoutHeading = "Custom Surround Spatial Layout",
+        nextEnvButton = "Next 360° Env",
+        nextLayoutButton = "Next Layout",
+        widerLayoutButton = "Spread +",
+        closerLayoutButton = "Spread -",
+        toggleWingsButton = "Toggle Wings",
+        importPackButton = "Import Pack",
+        leftWingTitle = "Left Surround Wing · AI Agents",
+        rightWingTitle = "Right Surround Wing · Env & Layout",
         initialSystemLog = "[System] Planar workbench ready. Supports hand gesture, mouse, and virtual/hardware keyboard.",
         initialLastEvent = "Shared Space (Planar) ready",
     )

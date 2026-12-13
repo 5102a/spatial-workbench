@@ -1,6 +1,9 @@
+安全问题只走[私密报告](https://github.com/5102a/spatial-workbench/blob/main/SECURITY.md)。请勿在公开 Issue 或 PR 披露细节。
+Report security issues only through [private channels](https://github.com/5102a/spatial-workbench/blob/main/SECURITY.md). Keep details out of public issues and PRs.
+
 <!-- 用一种语言替换花括号。只勾选属实项，标注未测或不适用的原因。Fill in one language. Check only verified items and explain omissions. -->
 
-[场景与评审模板 / PR and review templates](https://github.com/5102a/spatial-workbench/blob/main/docs/pr-review.md#templates) · [贡献指南 / Contributing](https://github.com/5102a/spatial-workbench/blob/main/CONTRIBUTING.md) · [安全问题私报 / Report privately](https://github.com/5102a/spatial-workbench/blob/main/SECURITY.md)
+[场景与评审模板 / PR and review templates](https://github.com/5102a/spatial-workbench/blob/main/docs/pr-review.md#templates) · [贡献指南 / Contributing](https://github.com/5102a/spatial-workbench/blob/main/CONTRIBUTING.md)
 
 ## 目的与范围 / Scope
 
@@ -8,6 +11,8 @@
 - {预期变化与应保留的行为 / expected change and preserved behavior}
 
 ## 验证 / Verification
+
+- {未测或不适用的检查及原因，无则填“无” / List untested or inapplicable checks and reasons, or write “none”}
 
 在完整克隆根目录核对最新 `origin/main`，记录各项结果。 / Use a full clone with current `origin/main`. Record each result.
 

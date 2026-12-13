@@ -12,6 +12,7 @@ Report security issues only through [private channels](https://github.com/5102a/
 
 ## 验证 / Verification
 
+- {base SHA} → {head SHA}
 - {未测或不适用的检查及原因，无则填“无” / List untested or inapplicable checks and reasons, or write “none”}
 
 在完整克隆根目录核对最新 `origin/main`，记录各项结果。 / Use a full clone with current `origin/main`. Record each result.
@@ -20,8 +21,8 @@ Report security issues only through [private channels](https://github.com/5102a/
 - [ ] `python -B tools/test_check_docs.py`
 - [ ] `python -I tools/check_conventions.py`
 - [ ] `python -B tools/test_check_conventions.py`
-- {base/head SHA、实跑命令、退出码、失败样例、脱敏输出与未测原因 / revisions, commands, exits, failing example, sanitized output and gaps}
-- {如改 README，附中英文对应示例与链接检查 / for README changes, compare both examples and links}
+- {实跑命令、退出码、失败样例、脱敏输出与未测原因 / commands, exit codes, failing example, sanitized output and gaps}
+- {如改 README，附中英文对应示例及每个链接的检查结果 / for README changes, include both language examples and the result of checking each link}
 
 ## 风险与恢复 / Risk and recovery
 

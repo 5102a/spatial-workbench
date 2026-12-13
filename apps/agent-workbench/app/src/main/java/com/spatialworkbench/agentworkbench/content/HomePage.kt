@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -58,6 +59,8 @@ import com.pico.spatial.ui.platform.ability.UpperLimbRenderMode
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import com.pico.spatial.ui.platform.containers.OpenStageResult
 import com.pico.spatial.ui.platform.containers.StageStyle
+import com.spatialworkbench.agentworkbench.i18n.WorkbenchLocalizer
+import com.spatialworkbench.agentworkbench.i18n.WorkbenchStrings
 import com.spatialworkbench.agentworkbench.input.InputSourceModality
 import com.spatialworkbench.agentworkbench.input.KeyModifier
 import com.spatialworkbench.agentworkbench.input.NormalizedPoint
@@ -79,6 +82,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun HomePage() {
     val state by SpatialWorkspaceStore.state.collectAsState()
+    val strings = remember(state.language) { WorkbenchLocalizer.stringsFor(state.language) }
     val navigator = LocalSpatialNavigator.current
     val coroutineScope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -132,15 +136,10 @@ fun HomePage() {
                 SpatialWorkspaceStore.dispatch(action)
                 val baseId = action.containerId.substringBefore(":")
                 val tag = action.containerId.substringAfter(":", missingDelimiterValue = baseId)
-                val title = if (baseId == WorkspaceContainerId.AUX_LOG_PLANAR) {
-                    "Stream Surface"
-                } else {
-                    "3D Volume"
-                }
                 navigator.openWindowContainer(
                     baseId,
                     tag,
-                    Bundle().apply { putString("STREAM_TITLE", title) },
+                    Bundle().apply { putInt("STREAM_INDEX", 1) },
                 )
             }
 
@@ -162,7 +161,7 @@ fun HomePage() {
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        HeaderBar(state = state, dispatch = dispatch)
+        HeaderBar(state = state, strings = strings, dispatch = dispatch)
 
         Row(
             modifier = Modifier
@@ -172,6 +171,7 @@ fun HomePage() {
         ) {
             AgentSidebar(
                 state = state,
+                strings = strings,
                 dispatch = dispatch,
                 modifier = Modifier
                     .width(240.dp)
@@ -180,6 +180,7 @@ fun HomePage() {
 
             AgentCommandPanel(
                 state = state,
+                strings = strings,
                 dispatch = dispatch,
                 modifier = Modifier
                     .weight(1f)
@@ -188,6 +189,7 @@ fun HomePage() {
 
             RemoteSurfacePanel(
                 state = state,
+                strings = strings,
                 dispatch = dispatch,
                 modifier = Modifier
                     .weight(1f)
@@ -200,6 +202,7 @@ fun HomePage() {
 @Composable
 private fun HeaderBar(
     state: WorkspaceState,
+    strings: WorkbenchStrings,
     dispatch: (WorkspaceAction) -> Unit,
 ) {
     Column(
@@ -208,19 +211,19 @@ private fun HeaderBar(
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
-                text = "Spatial Workbench · AI Agent",
+                text = strings.appTitle,
                 color = PicoTheme.colorScheme.labelPrimary,
                 style = PicoTheme.typography.titleLarge,
             )
             Text(
-                text = "${state.spaceModeLabel} · ${state.lastEvent}",
+                text = "${strings.spaceModeLabel(state.activeStageMode)} · ${strings.localizeLastEvent(state.lastEvent)}",
                 color = PicoTheme.colorScheme.labelSecondary,
                 style = PicoTheme.typography.labelMedium,
             )
         }
 
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -239,7 +242,7 @@ private fun HeaderBar(
                     )
                 },
             ) {
-                Text(if (hasAuxLog) "Close Stream" else "Stream Win")
+                Text(if (hasAuxLog) strings.closeStreamWindow else strings.openStreamWindow)
             }
 
             val hasVolume = WorkspaceContainerId.ASSET_PREVIEW_VOLUMETRIC in state.openWindowIds
@@ -257,7 +260,7 @@ private fun HeaderBar(
                     )
                 },
             ) {
-                Text(if (hasVolume) "Close Volume" else "3D Volume")
+                Text(if (hasVolume) strings.closeVolumeWindow else strings.openVolumeWindow)
             }
 
             Button(
@@ -271,7 +274,7 @@ private fun HeaderBar(
                     )
                 },
             ) {
-                Text(if (state.activeStageMode == StageImmersionMode.MIXED) "Exit MR" else "MR Space")
+                Text(if (state.activeStageMode == StageImmersionMode.MIXED) strings.exitMrSpace else strings.enterMrSpace)
             }
 
             Button(
@@ -285,15 +288,19 @@ private fun HeaderBar(
                     )
                 },
             ) {
-                Text(if (state.activeStageMode == StageImmersionMode.FULL) "Exit VR" else "VR Space")
+                Text(if (state.activeStageMode == StageImmersionMode.FULL) strings.exitVrSpace else strings.enterVrSpace)
             }
 
             Button(onClick = { dispatch(WorkspaceAction.CycleBackdropTheme) }) {
-                Text("Theme: ${state.backdropTheme.displayName}")
+                Text("${strings.themePrefix}${strings.themeName(state.backdropTheme)}")
             }
 
             Button(onClick = { dispatch(WorkspaceAction.ToggleVirtualKeybar) }) {
-                Text(if (state.virtualKeybarVisible) "Hide Keys" else "Show Keys")
+                Text(if (state.virtualKeybarVisible) strings.hideKeys else strings.showKeys)
+            }
+
+            Button(onClick = { dispatch(WorkspaceAction.CycleLanguage()) }) {
+                Text(strings.languageButtonLabel)
             }
         }
     }
@@ -302,6 +309,7 @@ private fun HeaderBar(
 @Composable
 private fun AgentSidebar(
     state: WorkspaceState,
+    strings: WorkbenchStrings,
     dispatch: (WorkspaceAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -314,7 +322,7 @@ private fun AgentSidebar(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
-            text = "Agents",
+            text = strings.agentsHeading,
             color = PicoTheme.colorScheme.labelPrimary,
             style = PicoTheme.typography.titleMedium,
         )
@@ -334,17 +342,17 @@ private fun AgentSidebar(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = agent.name,
+                        text = strings.agentName(agent),
                         color = PicoTheme.colorScheme.labelPrimary,
                         style = PicoTheme.typography.titleSmall,
                     )
                     Text(
-                        text = agent.status.name,
+                        text = strings.agentStatusLabel(agent.status),
                         color = PicoTheme.colorScheme.labelSecondary,
                         style = PicoTheme.typography.labelSmall,
                     )
                     Text(
-                        text = agent.role,
+                        text = strings.agentRole(agent),
                         color = PicoTheme.colorScheme.labelSecondary,
                         style = PicoTheme.typography.labelSmall,
                     )
@@ -360,7 +368,7 @@ private fun AgentSidebar(
                 .padding(10.dp),
         ) {
             Text(
-                text = "Containers:\n${state.openWindowIds.sorted().joinToString("\n")}",
+                text = "${strings.containersHeading}\n${state.openWindowIds.sorted().joinToString("\n") { strings.containerLabel(it) }}",
                 color = PicoTheme.colorScheme.labelSecondary,
                 style = PicoTheme.typography.labelSmall,
             )
@@ -371,6 +379,7 @@ private fun AgentSidebar(
 @Composable
 private fun AgentCommandPanel(
     state: WorkspaceState,
+    strings: WorkbenchStrings,
     dispatch: (WorkspaceAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -389,19 +398,19 @@ private fun AgentCommandPanel(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "${active.name} · ${active.status.name}",
+                    text = "${strings.agentName(active)} · ${strings.agentStatusLabel(active.status)}",
                     color = PicoTheme.colorScheme.labelPrimary,
                     style = PicoTheme.typography.titleMedium,
                 )
                 Text(
-                    text = active.summary,
+                    text = strings.agentSummary(active),
                     color = PicoTheme.colorScheme.labelSecondary,
                     style = PicoTheme.typography.labelMedium,
                 )
             }
             if (active.status == AgentSessionStatus.AWAITING_APPROVAL) {
                 Button(onClick = { dispatch(WorkspaceAction.ApproveActiveAgent) }) {
-                    Text("Approve")
+                    Text(strings.approveButton)
                 }
             }
         }
@@ -418,7 +427,7 @@ private fun AgentCommandPanel(
         ) {
             state.conversationLog.forEach { line ->
                 Text(
-                    text = line,
+                    text = strings.localizeLogEntry(line),
                     color = PicoTheme.colorScheme.labelPrimary,
                     style = PicoTheme.typography.labelMedium,
                 )
@@ -433,7 +442,7 @@ private fun AgentCommandPanel(
             TextField(
                 value = state.promptDraft,
                 onValueChange = { dispatch(WorkspaceAction.UpdatePromptDraft(it)) },
-                placeholder = { Text("Command / prompt (virtual or physical keyboard)") },
+                placeholder = { Text(strings.promptPlaceholder) },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(
@@ -460,12 +469,12 @@ private fun AgentCommandPanel(
                     dispatch(WorkspaceAction.SubmitPrompt(InputSourceModality.VIRTUAL_KEYBOARD))
                 },
             ) {
-                Text("Send")
+                Text(strings.sendButton)
             }
         }
 
         if (state.virtualKeybarVisible) {
-            VirtualKeybar(state = state, dispatch = dispatch)
+            VirtualKeybar(state = state, strings = strings, dispatch = dispatch)
         }
     }
 }
@@ -473,12 +482,13 @@ private fun AgentCommandPanel(
 @Composable
 private fun VirtualKeybar(
     state: WorkspaceState,
+    strings: WorkbenchStrings,
     dispatch: (WorkspaceAction) -> Unit,
 ) {
     val ctrlActive = KeyModifier.CTRL in state.surfaceState.stickyModifiers
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
-            text = "Virtual Control Keys (routes to Remote Surface / terminal)",
+            text = strings.virtualKeybarCaption,
             color = PicoTheme.colorScheme.labelSecondary,
             style = PicoTheme.typography.labelSmall,
         )
@@ -553,6 +563,7 @@ private fun VirtualKeybar(
 @Composable
 private fun RemoteSurfacePanel(
     state: WorkspaceState,
+    strings: WorkbenchStrings,
     dispatch: (WorkspaceAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -570,12 +581,12 @@ private fun RemoteSurfacePanel(
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "Remote Surface Loopback",
+                    text = strings.remoteSurfaceTitle,
                     color = PicoTheme.colorScheme.labelPrimary,
                     style = PicoTheme.typography.titleMedium,
                 )
                 Text(
-                    text = "Cursor $cursorText · Hits ${surface.hitCount} · Btn ${surface.activeButton.name}",
+                    text = strings.remoteStatusLine(cursorText, surface.hitCount, surface.activeButton),
                     color = PicoTheme.colorScheme.labelSecondary,
                     style = PicoTheme.typography.labelSmall,
                 )
@@ -591,7 +602,7 @@ private fun RemoteSurfacePanel(
                         dispatch(WorkspaceAction.SetPointerButton(next))
                     },
                 ) {
-                    Text(if (surface.activeButton == PointerButton.PRIMARY) "Left Click" else "Right Click")
+                    Text(if (surface.activeButton == PointerButton.PRIMARY) strings.leftClickLabel else strings.rightClickLabel)
                 }
                 Button(
                     onClick = {
@@ -614,7 +625,7 @@ private fun RemoteSurfacePanel(
                         )
                     },
                 ) {
-                    Text("Type->Remote")
+                    Text(strings.typeToRemoteLabel)
                 }
             }
         }
@@ -723,7 +734,7 @@ private fun RemoteSurfacePanel(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = target.label,
+                                text = strings.remoteTargetLabel(target.id, target.label),
                                 color = Color.White,
                                 style = PicoTheme.typography.labelLarge,
                             )
@@ -782,7 +793,7 @@ private fun RemoteSurfacePanel(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
-                text = "Normalized Wire Events (ready for WebSocket / WebRTC):",
+                text = strings.wireEventsHeading,
                 color = PicoTheme.colorScheme.labelSecondary,
                 style = PicoTheme.typography.labelSmall,
             )

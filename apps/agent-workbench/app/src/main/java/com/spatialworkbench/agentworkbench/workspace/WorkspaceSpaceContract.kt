@@ -1,5 +1,6 @@
 ﻿package com.spatialworkbench.agentworkbench.workspace
 
+import com.spatialworkbench.agentworkbench.i18n.AppLanguage
 import com.spatialworkbench.agentworkbench.input.InputSourceModality
 import com.spatialworkbench.agentworkbench.input.KeyModifier
 import com.spatialworkbench.agentworkbench.input.PointerButton
@@ -7,6 +8,7 @@ import com.spatialworkbench.agentworkbench.input.RemoteInputEvent
 import com.spatialworkbench.agentworkbench.input.SurfaceInputReducer
 import com.spatialworkbench.agentworkbench.input.SurfaceLoopbackState
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
+import java.util.Locale
 
 object WorkspaceContainerId {
     const val MAIN_PLANAR = "workbench_main_planar"
@@ -48,6 +50,7 @@ data class WorkspaceState(
     val openWindowIds: Set<String> = setOf(WorkspaceContainerId.MAIN_PLANAR),
     val activeStageMode: StageImmersionMode? = null,
     val backdropTheme: SpatialBackdropTheme = SpatialBackdropTheme.STUDIO_TWILIGHT,
+    val language: AppLanguage = AppLanguage.SYSTEM,
     val promptDraft: String = "",
     val conversationLog: List<String> = listOf(
         "[System] Planar workbench ready. Supports hand gesture, mouse, and virtual/hardware keyboard.",
@@ -115,6 +118,8 @@ sealed interface WorkspaceAction {
     data object ExitStage : WorkspaceAction
     data class SetBackdropTheme(val theme: SpatialBackdropTheme) : WorkspaceAction
     data object CycleBackdropTheme : WorkspaceAction
+    data class SetLanguage(val language: AppLanguage) : WorkspaceAction
+    data class CycleLanguage(val systemLanguage: String = Locale.getDefault().language) : WorkspaceAction
     data class UpdatePromptDraft(val text: String) : WorkspaceAction
     data class SubmitPrompt(
         val modality: InputSourceModality = InputSourceModality.VIRTUAL_KEYBOARD,
@@ -217,6 +222,23 @@ object WorkspaceReducer {
                 state.copy(
                     backdropTheme = next,
                     lastEvent = "Backdrop theme: ${next.displayName}",
+                )
+            }
+
+            is WorkspaceAction.SetLanguage -> {
+                val resolved = action.language.resolve()
+                state.copy(
+                    language = action.language,
+                    lastEvent = "Language: ${resolved.bcp47Tag}",
+                )
+            }
+
+            is WorkspaceAction.CycleLanguage -> {
+                val next = state.language.toggle(action.systemLanguage)
+                val resolved = next.resolve(action.systemLanguage)
+                state.copy(
+                    language = next,
+                    lastEvent = "Language: ${resolved.bcp47Tag}",
                 )
             }
 

@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">空间工作台</string>
+    <string name="hello">你好，Spatial SDK！</string>
+</resources>

@@ -46,6 +46,7 @@ import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TextField
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
+import com.spatialworkbench.agentworkbench.i18n.WorkbenchLocalizer
 import com.spatialworkbench.agentworkbench.input.InputSourceModality
 import com.spatialworkbench.agentworkbench.input.KeyModifier
 import com.spatialworkbench.agentworkbench.input.NormalizedPoint
@@ -67,10 +68,12 @@ import kotlin.math.roundToInt
 @Composable
 fun StreamSurfaceWindow(bundle: Bundle? = null) {
     val state by SpatialWorkspaceStore.state.collectAsState()
+    val strings = remember(state.language) { WorkbenchLocalizer.stringsFor(state.language) }
     val summary = remember(state) { AppRuntimeSummary.from(state) }
     val surface = state.surfaceState
     val navigator = LocalSpatialNavigator.current
-    val streamTitle = bundle?.getString("STREAM_TITLE") ?: "Stream Surface #1"
+    val streamIndex = bundle?.getInt("STREAM_INDEX", 1) ?: 1
+    val streamTitle = bundle?.getString("STREAM_TITLE") ?: strings.streamTitleWithIndex(streamIndex)
     var streamDraft by remember { mutableStateOf("") }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     val cursorText = String.format(Locale.US, "(%.2f, %.2f)", surface.cursor.x, surface.cursor.y)
@@ -88,12 +91,12 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "$streamTitle · ${summary.health.name}",
+                    text = "$streamTitle · ${strings.healthLabel(summary.health)}",
                     color = PicoTheme.colorScheme.labelPrimary,
                     style = PicoTheme.typography.titleMedium,
                 )
                 Text(
-                    text = "Linked Mouse/Keyboard · Cursor $cursorText · Hits ${surface.hitCount} · Btn ${surface.activeButton.name}",
+                    text = strings.streamSubtitle(cursorText, surface.hitCount, surface.activeButton),
                     color = PicoTheme.colorScheme.labelSecondary,
                     style = PicoTheme.typography.labelSmall,
                 )
@@ -109,7 +112,7 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                         SpatialWorkspaceStore.dispatch(WorkspaceAction.SetPointerButton(next))
                     },
                 ) {
-                    Text(if (surface.activeButton == PointerButton.PRIMARY) "Left Click" else "Right Click")
+                    Text(if (surface.activeButton == PointerButton.PRIMARY) strings.leftClickLabel else strings.rightClickLabel)
                 }
                 Button(
                     onClick = {
@@ -124,11 +127,11 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                         navigator.openWindowContainer(
                             WorkspaceContainerId.AUX_LOG_PLANAR,
                             tag,
-                            Bundle().apply { putString("STREAM_TITLE", "Stream Surface #$nextIndex") },
+                            Bundle().apply { putInt("STREAM_INDEX", nextIndex) },
                         )
                     },
                 ) {
-                    Text("+ Stream")
+                    Text(strings.addStreamButton)
                 }
                 Button(
                     onClick = {
@@ -138,7 +141,7 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                         navigator.closeWindowContainer()
                     },
                 ) {
-                    Text("Close")
+                    Text(strings.closeButton)
                 }
             }
         }
@@ -242,7 +245,7 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = target.label,
+                                text = strings.remoteTargetLabel(target.id, target.label),
                                 color = Color.White,
                                 style = PicoTheme.typography.titleSmall,
                             )
@@ -296,7 +299,7 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
             TextField(
                 value = streamDraft,
                 onValueChange = { streamDraft = it },
-                placeholder = { Text("Type into remote stream (linked keyboard)") },
+                placeholder = { Text(strings.streamPromptPlaceholder) },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(
@@ -334,7 +337,7 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                     streamDraft = ""
                 },
             ) {
-                Text("Send Key")
+                Text(strings.sendKeyButton)
             }
             Button(
                 onClick = {

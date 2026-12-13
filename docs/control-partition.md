@@ -9,7 +9,7 @@
 - `.github/workflows/**` — CI 工作流与权限配置
 - `.github/scripts/**` — CI 辅助检查与审查脚本
 - `.github/CODEOWNERS` — 所有权边界
-- `tools/check_conventions.py`、`tools/check_docs.py` — 仓库级约定与文档门禁（改动须同步更新对应的 `tools/test_check_*.py`）
+- `tools/check_*.py` 和 `tools/test_check_*.py` — 仓库级检查器及回归测试。修改检查器时同步更新对应的测试。
 - `AGENTS.md`、`CONTRIBUTING.md`、`docs/control-partition.md` — 仓库级常驻规则、贡献规范与分区定义
 - `LICENSE`、`SECURITY.md` — 许可证与安全报告政策
 
@@ -19,7 +19,7 @@
 2. 业务 PR 禁止新增静态检查抑制（如 `# noqa`、`# type: ignore`、`@Suppress`、`ktlint-disable`、`@ts-ignore`、`eslint-disable`）、禁止新增测试跳过标记（如 `@unittest.skip`、`@Ignore`、`@Disabled`、`.skip(`），并禁止净减少测试断言。
 3. `.github/workflows/**`、`.github/scripts/**` 与 `.github/CODEOWNERS` 的提交标题须以 `ci:` 开头。`CONTRIBUTING.md` 须以 `docs(contributing):` 开头。其余受保护治理路径须使用 `ci:`、`ci(<scope>):` 或 `docs(governance):` 前缀。破坏性改动可在冒号前加 `!`。
 
-检查器按源码差异识别常见抑制标记、跳过标记和疑似凭据，按测试文件比较包含断言的增删行数。提交标题不提供豁免。检查覆盖 Python、Kotlin、Java 和部分 JavaScript、TypeScript 后缀，具体见 `CODE_SUFFIXES`。评审还要核对断言是否弱化、测试是否实际执行，以及未覆盖的文件。
+检查器按语言识别常见抑制和跳过标记，检查新增行中的疑似凭据。比较同一测试文件改动前后的断言时，Python 按语法树计数，其他支持的语言在排除注释和字符串后按含断言的代码行计数。提交标题不提供豁免。检查覆盖 Python、Kotlin、Java 和部分 JavaScript、TypeScript 后缀，具体见 `CODE_SUFFIXES`。评审还要核对断言是否弱化、测试是否实际执行，以及未覆盖的文件。
 
 ## 2. 可替换黑盒边界
 
@@ -53,4 +53,5 @@
 
 - **执行安全**：避免在同一 Agent 会话中同时暴露不可信外部文本、敏感凭据与外部写副作用；严禁向仓库提交私钥、令牌、个人路径或未脱敏的设备日志。
 - **依赖与素材合规**：新增外部库或第三方 VR/MR 素材前须核验官方来源与许可证兼容性（仓库采用 [MIT 许可证](../LICENSE)），不得混入无授权或与公开仓库冲突的资产。
-- 按[合入前检查](pr-review.md#合入前检查)核对最新版本的 `docs`、`conventions`、`CI Complete` 和 `Agent Review Complete`，在 GitHub 解决全部讨论。单人维护者自己的 PR 也需要独立复核，无需第二人批准。强制检查以平台当前生效的规则为准。
+- 自动代码评审暂停期间，所有改动都通过 PR 合入 `main`，禁止直推。必须核对最新提交的 `docs`、`conventions` 和 `CI Complete` 全部通过，并在 GitHub 解决所有讨论。
+- 重新启用自动评审后，按[评审说明](pr-review.md)和实际生效的分支保护规则核对 `Agent Review Complete`。

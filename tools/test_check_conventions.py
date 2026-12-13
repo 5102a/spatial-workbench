@@ -119,7 +119,7 @@ class RepositoryTest(unittest.TestCase):
             path = Path(filename)
             path.parent.mkdir(exist_ok=True)
             path.write_text("VALUE = 1\ndef read_value(): return VALUE\n", encoding="utf-8")
-        head = self.commit("feat: example")
+        head = self.commit("ci: example")
         self.assertEqual(check("feat/example", self.base, head), [])
 
 
@@ -129,22 +129,22 @@ class RepositoryTest(unittest.TestCase):
         test = Path("tools/test_check_sample.py")
         tool.touch()
         test.touch()
-        start = self.commit("feat: add checker")
+        start = self.commit("ci: add checker")
         tool.unlink()
-        removed = self.commit("fix: remove checker")
+        removed = self.commit("ci: remove checker")
         self.assertTrue(check("fix/remove", start, removed))
         test.unlink()
-        both = self.commit("test: remove obsolete test")
+        both = self.commit("ci: remove obsolete test")
         self.assertEqual(check("fix/remove", start, both), [])
 
         tool.touch()
         test.touch()
-        again = self.commit("feat: restore checker")
+        again = self.commit("ci: restore checker")
         tool.rename("tools/check_other.py")
-        renamed = self.commit("fix: rename checker")
+        renamed = self.commit("ci: rename checker")
         self.assertTrue(check("fix/rename", again, renamed))
         test.rename("tools/test_check_other.py")
-        end = self.commit("test: rename test")
+        end = self.commit("ci: rename test")
         self.assertEqual(check("fix/rename", again, end), [])
 
     def test_nested_helpers_are_not_checkers(self):
@@ -242,6 +242,66 @@ class RepositoryTest(unittest.TestCase):
         path.write_text("VALUE = 1  # " + "noqa\n", encoding="utf-8")
         end = self.commit("ci: edit a checker test")
         self.assertIn("prohibited lint", "\n".join(check("ci/checks", self.base, end)))
+
+    def test_skip_detection_respects_language_and_literals(self):
+        Path("Main.kt").write_text(
+            'val first = stream.skip(4)\nval s = "@Ignore @Disabled"\n'
+            'val sample = """\n@org.junit.Ignore\n"""\n// @Ignore\n', encoding="utf-8")
+        Path("demo.py").write_text('EXAMPLE = "@Ignore # noqa"\n', encoding="utf-8")
+        Path("demo.ts").write_text('const note = "test.skip(1)"\n', encoding="utf-8")
+        clean = self.commit("test: show examples")
+        self.assertEqual(check("test/examples", self.base, clean), [])
+
+        Path("Main.kt").write_text("@org.junit.Ignore\nclass Example\n", encoding="utf-8")
+        Path("demo.py").write_text(
+            "from unittest import skip\n@skip('ignored')\ndef test_example(): pass\n", encoding="utf-8")
+        Path("demo.ts").write_text('test.skip("example", () => {})\n', encoding="utf-8")
+        bad = self.commit("test: disabled cases")
+        errors = "\n".join(check("test/examples", clean, bad))
+        for tag in ("python_skip", "junit_skip", "js_skip"):
+            self.assertIn(tag, errors)
+
+    def test_real_suppression_comments_and_skip_aliases(self):
+        Path("demo.py").write_text(
+            "from unittest import skipIf as disabled\n"
+            "@disabled(True, 'reason')\ndef test_x(): pass  # type: ignore\n", encoding="utf-8")
+        Path("Main.kt").write_text("// ktlint-disable\n", encoding="utf-8")
+        Path("sample.ts").write_text("/* eslint-disable */\n// @ts-ignore\n", encoding="utf-8")
+        end = self.commit("test: add suppressions")
+        errors = "\n".join(check("test/examples", self.base, end))
+        for tag in ("type_ignore", "python_skip", "ktlint_disable", "eslint_disable", "ts_ignore"):
+            self.assertIn(tag, errors)
+
+    def test_assertions_must_still_execute(self):
+        cases = {
+            "SampleTest.kt": ("assertTrue(true)", "// assertTrue(true)"),
+            "OtherTest.kt": ("assertTrue(true)", 'val note = "assertTrue(true)"'),
+            "test_python.py": ("def test_x(self): self.assertTrue(True)",
+                               "def test_x(self): pass  # self.assertTrue(True)"),
+            "test_inline.py": ("def test_x(): assert True", "def test_x(): pass"),
+            "test_string.py": ("def test_x(self): self.assertTrue(True)",
+                               'def test_x(self): "self.assertTrue(True)"'),
+        }
+        for filename, (before, _) in cases.items():
+            Path(filename).write_text(before + "\n", encoding="utf-8")
+        start = self.commit("test: original assertions")
+        for filename, (_, after) in cases.items():
+            Path(filename).write_text(after + "\n", encoding="utf-8")
+        end = self.commit("test: replace tests with examples")
+        errors = "\n".join(check("test/assertions", start, end))
+        for filename in cases:
+            self.assertIn(f"{filename!r}: net assertion decrease", errors)
+
+    def test_checker_tests_require_governance(self):
+        Path("tools").mkdir()
+        Path("tools/test_check_docs.py").touch()
+        bad = self.commit("test: modify gate tests")
+        self.assertIn("protected path", "\n".join(check("test/docs", self.base, bad)))
+        Path("apps").mkdir()
+        Path("apps/sample.kt").touch()
+        Path("tools/test_check_future.py").touch()
+        mixed = self.commit("ci: mix tests with an app")
+        self.assertIn("Separate protected governance", "\n".join(check("ci/docs", bad, mixed)))
 
     def test_secret_detection_in_added_code(self):
         Path("apps/agent").mkdir(parents=True)

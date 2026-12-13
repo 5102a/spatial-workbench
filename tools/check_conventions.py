@@ -2,12 +2,15 @@
 
 import argparse
 import ast
+from collections import Counter
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
+import tokenize
 
 TYPES = r"(?:feat|fix|docs|test|ci)"
 BRANCH = re.compile(TYPES + r"/([a-z0-9]+(?:-[a-z0-9]+)*)")
@@ -28,25 +31,28 @@ PROTECTED_EXACT = {
     "LICENSE",
     "SECURITY.md",
     "docs/control-partition.md",
-    "tools/check_conventions.py",
-    "tools/check_docs.py",
 }
 PROTECTED_PREFIXES = (".github/workflows/", ".github/scripts/")
 PRODUCT_PREFIXES = ("apps/", "packages/", "assets/")
 CODE_SUFFIXES = {".py", ".kt", ".kts", ".java", ".js", ".mjs", ".cjs", ".ts", ".tsx"}
-SUPPRESSION_PATTERNS = (
-    ("noqa", re.compile(r"#\s*" + "noqa" + r"\b", re.IGNORECASE)),
-    ("type_ignore", re.compile(r"#\s*" + r"type:\s*ignore\b", re.IGNORECASE)),
-    ("kotlin_suppress", re.compile(r"@(?:file:)?" + r"Suppress(?:Warnings)?\s*\(")),
-    ("ktlint_disable", re.compile(r"ktlint-" + r"disable\b")),
-    ("ts_ignore", re.compile(r"@ts-" + r"(?:ignore|nocheck)\b")),
-    ("eslint_disable", re.compile(r"eslint-" + r"disable\b")),
+JVM_SUFFIXES = {".kt", ".kts", ".java"}
+# Match entire literals and comments, including those spanning unchanged lines.
+C_STYLE_TOKENS = re.compile(
+    r'(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)|"""[\s\S]*?"""'
+    r'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|\x60(?:\\[\s\S]|[^\x60\\])*\x60'
 )
-TEST_SKIP_PATTERNS = (
-    ("python_skip", re.compile(r"(?:@unittest\." + r"skip(?:If|Unless)?|\bself\." + r"skipTest|\bpytest\.mark\." + r"skip(?:if)?)\b")),
-    ("junit_skip", re.compile(r"@(?:" + r"Ignore|Disabled)\b")),
-    ("js_skip", re.compile(r"\." + r"skip\s*\(")),
+PYTHON_SUPPRESSIONS = (
+    ("noqa", re.compile(r"#\s*noqa\b", re.IGNORECASE)),
+    ("type_ignore", re.compile(r"#\s*type:\s*ignore\b", re.IGNORECASE)),
 )
+JS_SUPPRESSIONS = (
+    ("ts_ignore", re.compile(r"@ts-(?:ignore|nocheck)\b")),
+    ("eslint_disable", re.compile(r"eslint-disable\b")),
+)
+JVM_SUPPRESSIONS = (("ktlint_disable", re.compile(r"ktlint-disable\b")),)
+JVM_ANNOTATION = re.compile(r"@(?:file:)?(?:kotlin\.|java\.lang\.)?Suppress(?:Warnings)?\s*\(")
+JVM_SKIP = re.compile(r"@(?:(?:org\.junit\.|kotlin\.test\.)?Ignore|(?:org\.junit\.jupiter\.api\.)?Disabled)\b")
+JS_SKIP = re.compile(r"\b(?:it|test|describe|suite|context)\s*\.\s*skip\b")
 SECRET_PATTERNS = (
     ("private_key", re.compile(r"-----BEGIN [A-Z ]*" + r"PRIVATE KEY-----")),
     ("github_pat", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_" + r"[A-Za-z0-9]{20,}\b")),
@@ -114,7 +120,10 @@ def python_errors(path, text):
 
 
 def is_protected(name):
-    return name in PROTECTED_EXACT or any(name.startswith(prefix) for prefix in PROTECTED_PREFIXES)
+    path = PurePosixPath(name)
+    checker = path.parent == PurePosixPath("tools") and path.match("check_*.py")
+    checker_test = path.parent == PurePosixPath("tools") and path.match("test_check_*.py")
+    return name in PROTECTED_EXACT or name.startswith(PROTECTED_PREFIXES) or checker or checker_test
 
 
 def is_product(name):
@@ -135,34 +144,71 @@ def is_test_file(path):
     )
 
 
-def diff_lines(base, head, name, present):
-    if name not in present:
-        return [], git("show", f"{base}:{name}").splitlines()
-    patch = git(
-        "--literal-pathspecs", "diff", "--no-renames", "--unified=0",
-        "--text", "--no-color", "--no-ext-diff", "--no-textconv",
-        f"{base}..{head}", "--", name,
-    )
-    added, removed = [], []
-    in_hunk = False
-    for line in patch.splitlines():
-        if line.startswith("diff --git "):
-            in_hunk = False
-        elif line.startswith("@@ "):
-            in_hunk = True
-        elif in_hunk and line.startswith("+"):
-            added.append(line[1:])
-        elif in_hunk and line.startswith("-"):
-            removed.append(line[1:])
-    return added, removed
+def python_checks(text, markers):
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        # python_errors reports invalid candidates. Allow repairs to invalid old files.
+        return 0
+    for token in tokenize.generate_tokens(io.StringIO(text).readline):
+        if token.type == tokenize.COMMENT:
+            for label, pattern in PYTHON_SUPPRESSIONS:
+                if pattern.search(token.string):
+                    markers[("lint/type suppression", label, token.line.strip())] += 1
+
+    skip_names = {"unittest.skip", "unittest.skipIf", "unittest.skipUnless", "self.skipTest",
+                  "pytest.mark.skip", "pytest.mark.skipif", "pytest.skip"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "unittest":
+            for alias in node.names:
+                if "unittest." + alias.name in skip_names:
+                    skip_names.add(alias.asname or alias.name)
+
+    assertions = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert):
+            assertions += 1
+        if isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute)):
+            callee = ast.unparse(node.func)
+            if re.fullmatch(r"self\.assert\w*|pytest\.raises", callee):
+                assertions += 1
+            if callee in skip_names:
+                markers[("test skip", "python_skip", callee)] += 1
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for decorator in node.decorator_list:
+                if isinstance(decorator, (ast.Name, ast.Attribute)) and ast.unparse(decorator) in skip_names:
+                    markers[("test skip", "python_skip", ast.unparse(decorator))] += 1
+    return assertions
 
 
-def count_assertions(lines):
-    return sum(1 for line in lines if ASSERTION_PATTERN.search(line))
+def source_checks(path, text):
+    """Compare whole files so unchanged lines inside new block comments do not count."""
+    markers = Counter()
+    if path.suffix.lower() == ".py":
+        return python_checks(text, markers), markers
+
+    jvm = path.suffix.lower() in JVM_SUFFIXES
+    comments = JVM_SUPPRESSIONS if jvm else JS_SUPPRESSIONS
+
+    def mask(match):
+        comment = match.group("comment")
+        if comment:
+            for label, pattern in comments:
+                if pattern.search(comment):
+                    markers[("lint/type suppression", label, comment.strip())] += 1
+        return " " + "\n" * match[0].count("\n")
+
+    code = C_STYLE_TOKENS.sub(mask, text)
+    if jvm:
+        markers[("lint/type suppression", "kotlin_suppress", "")] = len(JVM_ANNOTATION.findall(code))
+    label, pattern = ("junit_skip", JVM_SKIP) if jvm else ("js_skip", JS_SKIP)
+    markers[("test skip", label, "")] = len(pattern.findall(code))
+    return sum(1 for line in code.splitlines() if ASSERTION_PATTERN.search(line)), markers
 
 
 def file_errors(base, head):
     changed = sorted(set(git("diff", "--name-only", "--no-renames", "-z", base, head).split("\0")) - {""})
+    previous = set(git("ls-tree", "-r", "--name-only", "-z", base).split("\0"))
     present = set(git("ls-tree", "-r", "--name-only", "-z", head).split("\0"))
     protected_touched = [name for name in changed if is_protected(name)]
     product_touched = [name for name in changed if is_product(name)]
@@ -179,34 +225,25 @@ def file_errors(base, head):
             test = str(path.with_name("test_" + path.name))
             if test not in changed or (test in present) != (name in present):
                 yield f"Update the matching tests: {test!r}"
-        # A commit title cannot exempt a test or the checker itself from review.
-        source = path.suffix.lower() in CODE_SUFFIXES
-        scan_code = name in present and source
-        scan_test = source and is_test_file(path)
-        if scan_code or scan_test:
-            added, removed = diff_lines(base, head, name, present)
-            if scan_code:
-                for line in added:
-                    for label, pattern in SUPPRESSION_PATTERNS:
-                        if pattern.search(line):
-                            yield f"{name!r}: prohibited lint/type suppression ({label})"
-                    for label, pattern in TEST_SKIP_PATTERNS:
-                        if pattern.search(line):
-                            yield f"{name!r}: prohibited test skip ({label})"
-                    for label, pattern in SECRET_PATTERNS:
-                        if pattern.search(line):
-                            yield f"{name!r}: potential secret detected ({label})"
-            if scan_test:
-                removed_count = count_assertions(removed)
-                added_count = count_assertions(added)
-                if added_count < removed_count:
-                    yield f"{name!r}: net assertion decrease (-{removed_count} / +{added_count})"
+        if path.suffix.lower() in CODE_SUFFIXES:
+            old = git("show", f"{base}:{name}") if name in previous else ""
+            new = git("show", f"{head}:{name}") if name in present else ""
+            for line in Counter(new.split("\n")) - Counter(old.split("\n")):
+                for label, pattern in SECRET_PATTERNS:
+                    if pattern.search(line):
+                        yield f"{name!r}: potential secret detected ({label})"
+            before, old_markers = source_checks(path, old)
+            after, new_markers = source_checks(path, new)
+            for category, label, _ in new_markers - old_markers:
+                yield f"{name!r}: prohibited {category} ({label})"
+            if is_test_file(path) and after < before:
+                yield f"{name!r}: net assertion decrease ({before} -> {after})"
         if name not in present:
             continue
         if "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
             yield f"{name!r}: remove Python cache files"
         if path.suffix == ".py":
-            yield from python_errors(path, git("show", f"{head}:{name}"))
+            yield from python_errors(path, new)
 
 
 def check(branch, base, head):

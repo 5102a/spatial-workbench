@@ -708,6 +708,9 @@ class CloudReview(unittest.TestCase):
         invalid = self.response()
         invalid["choices"][0]["message"]["content"] = '{"status":'
         cases.append((invalid, "invalid_model_json"))
+        oversized = self.response()
+        oversized["choices"][0]["message"]["content"] = "{}".ljust(128_001)
+        cases.append((oversized, "response_too_large"))
         for answer, expected in cases:
             with self.subTest(expected=expected):
                 out = self.review(answer)
@@ -745,6 +748,42 @@ class CloudReview(unittest.TestCase):
             self.assertNotIn("service-test", str(call))
             self.assertEqual(call["max_tokens"], 12288)
             self.assertEqual(json.loads(call["messages"][1]["content"])[0]["patch"], FILE["patch"])
+
+    def test_plain_measurements_remain_anchored_and_attributed(self):
+        examples = [
+            ("响应超过128,000字节时", "响应超过128，000字节时"),
+            ("响应超过1,048,576字节时", "响应超过1，048，576字节时"),
+            ("响应超过1.5 MiB时", "响应超过1点5 MiB时"),
+            ("先校验正文,再读取内容", "先校验正文，再读取内容"),
+            ("先校验正文;再读取内容", "先校验正文；再读取内容"),
+            ("按UTF-8编码检查字节数", "按UTF连字符8编码检查字节数"),
+            ("按 utf-8 编码计算", "按 utf连字符8 编码计算"),
+        ]
+        for original, expected in examples:
+            with self.subTest(original=original):
+                issue = dict(self.issue, trigger=original)
+                result = self.review(self.response(issue), self.response())
+                self.assertEqual(result["status"], "findings")
+                self.assertEqual([r["indices"] for r in result["role_results"]], [[0], []])
+                item, = result["findings"]
+                self.assertIn("触发：" + expected + "；", item["body"])
+                self.assertEqual((item["path"], item["line"]), (issue["path"], issue["line"]))
+        self.assertNotEqual(review.finding_text("按UTF-8编码", ()), review.finding_text("按UTF8编码", ()))
+
+    def test_measurement_safety(self):
+        for raw in ("运行脚本,然后退出", "输入密码,然后查看", "响应128,00字节", "比较1.2.3字节时",
+                    "运行limit+1", "计算a-8", "校验UTF-8", "输入1,000和2,000", "检查1.5",
+                    "校验数值,再按 n>=1 计算", "访问service.invalid,再检查", "执行<run>1,000字节",
+                    "先校验正文,再检查https://example.invalid", "先校验正文,再提及@team",
+                    "先检查,再核实密钥", "先检查,再读取a.xyz", "输入1,000字节\n",
+                    "请执行,再运行`git push`", "先检查,再读取<script>内容",
+                    "先检查,再校验n!==1", "先检查,再比较n1=>2"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(review.Pending, "unsafe_finding"):
+                review.finding_text(raw, ())
+        for guarded in ("128,000", "128，000"):
+            with self.assertRaisesRegex(review.Pending, "unsafe_finding"):
+                review.finding_text("响应128,000字节", (guarded,))
+        self.assertEqual(review.finding_text("校验n>=1", ()), "校验n大于等于1")
 
     def test_expression_text_is_reduced_to_plain_chinese(self):
         issue = dict(self.issue, trigger="当 `n > 1` 且 (n) 等于一时",
@@ -1251,13 +1290,21 @@ class ReviewTransport(unittest.TestCase):
             response = self.model_wire(raw)
             stdout, stderr = StringIO(), StringIO()
             with patch.dict(os.environ, GITHUB_ACTIONS="true"), redirect_stdout(stdout), redirect_stderr(stderr):
-                result = (review.request("private.invalid", "/v1/chat/completions", "test-token",
-                                         {"model": "demo"}, model_timeout=110) if verify else self.call())
+                if verify:
+                    with self.assertRaisesRegex(review.Pending, "^response_too_large$"):
+                        review.request("private.invalid", "/v1/chat/completions", "test-token",
+                                       {"model": "demo"}, model_timeout=110)
+                    response.read.assert_called_once_with(128_001)
+                    response = self.model_wire(json.dumps(self.envelope('{"fixed":[true]}')).encode().ljust(128_000))
+                    result = review.request("private.invalid", "/v1/chat/completions", "test-token",
+                                            {"model": "demo"}, model_timeout=110)
+                else:
+                    result = self.call()
                 self.assertEqual(review.model_json(result, ("demo",), "high"), {"fixed": [True]})
             self.assertEqual(stdout.getvalue(), "")
             self.assertEqual(stderr.getvalue(), "PR_REVIEW_TRANSPORT category=large_envelope "
                              "read_bytes=1048576 content_bytes=16\n" if not verify else "")
-            response.read.assert_called_once_with(1_048_577)
+            response.read.assert_called_once_with(128_001 if verify else 1_048_577)
             self.sleep.assert_not_called()
             self.connections[0].close.assert_called_once()
 
@@ -1317,13 +1364,13 @@ class ReviewTransport(unittest.TestCase):
 
     def test_reject_invalid_envelopes(self):
         valid = json.dumps(self.envelope()).encode()
-        for payload, remaining in (
-            (valid, 1), (valid + b"{}", 0), (valid + b"\xff", 0),
+        for payload, declared in (
+            (valid, 180_001), (valid + b"{}", 0), (valid + b"\xff", 0),
             (b'{"model":"other",' + valid[1:], 0), (b'{"extra":NaN,' + valid[1:], 0),
             (b'{"extra":Infinity,' + valid[1:], 0),
         ):
-            with self.subTest(size=len(payload), remaining=remaining):
-                self.model_wire(payload.ljust(180000)).length = remaining
+            with self.subTest(size=len(payload), declared=declared):
+                self.model_wire(payload.ljust(180000)).length = declared
                 with self.assertRaises(review.Pending):
                     self.call()
                 self.connect.assert_called_once()
@@ -1363,6 +1410,108 @@ class ReviewTransport(unittest.TestCase):
         valid = '{"value":[1.25e3,"\\ud83d\\udc4d"]}'
         self.assertEqual(review.model_json(self.envelope(valid), ("demo",), "high"),
                          {"value": [1250, "👍"]})
+
+    def test_chat_response_limit_is_scoped_and_bounded(self):
+        for path, limit in (("/v1/chat/completions", 1_048_576), ("/other", 128_000),
+                            ("/v1/chat/completions/extra", 128_000)):
+            with self.subTest(path=path):
+                reply = self.model_wire(b"{}".ljust(limit + 1))
+                with patch.object(review.json, "loads") as loads:
+                    with self.assertRaisesRegex(review.Pending, "response_too_large"):
+                        review.request("private.invalid", path, "test-token", {"model": "demo"},
+                                       review_call=path == "/v1/chat/completions")
+                    loads.assert_not_called()
+                reply.read.assert_called_once_with(limit + 1)
+        reply = self.model_wire(b"{}".ljust(128_000))
+        self.assertEqual(review.request("private.invalid", "/other", "test-token", {"a": 1}), {})
+        reply.read.assert_called_once_with(128_001)
+
+    def test_untrimmed_decision_keeps_failure_reason_on_wire(self):
+        for content, reason in ((" " * 200_000, "empty_model_json"), ("\ud800", "invalid_model_json"),
+                                ("界" * 42_667 + "\ud800", "response_too_large")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(review.Pending, "^" + reason + "$"):
+                self.model_wire(json.dumps(self.envelope(content)).encode())
+                review.model_json(self.call(), ("demo",), "high")
+
+    def test_primary_review_envelope_and_decision(self):
+        self.wire([(200, None)])
+        reply = self.connections[0].getresponse.return_value
+        decision = dict(status="clean", confidence="high", reviewed=[1], findings=[])
+        content = json.dumps(decision).ljust(128_000)
+        message = dict(role="assistant", content=content, reasoning_content="x" * 150_000)
+        answer = dict(model="demo", choices=[dict(finish_reason="stop", message=message)])
+        reply.read.return_value = json.dumps(answer).encode().ljust(1_048_576)
+        reply.length = 0
+        result = self.call()
+        reply.read.assert_called_once_with(1_048_577)
+        self.assertEqual(review.validate(result, {"a.py": {1}}, ("demo",), "high", []), [])
+        for text, reason in ((content + " ", "response_too_large"),
+                             ("界" * 42_667, "response_too_large"), ("\ud800", "invalid_model_json")):
+            result["choices"][0]["message"]["content"] = text
+            with self.assertRaisesRegex(review.Pending, reason):
+                review.validate(result, {"a.py": {1}}, ("demo",), "high", [])
+
+    def test_wire_limit_before_json_and_short_read(self):
+        for primary, data, size in ((True, {"model": "demo"}, 1_048_576),
+                                    (False, {"model": "demo"}, 128_000), (False, None, 2_000_000)):
+            self.wire([(200, None)])
+            reply = self.connections[0].getresponse.return_value
+            reply.read.return_value = b"{}".ljust(size + 1)
+            with patch.object(review.json, "loads") as loads, self.assertRaisesRegex(
+                    review.Pending, "response_too_large"):
+                review.request("private.invalid", "/v1/chat/completions", "test", data,
+                               review_call=primary)
+            loads.assert_not_called()
+            reply.read.assert_called_once_with(size + 1)
+            self.connect.assert_called_once()
+        self.wire([(200, None)])
+        reply = self.connections[0].getresponse.return_value
+        payload = reply.read.return_value
+        reply.length = len(payload) + 1
+        with self.assertRaisesRegex(review.Pending, "incomplete_response"):
+            self.call()
+
+    def test_review_http_short_body(self):
+        from http.client import HTTPResponse
+        from io import BytesIO
+
+        def send(headers, body):
+            self.wire([(200, None)])
+            socket = MagicMock()
+            socket.makefile.return_value = BytesIO(b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n" + body)
+            response = HTTPResponse(socket)
+            response.begin()
+            self.connections[0].getresponse.return_value = response
+            try:
+                return self.call()
+            finally:
+                response.close()
+
+        chunked = b"Transfer-Encoding: chunked\r\n"
+        for headers, body in ((b"", b'{"choices":'), (b"", b"broken"), (b"", b'{"x":"\xe4\xb8'),
+                              (b"Content-Length: 10\r\n", b"{}"), (chunked, b"6\r\n{}"),
+                              (chunked, b"2\r\n{}\r\n")):
+            with self.subTest(headers=headers, size=len(body)), self.assertRaisesRegex(
+                    review.Pending, "^incomplete_response$"):
+                send(headers, body)
+            self.connect.assert_called_once()
+            self.sleep.assert_not_called()
+        for headers, body in ((b"", b"{}"), (b"Content-Length: 2\r\n", b"{}"),
+                              (chunked, b"2\r\n{}\r\n0\r\n\r\n")):
+            self.assertEqual(send(headers, body), {})
+        with self.assertRaisesRegex(review.Pending, "^response_too_large$"):
+            send(b"Content-Length: 1048577\r\n", b"")
+
+    def test_decision_whitespace_and_invalid_unicode(self):
+        for text, reason in ((" " * 200000, "empty_model_json"),
+                             ("\t\n　" * 60000, "empty_model_json"),
+                             ("\ud800", "invalid_model_json"),
+                             ("\udfff" + "x" * 128000, "response_too_large"),
+                             ("界" * 42667 + "\ud800", "response_too_large")):
+            message = dict(role="assistant", content=text)
+            answer = dict(model="demo", choices=[dict(finish_reason="stop", message=message)])
+            with self.subTest(size=len(text)), self.assertRaisesRegex(review.Pending, "^" + reason + "$"):
+                review.model_json(answer, ("demo",), "high")
 
     def test_retry_once_only_for_explicit_rate_limit(self):
         for header in (None, "0", "3", "8"):

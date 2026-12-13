@@ -1,5 +1,6 @@
 package com.spatialworkbench.agentworkbench.i18n
 
+import com.spatialworkbench.agentworkbench.input.InputSourceModality
 import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
@@ -259,6 +260,22 @@ data class WorkbenchStrings(
         return when {
             entry == "[System] Planar workbench ready. Supports hand gesture, mouse, and virtual/hardware keyboard." ->
                 initialSystemLog
+            entry.startsWith("[You -> ") -> {
+                // Translate only the generated header. A prompt can itself contain log markers.
+                val header = entry.substringBefore("] ", missingDelimiterValue = "").removePrefix("[You -> ")
+                val modality = InputSourceModality.entries.firstOrNull { header.endsWith(" | ${it.name}") }
+                    ?: return entry
+                val name = localizeKnownAgentName(header.removeSuffix(" | ${modality.name}"))
+                val source = when (modality) {
+                    InputSourceModality.GESTURE_PINCH -> "捏合手势"
+                    InputSourceModality.HAND_DIRECT -> "手部直触"
+                    InputSourceModality.VIRTUAL_MOUSE -> "虚拟鼠标"
+                    InputSourceModality.HARDWARE_MOUSE -> "实体鼠标"
+                    InputSourceModality.VIRTUAL_KEYBOARD -> "虚拟键盘"
+                    InputSourceModality.HARDWARE_KEYBOARD -> "实体键盘"
+                }
+                "[你 -> $name | $source] ${entry.substringAfter("] ")}"
+            }
             entry.startsWith("[Approve] ") && entry.endsWith(" authorized to run.") -> {
                 val name = entry.removePrefix("[Approve] ").removeSuffix(" authorized to run.")
                 "[审批] 已授权 ${localizeKnownAgentName(name)} 执行任务。"
@@ -275,6 +292,20 @@ data class WorkbenchStrings(
             event == "Exited Stage; returned to Shared Space" -> "已退出沉浸舞台，返回共享空间"
             event == "Virtual keybar shown" -> "已显示虚拟控制键条"
             event == "Virtual keybar hidden" -> "已隐藏虚拟控制键条"
+            event == "Sticky modifiers: none" -> "粘滞修饰键：无"
+            event.startsWith("Sticky modifiers: ") -> "粘滞修饰键：${event.removePrefix("Sticky modifiers: ")}"
+            event.startsWith("Pointer click mode: ") -> {
+                val button = PointerButton.entries.firstOrNull { it.name == event.removePrefix("Pointer click mode: ") }
+                    ?: return event
+                "点击模式：${pointerButtonLabel(button)}"
+            }
+            event.startsWith("Ignored unknown agent: ") -> "已忽略未知智能体：${event.removePrefix("Ignored unknown agent: ")}"
+            event.endsWith(" is not awaiting approval") ->
+                "${localizeKnownAgentName(event.removeSuffix(" is not awaiting approval"))} 当前无需审批"
+            event == "Stage requires EnterStage instead of OpenAuxWindow" -> "请使用进入舞台操作打开沉浸舞台"
+            event == "Primary planar workbench window cannot be closed as auxiliary" -> "主工作台无法作为辅助窗口关闭"
+            event.startsWith("Container already closed: ") ->
+                "容器已关闭：${containerLabel(event.removePrefix("Container already closed: "))}"
             event == "Ignored empty prompt" -> "已忽略空白指令"
             event.startsWith("Focused agent: ") ->
                 "已聚焦智能体：${localizeKnownAgentName(event.removePrefix("Focused agent: "))}"

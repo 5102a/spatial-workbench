@@ -221,10 +221,32 @@ class RepositoryTest(unittest.TestCase):
         self.assertIn("junit_skip", errors)
         self.assertIn("net assertion decrease", errors)
 
+    def test_contribution_prefix_is_specific_to_the_guide(self):
+        Path("AGENTS.md").touch()
+        end = self.commit("docs(contributing): update agent rules")
+        self.assertIn("protected path", "\n".join(check("docs/guide", self.base, end)))
+
+    def test_ci_title_cannot_exempt_product_tests(self):
+        path = Path("apps/demo/src/test/StateTest.kt")
+        path.parent.mkdir(parents=True)
+        path.write_text("fun test() { assertTrue(true) }\n", encoding="utf-8")
+        start = self.commit("test: cover state")
+        path.write_text("fun test() {}\n", encoding="utf-8")
+        end = self.commit("ci: edit product tests")
+        errors = check("ci/checks", start, end)
+        self.assertIn("net assertion decrease", "\n".join(errors))
+
+    def test_checker_tests_are_scanned_too(self):
+        path = Path("tools/test_check_conventions.py")
+        path.parent.mkdir()
+        path.write_text("VALUE = 1  # " + "noqa\n", encoding="utf-8")
+        end = self.commit("ci: edit a checker test")
+        self.assertIn("prohibited lint", "\n".join(check("ci/checks", self.base, end)))
+
     def test_secret_detection_in_added_code(self):
         Path("apps/agent").mkdir(parents=True)
-        token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
-        Path("apps/agent/config.py").write_text(f"TOKEN = '{token}'\n", encoding="utf-8")
+        sample = "ghp_" + "0" * 24
+        Path("apps/agent/config.py").write_text(f"VALUE = '{sample}'\n", encoding="utf-8")
         leaked = self.commit("feat: add config")
         self.assertIn("github_pat", "\n".join(check("feat/config", self.base, leaked)))
 

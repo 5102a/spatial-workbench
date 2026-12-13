@@ -12,7 +12,7 @@ import sys
 TYPES = r"(?:feat|fix|docs|test|ci)"
 BRANCH = re.compile(TYPES + r"/([a-z0-9]+(?:-[a-z0-9]+)*)")
 TITLE = re.compile(TYPES + r"(?:\([^\s()]+(?: [^\s()]+)*\))?!?: \S(?:[^\r\n]*\S)?")
-GOVERNANCE_TITLE = re.compile(r"^(?:ci(?:\([^\s()]+(?: [^\s()]+)*\))?|docs\((?:contributing|governance)\))!?: ")
+GOVERNANCE_TITLE = re.compile(r"^(?:ci(?:\([^\s()]+(?: [^\s()]+)*\))?|docs\(governance\))!?: ")
 SNAKE = re.compile(r"_*[a-z][a-z0-9]*(?:_[a-z0-9]+)*_?")
 CONSTANT = re.compile(r"_*[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*")
 PREFIXES = {
@@ -34,7 +34,6 @@ PROTECTED_EXACT = {
 PROTECTED_PREFIXES = (".github/workflows/", ".github/scripts/")
 PRODUCT_PREFIXES = ("apps/", "packages/", "assets/")
 CODE_SUFFIXES = {".py", ".kt", ".kts", ".java", ".js", ".mjs", ".cjs", ".ts", ".tsx"}
-SELF_EXEMPT_SCAN = {"tools/check_conventions.py", "tools/test_check_conventions.py"}
 SUPPRESSION_PATTERNS = (
     ("noqa", re.compile(r"#\s*" + "noqa" + r"\b", re.IGNORECASE)),
     ("type_ignore", re.compile(r"#\s*" + r"type:\s*ignore\b", re.IGNORECASE)),
@@ -162,7 +161,7 @@ def count_assertions(lines):
     return sum(1 for line in lines if ASSERTION_PATTERN.search(line))
 
 
-def file_errors(base, head, governance_pr=False):
+def file_errors(base, head):
     changed = sorted(set(git("diff", "--name-only", "--no-renames", "-z", base, head).split("\0")) - {""})
     present = set(git("ls-tree", "-r", "--name-only", "-z", head).split("\0"))
     protected_touched = [name for name in changed if is_protected(name)]
@@ -180,8 +179,10 @@ def file_errors(base, head, governance_pr=False):
             test = str(path.with_name("test_" + path.name))
             if test not in changed or (test in present) != (name in present):
                 yield f"Update the matching tests: {test!r}"
-        scan_code = name in present and path.suffix.lower() in CODE_SUFFIXES and name not in SELF_EXEMPT_SCAN
-        scan_test = is_test_file(path) and name not in SELF_EXEMPT_SCAN and not governance_pr
+        # A commit title cannot exempt a test or the checker itself from review.
+        source = path.suffix.lower() in CODE_SUFFIXES
+        scan_code = name in present and source
+        scan_test = source and is_test_file(path)
         if scan_code or scan_test:
             added, removed = diff_lines(base, head, name, present)
             if scan_code:
@@ -215,11 +216,9 @@ def check(branch, base, head):
         raise ValueError("Fetch full history before checking commits")
     common = git("merge-base", base, head).strip()
     errors = [] if valid_branch(branch) else ["Invalid branch. Example: fix/link-case"]
-    titles = []
     # Skip only actual merges. Include commits introduced via a merged side branch.
     for rev in git("rev-list", "--no-merges", f"{base}..{head}").splitlines():
         title = git("cat-file", "commit", rev).partition("\n\n")[2].partition("\n")[0]
-        titles.append(title)
         if not valid_title(title):
             errors.append(f"{rev[:8]}: invalid title. Example: fix(tools): check links")
         names = [n for n in git("diff-tree", "--root", "-r", "--no-commit-id", "--name-only",
@@ -228,10 +227,10 @@ def check(branch, base, head):
             if any(n == pattern or n.startswith(pattern + "/") for n in names):
                 if not title.startswith((prefix + ": ", prefix + "!: ")):
                     errors.append(f"{rev[:8]}: expected {prefix}: for {pattern}")
-        if any(is_protected(n) for n in names) and not GOVERNANCE_TITLE.match(title):
-            errors.append(f"{rev[:8]}: protected path requires ci: or docs(governance): prefix")
-    governance_pr = bool(titles) and all(GOVERNANCE_TITLE.match(title) for title in titles)
-    return errors + list(file_errors(common, head, governance_pr=governance_pr))
+        if not GOVERNANCE_TITLE.match(title) and any(
+                is_protected(n) and n != "CONTRIBUTING.md" for n in names):
+            errors.append(f"{rev[:8]}: protected path requires a prefix from docs/control-partition.md")
+    return errors + list(file_errors(common, head))
 
 
 def main():

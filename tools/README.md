@@ -15,6 +15,14 @@ This directory holds development, debugging, and maintenance tools. Document eac
 
 Run `python tools/build_spatial_assets.py --props-dir <tmp>` to reproduce the three OpenUSD `.usdz` foreground props byte for byte using only Python 3.12+ standard library. Runtime 360-degree environments rely on PICO OS 6's native System Environments (`com.picoxr.systemenv`) and MR Passthrough instead of bundling large panorama JPEGs in the APK (optional local panorama generation remains available via `build_spatial_assets.py --fetch-polyhaven-cc0` and `generate_panoramas.py`). The six-second `640×360` H.264 clip (`demo_cinema.mp4`) can be reproduced with FFmpeg (`libx264` baseline, 220 Hz sine tone).
 
+## Optional review pair hints
+
+Run `python -I -B tools/review_pair_advisory.py INPUT.json` in a trusted checkout with Python 3.12+. After the [review](../docs/pr-review.md) artifact has passed its normal provenance and PR checks, put the complete unchanged `review.json` object under `review`, the independently verified commit SHA under `head`, and right-side changed lines under `anchors` (path to integer array). This offline step cannot authenticate an artifact or check the live PR. It reuses role and finding validation and prints local JSON with zero-based sources. It never writes files, contacts services, changes deduplication or affects approval.
+
+Requests default to empty. Only after obtaining permission and manually redacting the summaries, set both `authorized` and `redacted` to true. Key `summaries` by finding index as a string. Provide short prose for `trigger`, `behavior` and `evidence` without code, comments, identifiers or patches. Only disjoint roles in the same file with matching trigger text qualify. Each role contributes up to six findings, so at most 36 pairs qualify. Deduplicate by request ID before dispatch. Replay always returns an empty request list. Inspect each request and share only its `arguments` with the specified tool. Keep the report, paths and request IDs local.
+
+Add `--receipts RECEIPTS.json` to replay an ordered array of objects containing the exact `request` including ID and a `reply` with `isError=false` and `structuredContent` (model, answer, p_yes, confidence, needs_review, cost_usd, elapsed_ms). Invalid input or a mismatched batch exits 1. Inspect `pairs` locally. Only confidence ≥ 0.9 without a review flag and p_yes ≥ 0.9 or ≤ 0.1 yields `read_together` or `separate` respectively. Otherwise review both items individually. Run `python -I -B tools/test_review_pair_advisory.py` for synthetic checks.
+
 ## Offline checks
 
 Run these commands from the [repository root](../README.md) with Python 3.12 or later. Both use only the standard library. The first command is read-only. The second tests valid and broken links, case mismatches, missing directories, and recovery from a damaged document in temporary directories that it cleans up.
@@ -26,7 +34,9 @@ python -B tools/test_check_docs.py
 
 The checker requires the root README.md, LICENSE, [contributing guide (Chinese)](../CONTRIBUTING.md), and a README.md in each of the three directories. It checks relative links and images in Markdown files against the exact names on disk, including uncommitted files. Use `/` and start from the document's directory. Stay inside the repository and avoid drive letters and `file:` URLs. Include new targets in your commit.
 
-Use single-line inline links or single-line reference definitions. Encode spaces as `%20` or enclose the path in angle brackets. The checker skips fenced code blocks and simple inline code. It ignores external URLs, query strings, and fragments. It does not validate full Markdown syntax, HTML, reference label matching, or nested parentheses in links. It skips symlinks, directory junctions, node_modules, and hidden directories except .github.
+The checker also validates the [skill manifest](../.harness/skills.json) and its link from [AGENTS.md (Chinese)](../AGENTS.md). It checks schema 1, four skill names, SHA-256 formatting, and the guide and checker paths. It works without installing skills. A pass does not verify the contents of external skill directories or show which skills were loaded.
+
+Use single-line inline links or single-line reference definitions. Encode spaces as `%20` or enclose the path in angle brackets. The checker skips fenced code blocks and simple inline code. It ignores external URLs, query strings, and fragments. It does not validate full Markdown syntax, HTML, reference label matching, or nested parentheses in links. It skips symlinks, directory junctions, node_modules, and hidden directories except `.github` and the manifest in `.harness`.
 
 ## Troubleshooting
 

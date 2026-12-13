@@ -15,6 +15,14 @@
 
 运行 `python tools/build_spatial_assets.py --props-dir <临时目录>` 仅靠 Python 3.12+ 标准库即可逐字节复现 3 个 OpenUSD `.usdz` 前景道具。运行态 360° 空间环境直接复用 PICO OS 6 原生系统环境（`com.picoxr.systemenv`）与 MR 实景透视，不再在 APK 内打包大体积壁纸贴图（如需本地测试离线全景，仍可按需运行 `build_spatial_assets.py --fetch-polyhaven-cc0` 或 `generate_panoramas.py`）。6 秒 `640×360` H.264 演示片（`demo_cinema.mp4`）可由 FFmpeg（`libx264` baseline + 220 Hz 测试音）复现。
 
+## 可选的评审并读提示
+
+在可信检出目录用 Python 3.12+ 运行 `python -I -B tools/review_pair_advisory.py INPUT.json`。先按[评审流程](../docs/pr-review.md)核实产物来源和 PR，再将完整未改的 `review.json` 对象放入 `review`，独立核验的提交 SHA 放入 `head`，差异右侧有效行按路径映射为整数数组放入 `anchors`。离线工具无法认证产物或检查实时 PR。它复用角色和发现校验，输出含从零开始的来源编号的本地 JSON，不写文件、不联网，不改变去重或审批结果。
+
+默认请求为空。只有获得外发授权并手工脱敏后才把 `authorized` 和 `redacted` 都设为 true。以字符串形式的发现编号为 `summaries` 的键，每项用短句填写触发条件 `trigger`、受影响行为 `behavior` 和证据 `evidence`，禁止写入代码、原评论、标识符或补丁。仅比较同文件、触发文字一致且来源角色无交集的两项。每个角色最多六项，每批最多 36 对。发送前按请求编号查重，回放总是返回空请求列表。逐条核对后只向指定工具传入 `arguments`，回执原文、路径和请求编号留在本地。
+
+加 `--receipts RECEIPTS.json` 回放同序数组。每项含带编号的原始 `request` 和 `reply`，后者含 `isError=false` 及 `structuredContent`（model、answer、p_yes、confidence、needs_review、cost_usd、elapsed_ms）。输入无效或批次不符退出 1。查看本地 `pairs`，仅在置信度至少 0.9 且未标记复核时，肯定概率达到 0.9 才提示并读 `read_together`，不高于 0.1 才提示分开看 `separate`。其余逐项复核。合成测试运行 `python -I -B tools/test_review_pair_advisory.py`。
+
 ## 离线检查
 
 在[仓库根目录](../README.zh-CN.md)用 Python 3.12 或更高版本执行。第一条只读，第二条在自动清理的临时目录中测试正常链接、断链、大小写错误、缺失目录和损坏文档的恢复。两条命令都只用标准库。
@@ -26,7 +34,9 @@ python -B tools/test_check_docs.py
 
 检查器确认根目录的 README.md、LICENSE、[贡献指南](../CONTRIBUTING.md) 和三个目录的 README.md 存在。它按磁盘上的实际拼写检查 Markdown 链接和图片的相对路径，包括尚未提交的文件。以源文档所在目录为起点，用 `/` 分隔，不要越出仓库或使用本机盘符、`file:` 链接。提交前确认新增的目标文件也已纳入版本控制。
 
-请使用单行行内链接或单行引用定义。空格可写成 `%20`，也可用尖括号包住路径。检查器跳过围栏代码块和简单的行内代码，忽略外部网址、查询参数和页内锚点。它不验证完整 Markdown 语法、HTML、引用标签配对或带嵌套括号的链接。扫描跳过符号链接、目录联接、node_modules 和除 .github 外的隐藏目录。
+检查器还会验证[技能清单](../.harness/skills.json)和 [AGENTS.md](../AGENTS.md) 中指向它的链接。它核对 schema 1、四项技能名称、SHA-256 格式和指南及检查器路径，无需安装技能。通过检查不代表已核实外部技能目录内容或实际加载情况。
+
+请使用单行行内链接或单行引用定义。空格可写成 `%20`，也可用尖括号包住路径。检查器跳过围栏代码块和简单的行内代码，忽略外部网址、查询参数和页内锚点。它不验证完整 Markdown 语法、HTML、引用标签配对或带嵌套括号的链接。扫描跳过符号链接、目录联接和 node_modules。隐藏目录中仅检查 `.github` 目录及根目录下的 `.harness/skills.json`。
 
 ## 排查问题
 

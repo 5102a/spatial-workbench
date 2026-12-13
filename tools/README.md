@@ -25,7 +25,9 @@ python -B tools/test_check_docs.py
 
 The checker requires the root README.md, LICENSE, [contributing guide (Chinese)](../CONTRIBUTING.md), and a README.md in each of the three directories. It checks relative links and images in Markdown files against the exact names on disk, including uncommitted files. Use `/` and start from the document's directory. Stay inside the repository and avoid drive letters and `file:` URLs. Include new targets in your commit.
 
-Use single-line inline links or single-line reference definitions. Encode spaces as `%20` or enclose the path in angle brackets. The checker skips fenced code blocks and simple inline code. It ignores external URLs, query strings, and fragments. It does not validate full Markdown syntax, HTML, reference label matching, or nested parentheses in links. It skips symlinks, directory junctions, node_modules, and hidden directories except .github.
+The checker also validates the [skill manifest](../.harness/skills.json) and its link from [AGENTS.md (Chinese)](../AGENTS.md). It checks schema 1, four skill names, SHA-256 formatting, and the guide and checker paths. It works without installing skills. A pass does not verify the contents of external skill directories or show which skills were loaded.
+
+Use single-line inline links or single-line reference definitions. Encode spaces as `%20` or enclose the path in angle brackets. The checker skips fenced code blocks and simple inline code. It ignores external URLs, query strings, and fragments. It does not validate full Markdown syntax, HTML, reference label matching, or nested parentheses in links. It skips symlinks, directory junctions, node_modules, and hidden directories except `.github` and the manifest in `.harness`.
 
 ## Troubleshooting
 

@@ -1,5 +1,6 @@
 """Check the repository layout and local Markdown paths without network access."""
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -9,19 +10,30 @@ REQUIRED = (
     "README.md", "LICENSE", "CONTRIBUTING.md",
     "apps/README.md", "packages/README.md", "tools/README.md",
 )
+MANIFEST = ".harness/skills.json"
+SKILL_NAMES = {
+    "session-coordinator", "engineering-controls-auditor",
+    "quality-assurance-coordinator", "skill-evaluator",
+}
 LINK = re.compile(r"(?:\]\(|^ {0,3}\[[^]]+\]:)\s*(?:<([^>]+)>|([^\s)]+))")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 
-def entries(directory):
+def entries(directory, *, top=True):
     for item in directory.iterdir():
         if item.is_symlink() or item.is_junction():
             continue
         if item.is_dir():
+            if top and item.name == ".harness":
+                yield item
+                for child in item.iterdir():
+                    if child.name == "skills.json" and not child.is_symlink() and child.is_file():
+                        yield child
+                continue
             if (item.name.startswith(".") and item.name != ".github") or item.name == "node_modules":
                 continue
             yield item
-            yield from entries(item)
+            yield from entries(item, top=False)
         elif item.is_file():
             yield item
 
@@ -66,6 +78,45 @@ def reachable(source, url, files, directories):
     return name in files or name in directories
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
+
+
+def manifest_errors(root, files):
+    if MANIFEST not in files:
+        yield f"Missing file: {MANIFEST}"
+        return
+    try:
+        data = json.loads((root / MANIFEST).read_text(encoding="utf-8"),
+                          object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        yield f"{MANIFEST}: expected valid UTF-8 JSON with unique keys"
+        return
+
+    if not isinstance(data, dict) or set(data) != {"schema", "skills", "guide", "check"}:
+        yield f"{MANIFEST}: expected schema, skills, guide and check"
+        return
+    if type(data["schema"]) is not int or data["schema"] != 1:
+        yield f"{MANIFEST}: schema must be 1"
+    skills = data["skills"]
+    if not isinstance(skills, dict):
+        yield f"{MANIFEST}: skills must be an object"
+    elif set(skills) != SKILL_NAMES:
+        yield f"{MANIFEST}: invalid skill names"
+    else:
+        for name, version in skills.items():
+            if not isinstance(version, str) or not re.fullmatch("[0-9a-f]{64}", version):
+                yield f"{MANIFEST}: invalid SHA-256 fingerprint for {name}"
+
+    # Only these two regular files serve as entry points. Never open paths from JSON.
+    for field, target in (("guide", "AGENTS.md"), ("check", "tools/check_docs.py")):
+        if data[field] != target or target not in files:
+            yield f"{MANIFEST}: {field} must point to {target}"
+
+
 def check(root):
     # Compare POSIX strings, since Windows Path equality ignores case.
     files, directories = set(), {""}
@@ -74,6 +125,7 @@ def check(root):
         names.add(item.relative_to(root).as_posix())
 
     errors = [f"Missing file: {name}" for name in REQUIRED if name not in files]
+    errors.extend(manifest_errors(root, files))
     for name in sorted(files):
         if name.lower().endswith(".md"):
             try:
@@ -81,6 +133,8 @@ def check(root):
             except UnicodeDecodeError:
                 errors.append(f"{name}: invalid UTF-8")
                 continue
+            if name == "AGENTS.md" and not any(url == MANIFEST for _, url in links(text)):
+                errors.append(f"AGENTS.md: missing link to {MANIFEST}")
             for line, url in links(text):
                 if not reachable(name, url, files, directories):
                     errors.append(f"{name}:{line}: invalid local path: {url}")

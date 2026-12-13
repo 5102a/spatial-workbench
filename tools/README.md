@@ -8,11 +8,11 @@ This directory holds development, debugging, and maintenance tools. Document eac
 
 - [companion_host](companion_host/README.md) — local PC companion server for live JPEG screen streaming, normalized input forwarding, and Live Agent Bus verification.
 - `generate_panoramas.py` — fallback procedural Pillow generator for synthetic `2048x1024` equirectangular skyboxes (`python tools/generate_panoramas.py`).
-- `build_spatial_assets.py` — pure-stdlib OpenUSD `.usdz` prop builder (`status_pedestal.usdz`, `atelier_desk.usdz`, `mr_desk_badge.usdz`) plus Pillow `2048x1024` equirectangular normalization & seamless horizontal ±180° wrap-blending (`python tools/build_spatial_assets.py`).
+- `build_spatial_assets.py` — pure-stdlib OpenUSD `.usdz` prop builder (`status_pedestal.usdz`, `atelier_desk.usdz`, `mr_desk_badge.usdz`) plus `--fetch-polyhaven-cc0` to build crisp `4096x2048` equirectangular 360-degree panoramas from Poly Haven CC0 real-camera masters (`lago_disola`, `rogland_clear_night`, `aft_lounge`, `shanghai_bund`).
 
-## Reproduce the bundled OpenUSD props & demo video offline
+## Reproduce the bundled OpenUSD props & 4K CC0 panoramas
 
-Run `python tools/build_spatial_assets.py --props-dir <tmp>` to reproduce the three OpenUSD `.usdz` foreground props byte for byte using only Python 3.12+ standard library. The four bundled `2048×1024` photorealistic 360-degree panoramas in `apps/agent-workbench/app/src/main/assets/environments/` are normalized and edge-wrapped with `build_spatial_assets.py` from bespoke AI-generated equirectangular renders (with `generate_panoramas.py` retained as a procedural offline fallback). The six-second `640×360` H.264 clip (`demo_cinema.mp4`) can be reproduced with FFmpeg (`libx264` baseline, 220 Hz sine tone).
+Run `python tools/build_spatial_assets.py --props-dir <tmp>` to reproduce the three OpenUSD `.usdz` foreground props byte for byte using only Python 3.12+ standard library. The four bundled `4096×2048` camera-captured equirectangular panoramas in `apps/agent-workbench/app/src/main/assets/environments/` are derived from **Poly Haven** CC0 Public Domain assets (`lago_disola`, `rogland_clear_night`, `aft_lounge`, `shanghai_bund`) via `python tools/build_spatial_assets.py --fetch-polyhaven-cc0` (with `generate_panoramas.py` retained as a procedural offline fallback). The six-second `640×360` H.264 clip (`demo_cinema.mp4`) can be reproduced with FFmpeg (`libx264` baseline, 220 Hz sine tone).
 
 ## Offline checks
 

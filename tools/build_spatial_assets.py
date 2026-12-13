@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Build 360-degree equirectangular panoramas and OpenUSD (.usdz) 3D props for Spatial Workbench.
+"""Build 4K equirectangular 360-degree panoramas and sculpted OpenUSD (.usdz) 3D props.
 
-Uses only Python standard library for OpenUSD .usda/.usdz generation and Pillow (optional)
-for 2:1 equirectangular normalization and seamless horizontal wrap-blending.
+- OpenUSD (.usdz) foreground props use only Python 3.12+ standard library.
+- Optional `--fetch-polyhaven-cc0` downloads CC0 Public Domain camera-captured equirectangular
+  tonemapped panoramas from Poly Haven and downsamples them to crisp 4096x2048 (2:1) JPEGs.
 """
 
 from __future__ import annotations
@@ -12,14 +13,40 @@ import io
 import math
 import pathlib
 import struct
+import tempfile
+import urllib.request
 import zipfile
 
-TARGET_WIDTH = 2048
-TARGET_HEIGHT = 1024
+TARGET_WIDTH = 4096
+TARGET_HEIGHT = 2048
 SEAM_BLEND_PX = 96
 
 DEFAULT_ENV_DIR = pathlib.Path("apps/agent-workbench/app/src/main/assets/environments")
 DEFAULT_PROPS_DIR = pathlib.Path("apps/agent-workbench/app/src/main/assets/props")
+
+# CC0 Public Domain real-camera equirectangular masters from Poly Haven (https://polyhaven.com/license)
+POLYHAVEN_CC0_PANORAMAS: list[tuple[str, str, float]] = [
+    (
+        "aurora_alpine.jpg",
+        "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped%20JPG/lago_disola.jpg",
+        170.0,
+    ),
+    (
+        "deep_nebula_cinema.jpg",
+        "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped%20JPG/rogland_clear_night.jpg",
+        0.0,
+    ),
+    (
+        "sunset_atelier.jpg",
+        "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped%20JPG/aft_lounge.jpg",
+        180.0,
+    ),
+    (
+        "cyber_metropolis.jpg",
+        "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped%20JPG/shanghai_bund.jpg",
+        0.0,
+    ),
+]
 
 
 def build_box_mesh(
@@ -71,9 +98,9 @@ def build_cylinder_mesh(
     height: float,
     offset_xyz: tuple[float, float, float],
     material_path: str,
-    segments: int = 24,
+    segments: int = 40,
 ) -> str:
-    """Return a watertight OpenUSD UsdGeom.Mesh definition for a cylinder or tapered pedestal."""
+    """Return a smooth, watertight OpenUSD UsdGeom.Mesh cylinder or tapered column."""
     ox, oy, oz = offset_xyz
     half_h = height * 0.5
     pts: list[tuple[float, float, float]] = []
@@ -115,15 +142,63 @@ def build_cylinder_mesh(
     }}"""
 
 
+def build_torus_ring_mesh(
+    name: str,
+    major_radius: float,
+    minor_radius: float,
+    offset_xyz: tuple[float, float, float],
+    material_path: str,
+    major_segments: int = 44,
+    minor_segments: int = 14,
+) -> str:
+    """Return a smooth OpenUSD UsdGeom.Mesh horizontal halo ring."""
+    ox, oy, oz = offset_xyz
+    pts: list[tuple[float, float, float]] = []
+    for i in range(major_segments):
+        theta = 2.0 * math.pi * i / major_segments
+        ct, st = math.cos(theta), math.sin(theta)
+        for j in range(minor_segments):
+            phi = 2.0 * math.pi * j / minor_segments
+            r = major_radius + minor_radius * math.cos(phi)
+            pts.append((ox + r * ct, oy + minor_radius * math.sin(phi), oz + r * st))
+
+    counts: list[int] = []
+    indices: list[int] = []
+    for i in range(major_segments):
+        ni = (i + 1) % major_segments
+        for j in range(minor_segments):
+            nj = (j + 1) % minor_segments
+            a = i * minor_segments + j
+            b = ni * minor_segments + j
+            c = ni * minor_segments + nj
+            d = i * minor_segments + nj
+            counts.append(4)
+            indices.extend([a, b, c, d])
+
+    pts_str = ", ".join(f"({p[0]:.4f}, {p[1]:.4f}, {p[2]:.4f})" for p in pts)
+    counts_str = ", ".join(str(c) for c in counts)
+    indices_str = ", ".join(str(idx) for idx in indices)
+    return f"""    def Mesh "{name}" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {{
+        rel material:binding = <{material_path}>
+        int[] faceVertexCounts = [{counts_str}]
+        int[] faceVertexIndices = [{indices_str}]
+        point3f[] points = [{pts_str}]
+        uniform token subdivisionScheme = "none"
+    }}"""
+
+
 def build_uv_sphere_mesh(
     name: str,
     radius: float,
     offset_xyz: tuple[float, float, float],
     material_path: str,
-    rings: int = 12,
-    sectors: int = 20,
+    rings: int = 18,
+    sectors: int = 32,
 ) -> str:
-    """Return a clean OpenUSD UsdGeom.Mesh UV sphere for floating status orbs."""
+    """Return a smooth OpenUSD UsdGeom.Mesh UV sphere for luminous status orbs."""
     ox, oy, oz = offset_xyz
     pts: list[tuple[float, float, float]] = [(ox, oy + radius, oz)]
     for r in range(1, rings):
@@ -225,7 +300,6 @@ def write_usdz_archive(out_path: pathlib.Path, usda_filename: str, usda_text: st
     info = zipfile.ZipInfo(filename=usda_filename, date_time=(2026, 1, 1, 0, 0, 0))
     info.compress_type = zipfile.ZIP_STORED
 
-    # Align the first file payload to a 64-byte boundary via ZIP extra padding field.
     header_len = 30 + len(usda_filename.encode("utf-8"))
     pad_needed = (64 - (header_len % 64)) % 64
     if pad_needed >= 4:
@@ -241,94 +315,102 @@ def write_usdz_archive(out_path: pathlib.Path, usda_filename: str, usda_text: st
 
 
 def build_all_usdz_props(props_dir: pathlib.Path) -> list[pathlib.Path]:
-    """Generate the 3 OpenUSD (.usdz) foreground stage props for Schemes A/B, C, and D."""
+    """Generate 3 refined OpenUSD (.usdz) foreground stage props for Schemes A/B, C, and D."""
     created: list[pathlib.Path] = []
 
-    # 1. Scheme A & B: Sculpted Aluminum & Glowing Emerald Orb Pedestal
+    # 1. Scheme A & B: Sculpted Titanium Halo Ring & Luminous Emerald Status Orb
     root_a = "StatusPedestal"
     usda_a = wrap_usda_document(
         root_name=root_a,
         materials=[
-            build_pbr_material("BrushedMetal", root_a, (0.72, 0.78, 0.85), metallic=0.82, roughness=0.28),
-            build_pbr_material("SmokedGlass", root_a, (0.14, 0.22, 0.34), metallic=0.15, roughness=0.18),
+            build_pbr_material("BrushedTitanium", root_a, (0.78, 0.83, 0.90), metallic=0.90, roughness=0.20),
+            build_pbr_material("DarkAnodized", root_a, (0.14, 0.19, 0.28), metallic=0.65, roughness=0.30),
             build_pbr_material(
-                "EmeraldOrb",
+                "EmeraldGlow",
                 root_a,
-                (0.16, 0.86, 0.64),
+                (0.18, 0.90, 0.68),
                 metallic=0.10,
+                roughness=0.12,
+                emissive=(0.12, 0.62, 0.46),
+            ),
+            build_pbr_material(
+                "CyanHalo",
+                root_a,
+                (0.28, 0.82, 0.98),
+                metallic=0.20,
                 roughness=0.15,
-                emissive=(0.08, 0.45, 0.34),
+                emissive=(0.14, 0.48, 0.64),
             ),
         ],
         meshes=[
-            build_cylinder_mesh("BasePlate", 0.34, 0.28, 0.05, (0.0, 0.025, 0.0), f"/{root_a}/Looks/BrushedMetal"),
-            build_cylinder_mesh("GlassColumn", 0.14, 0.10, 0.24, (0.0, 0.16, 0.0), f"/{root_a}/Looks/SmokedGlass"),
-            build_cylinder_mesh("HoverCollar", 0.24, 0.24, 0.03, (0.0, 0.31, 0.0), f"/{root_a}/Looks/BrushedMetal"),
-            build_uv_sphere_mesh("StatusOrb", 0.12, (0.0, 0.46, 0.0), f"/{root_a}/Looks/EmeraldOrb"),
+            build_cylinder_mesh("BasePlinth", 0.28, 0.22, 0.028, (0.0, 0.014, 0.0), f"/{root_a}/Looks/DarkAnodized"),
+            build_torus_ring_mesh("BaseRim", 0.24, 0.010, (0.0, 0.028, 0.0), f"/{root_a}/Looks/BrushedTitanium"),
+            build_torus_ring_mesh("FloatingHalo", 0.19, 0.008, (0.0, 0.16, 0.0), f"/{root_a}/Looks/CyanHalo"),
+            build_uv_sphere_mesh("StatusOrb", 0.075, (0.0, 0.16, 0.0), f"/{root_a}/Looks/EmeraldGlow"),
         ],
     )
     pedestal_path = props_dir / "status_pedestal.usdz"
     write_usdz_archive(pedestal_path, "status_pedestal.usda", usda_a)
     created.append(pedestal_path)
 
-    # 2. Scheme C: Warm Walnut & Brushed-Brass Architectural Spatial Desk + Status Lamp
+    # 2. Scheme C: Slim Walnut & Brushed-Brass Architectural Console Rail + Glowing Status Cylinder
     root_c = "AtelierDesk"
     usda_c = wrap_usda_document(
         root_name=root_c,
         materials=[
-            build_pbr_material("WalnutWood", root_c, (0.34, 0.22, 0.14), metallic=0.05, roughness=0.52),
-            build_pbr_material("BrushedBrass", root_c, (0.82, 0.64, 0.32), metallic=0.88, roughness=0.25),
+            build_pbr_material("WalnutWood", root_c, (0.30, 0.19, 0.12), metallic=0.05, roughness=0.48),
+            build_pbr_material("BrushedBrass", root_c, (0.86, 0.68, 0.36), metallic=0.92, roughness=0.22),
             build_pbr_material(
-                "AmberLamp",
+                "WarmAmberLamp",
                 root_c,
-                (0.96, 0.68, 0.26),
+                (0.98, 0.72, 0.30),
                 metallic=0.05,
-                roughness=0.20,
-                emissive=(0.48, 0.30, 0.10),
+                roughness=0.16,
+                emissive=(0.56, 0.36, 0.12),
             ),
             build_pbr_material(
-                "HoloAccent",
+                "SoftMintRing",
                 root_c,
-                (0.24, 0.80, 0.94),
-                metallic=0.10,
-                roughness=0.18,
-                emissive=(0.10, 0.36, 0.44),
+                (0.24, 0.86, 0.68),
+                metallic=0.12,
+                roughness=0.16,
+                emissive=(0.12, 0.50, 0.38),
             ),
         ],
         meshes=[
-            build_box_mesh("DeskTopCenter", (1.18, 0.055, 0.48), (0.0, 0.0, 0.0), f"/{root_c}/Looks/WalnutWood"),
-            build_box_mesh("BrassTrimFront", (1.20, 0.02, 0.02), (0.0, 0.0, 0.245), f"/{root_c}/Looks/BrushedBrass"),
-            build_cylinder_mesh("LeftLeg", 0.04, 0.035, 0.42, (-0.48, -0.23, 0.0), f"/{root_c}/Looks/BrushedBrass", 16),
-            build_cylinder_mesh("RightLeg", 0.04, 0.035, 0.42, (0.48, -0.23, 0.0), f"/{root_c}/Looks/BrushedBrass", 16),
-            build_cylinder_mesh("LampBase", 0.09, 0.08, 0.03, (-0.42, 0.042, -0.06), f"/{root_c}/Looks/BrushedBrass", 20),
-            build_cylinder_mesh("AgentStatusLamp", 0.06, 0.06, 0.22, (-0.42, 0.165, -0.06), f"/{root_c}/Looks/AmberLamp", 20),
-            build_box_mesh("VolumetricPreviewCube", (0.14, 0.14, 0.14), (0.42, 0.12, -0.05), f"/{root_c}/Looks/HoloAccent"),
+            build_box_mesh("ConsoleDeck", (1.28, 0.036, 0.36), (0.0, 0.0, 0.0), f"/{root_c}/Looks/WalnutWood"),
+            build_box_mesh("BrassEdgeFront", (1.29, 0.014, 0.012), (0.0, 0.0, 0.184), f"/{root_c}/Looks/BrushedBrass"),
+            build_cylinder_mesh("LampBase", 0.070, 0.062, 0.018, (-0.46, 0.027, -0.02), f"/{root_c}/Looks/BrushedBrass"),
+            build_cylinder_mesh("StatusLampGlass", 0.046, 0.046, 0.155, (-0.46, 0.112, -0.02), f"/{root_c}/Looks/WarmAmberLamp"),
+            build_torus_ring_mesh("LampTopCap", 0.048, 0.006, (-0.46, 0.190, -0.02), f"/{root_c}/Looks/BrushedBrass"),
+            build_torus_ring_mesh("RightStatusHalo", 0.095, 0.008, (0.44, 0.105, -0.02), f"/{root_c}/Looks/SoftMintRing"),
+            build_uv_sphere_mesh("RightStatusCore", 0.042, (0.44, 0.105, -0.02), f"/{root_c}/Looks/SoftMintRing"),
         ],
     )
     desk_path = props_dir / "atelier_desk.usdz"
     write_usdz_archive(desk_path, "atelier_desk.usda", usda_c)
     created.append(desk_path)
 
-    # 3. Scheme D: Compact MR Desk Status Badge & Floating Orb
+    # 3. Scheme D: Compact Sculpted MR Desk Status Puck & Hovering Mint Ring
     root_d = "MrDeskBadge"
     usda_d = wrap_usda_document(
         root_name=root_d,
         materials=[
-            build_pbr_material("MatteSlate", root_d, (0.16, 0.20, 0.26), metallic=0.35, roughness=0.42),
-            build_pbr_material("SilverRing", root_d, (0.86, 0.90, 0.95), metallic=0.85, roughness=0.20),
+            build_pbr_material("MatteSlate", root_d, (0.14, 0.18, 0.24), metallic=0.45, roughness=0.36),
+            build_pbr_material("SilverRing", root_d, (0.88, 0.92, 0.96), metallic=0.90, roughness=0.18),
             build_pbr_material(
                 "MintStatusOrb",
                 root_d,
-                (0.20, 0.88, 0.68),
-                metallic=0.08,
-                roughness=0.14,
-                emissive=(0.10, 0.48, 0.36),
+                (0.22, 0.90, 0.70),
+                metallic=0.10,
+                roughness=0.12,
+                emissive=(0.14, 0.56, 0.42),
             ),
         ],
         meshes=[
-            build_cylinder_mesh("BadgeBase", 0.22, 0.20, 0.035, (0.0, 0.018, 0.0), f"/{root_d}/Looks/MatteSlate"),
-            build_cylinder_mesh("AccentRing", 0.18, 0.18, 0.018, (0.0, 0.045, 0.0), f"/{root_d}/Looks/SilverRing"),
-            build_uv_sphere_mesh("MrStatusOrb", 0.10, (0.0, 0.19, 0.0), f"/{root_d}/Looks/MintStatusOrb"),
+            build_cylinder_mesh("BadgeBase", 0.18, 0.15, 0.022, (0.0, 0.011, 0.0), f"/{root_d}/Looks/MatteSlate"),
+            build_torus_ring_mesh("AccentRing", 0.14, 0.007, (0.0, 0.095, 0.0), f"/{root_d}/Looks/SilverRing"),
+            build_uv_sphere_mesh("MrStatusOrb", 0.056, (0.0, 0.095, 0.0), f"/{root_d}/Looks/MintStatusOrb"),
         ],
     )
     badge_path = props_dir / "mr_desk_badge.usdz"
@@ -338,58 +420,89 @@ def build_all_usdz_props(props_dir: pathlib.Path) -> list[pathlib.Path]:
     return created
 
 
-def normalize_equirectangular_panorama(src_path: pathlib.Path, dst_path: pathlib.Path) -> None:
-    """Normalize a panoramic image to 2048x1024 (2:1) and feather horizontal ±180° wrap seam."""
+def normalize_equirectangular_panorama(
+    src_path: pathlib.Path,
+    dst_path: pathlib.Path,
+    blend_seam: bool = True,
+    yaw_shift_deg: float = 0.0,
+) -> None:
+    """Normalize a panoramic image to 4096x2048 (2:1) with optional yaw shift and seam blend."""
     from PIL import Image
 
+    Image.MAX_IMAGE_PIXELS = None
     img = Image.open(src_path).convert("RGB")
     src_w, src_h = img.size
     target_ratio = TARGET_WIDTH / TARGET_HEIGHT
     current_ratio = src_w / src_h
 
-    # Center-crop vertically when input is narrower than 2:1 (e.g. 16:9) so horizon stays at 50%.
-    if current_ratio < target_ratio:
-        crop_h = max(2, int(round(src_w / target_ratio)))
-        top = (src_h - crop_h) // 2
-        img = img.crop((0, top, src_w, top + crop_h))
-    elif current_ratio > target_ratio:
-        crop_w = max(2, int(round(src_h * target_ratio)))
-        left = (src_w - crop_w) // 2
-        img = img.crop((left, 0, left + crop_w, src_h))
+    if abs(current_ratio - target_ratio) > 0.02:
+        if current_ratio < target_ratio:
+            crop_h = max(2, int(round(src_w / target_ratio)))
+            top = (src_h - crop_h) // 2
+            img = img.crop((0, top, src_w, top + crop_h))
+        else:
+            crop_w = max(2, int(round(src_h * target_ratio)))
+            left = (src_w - crop_w) // 2
+            img = img.crop((left, 0, left + crop_w, src_h))
 
     img = img.resize((TARGET_WIDTH, TARGET_HEIGHT), Image.Resampling.LANCZOS)
 
-    # Smooth periodic horizontal seam wrap: blend left & right border strips symmetrically.
-    px = img.load()
-    blend = min(SEAM_BLEND_PX, TARGET_WIDTH // 8)
-    for y in range(TARGET_HEIGHT):
-        left_strip = [px[x, y] for x in range(blend)]
-        right_strip = [px[TARGET_WIDTH - blend + x, y] for x in range(blend)]
-        for i in range(blend):
-            # Weight goes 0.5 at exact seam edge (i=0) smoothly to 0.0 at interior edge (i=blend-1)
-            t = 0.5 * (1.0 + math.cos(math.pi * i / (blend - 1))) * 0.5
-            lr, lg, lb = left_strip[i]
-            rr, rg, rb = right_strip[blend - 1 - i]
-            px[i, y] = (
-                int(round(lr * (1.0 - t) + rr * t)),
-                int(round(lg * (1.0 - t) + rg * t)),
-                int(round(lb * (1.0 - t) + rb * t)),
-            )
-            px[TARGET_WIDTH - 1 - i, y] = (
-                int(round(rr * (1.0 - t) + lr * t)),
-                int(round(rg * (1.0 - t) + lg * t)),
-                int(round(rb * (1.0 - t) + lb * t)),
-            )
+    if abs(yaw_shift_deg) > 0.1:
+        shift_px = int(round((yaw_shift_deg % 360.0) / 360.0 * TARGET_WIDTH)) % TARGET_WIDTH
+        if shift_px > 0:
+            rolled = Image.new("RGB", (TARGET_WIDTH, TARGET_HEIGHT))
+            rolled.paste(img.crop((shift_px, 0, TARGET_WIDTH, TARGET_HEIGHT)), (0, 0))
+            rolled.paste(img.crop((0, 0, shift_px, TARGET_HEIGHT)), (TARGET_WIDTH - shift_px, 0))
+            img = rolled
+
+    if blend_seam:
+        px = img.load()
+        blend = min(SEAM_BLEND_PX, TARGET_WIDTH // 8)
+        for y in range(TARGET_HEIGHT):
+            left_strip = [px[x, y] for x in range(blend)]
+            right_strip = [px[TARGET_WIDTH - blend + x, y] for x in range(blend)]
+            for i in range(blend):
+                t = 0.5 * (1.0 + math.cos(math.pi * i / (blend - 1))) * 0.5
+                lr, lg, lb = left_strip[i]
+                rr, rg, rb = right_strip[blend - 1 - i]
+                px[i, y] = (
+                    int(round(lr * (1.0 - t) + rr * t)),
+                    int(round(lg * (1.0 - t) + rg * t)),
+                    int(round(lb * (1.0 - t) + rb * t)),
+                )
+                px[TARGET_WIDTH - 1 - i, y] = (
+                    int(round(rr * (1.0 - t) + lr * t)),
+                    int(round(rg * (1.0 - t) + lg * t)),
+                    int(round(rb * (1.0 - t) + lb * t)),
+                )
 
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(dst_path, format="JPEG", quality=90, optimize=True)
+    img.save(dst_path, format="JPEG", quality=86, optimize=True)
+
+
+def fetch_polyhaven_cc0_panoramas(env_dir: pathlib.Path) -> list[pathlib.Path]:
+    """Download CC0 real-camera equirectangular masters from Poly Haven and bake 4K JPEGs."""
+    results: list[pathlib.Path] = []
+    with tempfile.TemporaryDirectory(prefix="polyhaven_cc0_") as tmp_dir:
+        tmp_root = pathlib.Path(tmp_dir)
+        for out_name, url, yaw_deg in POLYHAVEN_CC0_PANORAMAS:
+            raw_path = tmp_root / out_name
+            req = urllib.request.Request(url, headers={"User-Agent": "spatial-workbench/1.0"})
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                raw_path.write_bytes(resp.read())
+            dst_path = env_dir / out_name
+            normalize_equirectangular_panorama(raw_path, dst_path, blend_seam=False, yaw_shift_deg=yaw_deg)
+            print(f"BUILT_4K_CC0 {dst_path} ({dst_path.stat().st_size} bytes)", flush=True)
+            results.append(dst_path)
+    return results
 
 
 def parse_args() -> argparse.Namespace:
     """Parse CLI arguments."""
-    parser = argparse.ArgumentParser(description="Build Spatial Workbench 360° panoramas and OpenUSD props.")
+    parser = argparse.ArgumentParser(description="Build Spatial Workbench 4K 360° panoramas and OpenUSD props.")
     parser.add_argument("--props-dir", type=pathlib.Path, default=DEFAULT_PROPS_DIR)
     parser.add_argument("--env-dir", type=pathlib.Path, default=DEFAULT_ENV_DIR)
+    parser.add_argument("--fetch-polyhaven-cc0", action="store_true")
     parser.add_argument("--alpine", type=pathlib.Path, default=None)
     parser.add_argument("--midnight", type=pathlib.Path, default=None)
     parser.add_argument("--atelier", type=pathlib.Path, default=None)
@@ -402,7 +515,11 @@ def main() -> int:
     args = parse_args()
     props = build_all_usdz_props(args.props_dir)
     for prop in props:
-        print(f"BUILT_USDZ {prop} ({prop.stat().st_size} bytes)")
+        print(f"BUILT_USDZ {prop} ({prop.stat().st_size} bytes)", flush=True)
+
+    if args.fetch_polyhaven_cc0:
+        fetch_polyhaven_cc0_panoramas(args.env_dir)
+        return 0
 
     mapping = [
         (args.alpine, args.env_dir / "aurora_alpine.jpg"),
@@ -413,7 +530,7 @@ def main() -> int:
     for src, dst in mapping:
         if src is not None and src.exists():
             normalize_equirectangular_panorama(src, dst)
-            print(f"BUILT_PANORAMA {dst} ({dst.stat().st_size} bytes)")
+            print(f"BUILT_PANORAMA {dst} ({dst.stat().st_size} bytes)", flush=True)
     return 0
 
 

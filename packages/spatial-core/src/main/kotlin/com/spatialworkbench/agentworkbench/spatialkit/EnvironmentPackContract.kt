@@ -54,7 +54,7 @@ object EnvironmentPackRegistry {
             uiThemeId = SpatialUiThemeId.ALPINE_GLASS,
             defaultLayoutProfile = SpatialLayoutProfile.CURVED_SURROUND,
             foregroundPropAsset = "props/status_pedestal.usdz",
-            foregroundPropScale = 0.48f,
+            foregroundPropScale = 0.72f,
             theaterDimIblIntensity = 1.8f,
         ),
         EnvironmentPackSpec(
@@ -68,7 +68,7 @@ object EnvironmentPackRegistry {
             uiThemeId = SpatialUiThemeId.MIDNIGHT_COCKPIT,
             defaultLayoutProfile = SpatialLayoutProfile.WIDE_TRIPTYCH,
             foregroundPropAsset = "props/status_pedestal.usdz",
-            foregroundPropScale = 0.52f,
+            foregroundPropScale = 0.72f,
             theaterDimIblIntensity = 1.5f,
         ),
         EnvironmentPackSpec(
@@ -82,7 +82,7 @@ object EnvironmentPackRegistry {
             uiThemeId = SpatialUiThemeId.WARM_ATELIER,
             defaultLayoutProfile = SpatialLayoutProfile.WIDE_TRIPTYCH,
             foregroundPropAsset = "props/atelier_desk.usdz",
-            foregroundPropScale = 0.85f,
+            foregroundPropScale = 0.88f,
             theaterDimIblIntensity = 1.9f,
         ),
         EnvironmentPackSpec(
@@ -96,7 +96,7 @@ object EnvironmentPackRegistry {
             uiThemeId = SpatialUiThemeId.MIDNIGHT_COCKPIT,
             defaultLayoutProfile = SpatialLayoutProfile.CINEMA_FOCUS,
             foregroundPropAsset = "props/status_pedestal.usdz",
-            foregroundPropScale = 0.50f,
+            foregroundPropScale = 0.72f,
             theaterDimIblIntensity = 1.2f,
         ),
         EnvironmentPackSpec(
@@ -110,7 +110,7 @@ object EnvironmentPackRegistry {
             uiThemeId = SpatialUiThemeId.MR_ADAPTIVE,
             defaultLayoutProfile = SpatialLayoutProfile.COMPACT_DESK,
             foregroundPropAsset = "props/mr_desk_badge.usdz",
-            foregroundPropScale = 0.36f,
+            foregroundPropScale = 0.80f,
             theaterDimIblIntensity = 0f,
         ),
     )
@@ -196,10 +196,10 @@ enum class SpatialLayoutProfile(
     val baseElevationMeters: Float,
     val wingYawDegrees: Float,
 ) {
-    CURVED_SURROUND(baseSpreadMeters = 1.44f, baseDistanceMeters = 1.66f, baseElevationMeters = 1.44f, wingYawDegrees = 26f),
-    CINEMA_FOCUS(baseSpreadMeters = 1.76f, baseDistanceMeters = 1.94f, baseElevationMeters = 1.48f, wingYawDegrees = 32f),
-    WIDE_TRIPTYCH(baseSpreadMeters = 1.60f, baseDistanceMeters = 1.78f, baseElevationMeters = 1.46f, wingYawDegrees = 14f),
-    COMPACT_DESK(baseSpreadMeters = 1.18f, baseDistanceMeters = 1.38f, baseElevationMeters = 1.34f, wingYawDegrees = 22f);
+    CURVED_SURROUND(baseSpreadMeters = 1.28f, baseDistanceMeters = 1.66f, baseElevationMeters = 1.44f, wingYawDegrees = 24f),
+    CINEMA_FOCUS(baseSpreadMeters = 1.56f, baseDistanceMeters = 1.92f, baseElevationMeters = 1.48f, wingYawDegrees = 30f),
+    WIDE_TRIPTYCH(baseSpreadMeters = 1.38f, baseDistanceMeters = 1.76f, baseElevationMeters = 1.46f, wingYawDegrees = 16f),
+    COMPACT_DESK(baseSpreadMeters = 1.16f, baseDistanceMeters = 1.40f, baseElevationMeters = 1.36f, wingYawDegrees = 22f);
 
     fun next(): SpatialLayoutProfile {
         val list = entries
@@ -261,13 +261,13 @@ object SpatialLayoutEngine {
                 yawDegrees = -yaw,
             ),
             topBanner = SpatialPanelPose(
-                position = SpatialVec3(0f, elev + 1.18f, -dist - 0.14f),
+                position = SpatialVec3(0f, elev + 1.02f, -dist - 0.10f),
                 yawDegrees = 0f,
             ),
             leftBeacon = SpatialVec3(-(spread + 0.36f), elev + 0.72f, -dist - 0.16f),
             rightBeacon = SpatialVec3(spread + 0.36f, elev + 0.72f, -dist - 0.16f),
             totem = SpatialVec3(-spread * 0.86f, elev - 0.56f, -dist + 0.28f),
-            foregroundProp = SpatialVec3(0f, elev - 0.58f, -dist + 0.32f),
+            foregroundProp = SpatialVec3(0f, elev - 0.66f, -dist + 0.34f),
         )
     }
 }

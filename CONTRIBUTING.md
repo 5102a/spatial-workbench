@@ -55,7 +55,7 @@ python -B tools/test_check_conventions.py
 - `docs` 运行文档检查及其测试。
 - `conventions` 从目标分支的基线提交读取检查器，按 GitHub 事件中的短名、基线和头提交检查本次 PR，再运行候选版本的规范测试。修改检查器时，新的判据要在合入后才用于后续 PR。
 
-外部 PR 可能需要等待批准。`docs`、`conventions`、`CI Complete` 和 `PR Review Gate` 均为主线必需检查，管理员也要通过。审查者判断改动范围、摘要是否清楚、两版内容是否一致，以及测试和恢复证据是否充分。
+外部贡献需维护者独立审阅。`docs`、`conventions`、`CI Complete` 和 `Agent Review Complete` 均为主线必需检查，管理员也要通过。审查者判断改动范围、摘要是否清楚、两版内容是否一致，以及测试和恢复证据是否充分。
 
 ## 如何回应行内评审
 

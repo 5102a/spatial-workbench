@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -77,6 +78,32 @@ class CompanionHostServerTest(unittest.TestCase):
         code, raw_after = self._post("/input", payload)
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(raw_after.decode("utf-8"))["count"], 2)
+
+    def test_status_page_treats_input_and_commands_as_text(self) -> None:
+        body = json.dumps({"type": "text", "wire": "<b>event</b>"}).encode()
+        self._post("/input", body)
+        command = json.dumps({"agentId": "coder", "command": "<i>command</i>"}).encode()
+        self._post("/api/agents/command", command)
+        _, html = self._get("/")
+        self.assertIn(b"&lt;b&gt;event&lt;/b&gt;", html)
+        self.assertIn(b"&lt;i&gt;command&lt;/i&gt;", html)
+
+    def test_bad_pointer_does_not_change_state(self) -> None:
+        for coordinate in (None, True, "bad", -0.1, 1.1, float("nan")):
+            with self.subTest(coordinate=coordinate):
+                body = json.dumps({"type": "pointer", "x": coordinate, "y": 0.25}).encode()
+                with self.assertRaises(HTTPError) as ctx:
+                    self._post("/input", body)
+                self.assertEqual(ctx.exception.code, 400)
+                self.assertEqual(self.state.input_count, 0)
+                self.assertEqual(self.state.last_cursor, (0.5, 0.5))
+
+    def test_live_modes_require_loopback_before_binding(self) -> None:
+        with patch("server.make_server") as bind:
+            for options in ({"frame_mode": "desktop"}, {"input_mode": "native"}):
+                with self.assertRaises(ValueError):
+                    build_server(host="0.0.0.0", port=0, **options)
+            bind.assert_not_called()
 
     def test_live_agent_bus_approve_and_command(self) -> None:
         code, raw_agents = self._get("/api/agents")

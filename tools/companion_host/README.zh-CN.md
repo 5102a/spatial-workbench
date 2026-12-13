@@ -12,9 +12,11 @@
 python tools/companion_host/server.py --host 127.0.0.1 --port 8765 --input-mode dry-run --frame-mode synthetic
 ```
 
-- `--input-mode native` 在 Windows 上通过 `user32.SendInput` 执行真实鼠标注入（默认安全 `dry-run` 模式）。
+- `--input-mode native` 通过 Win32 移动鼠标并执行点击（默认安全 `dry-run` 模式）。
 - `--frame-mode desktop` 使用 `PIL.ImageGrab` 实时抓取宿主机桌面帧（默认隐私安全的 `synthetic` 动态遥测画布）。
 - 按 `Ctrl+C` 停止进程，无残留临时文件。
+
+原生输入和桌面画面模式只允许监听本机回环地址。局域网监听请保留两项默认模式。伴侣服务不提供身份验证，请限制为可信客户端访问。
 
 ## 单元测试
 

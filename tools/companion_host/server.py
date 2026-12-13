@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from html import escape
 from http import HTTPStatus
 import io
 import json
@@ -36,10 +37,10 @@ except ImportError:  # pragma: no cover - fallback when Pillow is absent
 
 
 MINIMAL_JPEG = bytes.fromhex(
-    "ffd8ffe000104a46494600010101004800480000ffdb004300030202030202030303030403030405"
-    "0805050404050a070706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f"
-    "171816141812141514ffc0000b080001000101011100ffc400140001000000000000000000000000"
-    "00000009ffc40014100100000000000000000000000000000000ffda0008010100003f00d2cf20ffd9"
+    "ff d8 ff e0 00 10 4a 46 49 46 00 01 01 01 00 48 00 48 00 00 ff db 00 43 00 03 02 02 03 02 02 03 03 03 03 04 03 03 04 05"
+    "08 05 05 04 04 05 0a 07 07 06 08 0c 0a 0c 0c 0b 0a 0b 0b 0d 0e 12 10 0d 0e 11 0e 0b 0b 10 16 10 11 13 14 15 15 15 0c 0f"
+    "17 18 16 14 18 12 14 15 14 ff c0 00 0b 08 00 01 00 01 01 01 11 00 ff c4 00 14 00 01 00 00 00 00 00 00 00 00 00 00 00 00"
+    "00 00 00 09 ff c4 00 14 10 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ff da 00 08 01 01 00 00 3f 00 d2 cf 20 ff d9"
 )
 
 
@@ -309,11 +310,11 @@ def make_wsgi_app(state: CompanionState):
                         "<style>body{background:#0b1120;color:#e2e8f0;font-family:sans-serif;padding:24px;}"
                         ".card{background:#1e293b;padding:16px;border-radius:12px;margin-bottom:14px;}</style>"
                         "</head><body>"
-                        f"<h1>Spatial Companion Host · {platform.node()}</h1>"
+                        f"<h1>Spatial Companion Host · {escape(platform.node())}</h1>"
                         f"<div class='card'>Mode: {state.input_mode} / {state.frame_mode} · "
                         f"Frames: {state.frame_count} · Inputs RX: {state.input_count}</div>"
-                        f"<div class='card'>Last Input: <code>{state.last_input_wire}</code></div>"
-                        f"<div class='card'>Agent Bus: <code>{state.last_log}</code></div>"
+                        f"<div class='card'>Last Input: <code>{escape(state.last_input_wire)}</code></div>"
+                        f"<div class='card'>Agent Bus: <code>{escape(state.last_log)}</code></div>"
                         "</body></html>"
                     ).encode("utf-8")
                 start_response(
@@ -328,6 +329,11 @@ def make_wsgi_app(state: CompanionState):
             if payload is None:
                 return json_response(start_response, HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_json"})
             if path == "/input":
+                if payload.get("type") == "pointer":
+                    xy = (payload.get("x"), payload.get("y"))
+                    if not all(type(v) in (int, float) and 0 <= v <= 1 for v in xy):
+                        return json_response(start_response, HTTPStatus.BAD_REQUEST,
+                                             {"ok": False, "error": "invalid_coordinates"})
                 return json_response(start_response, HTTPStatus.OK, state.record_input(payload))
             if path == "/api/agents/approve":
                 agent_id = str(payload.get("agentId", "")).strip()
@@ -353,6 +359,10 @@ def build_server(
     input_mode: str = "dry-run",
     frame_mode: str = "synthetic",
 ) -> tuple[ThreadingWSGIServer, CompanionState]:
+    if input_mode == "native" or frame_mode == "desktop":
+        if host not in ("localhost", "127.0.0.1"):
+            raise ValueError("Live desktop and native input require the loopback host 127.0.0.1")
+        host = "127.0.0.1"
     state = CompanionState(input_mode=input_mode, frame_mode=frame_mode)
     server = make_server(
         host,

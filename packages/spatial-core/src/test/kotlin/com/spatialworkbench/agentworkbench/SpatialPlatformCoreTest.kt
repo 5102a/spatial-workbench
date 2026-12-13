@@ -39,7 +39,7 @@ import org.junit.Test
 class SpatialPlatformCoreTest {
 
     @Test
-    fun cinemaPresetActivatesTheaterDimmingAndAudioDuckingWhenAttentionNeeded() {
+    fun cinemaDimsAndDucksAudioWhenAttentionIsNeeded() {
         val initial = WorkspaceState.initial()
         val withPreset = WorkspaceReducer.reduce(
             initial,
@@ -138,7 +138,7 @@ class SpatialPlatformCoreTest {
     }
 
     @Test
-    fun environmentPackRegistryImportsValidPacksRejectsTraversalAndCycles() {
+    fun environmentPacksImportRejectTraversalAndCycle() {
         val state = WorkspaceState.initial()
         assertEquals(EnvironmentPackRegistry.ID_AURORA_ALPINE, state.activeEnvironmentPackId)
 
@@ -167,7 +167,7 @@ class SpatialPlatformCoreTest {
     }
 
     @Test
-    fun customSurroundLayoutEngineComputesNonOverlappingWingsAndRoundTripsCodec() {
+    fun surroundWingsDoNotOverlapAndLayoutRoundTrips() {
         val wide = CustomLayoutConfig(
             profile = SpatialLayoutProfile.CINEMA_FOCUS,
             spreadDeltaMeters = 0.25f,

@@ -12,9 +12,11 @@ Requires Python 3.12+ (standard library only; optional `Pillow` enables live des
 python tools/companion_host/server.py --host 127.0.0.1 --port 8765 --input-mode dry-run --frame-mode synthetic
 ```
 
-- `--input-mode native` enables real Windows mouse injection via `user32.SendInput` (defaults to safe `dry-run`).
+- `--input-mode native` enables Windows pointer movement and clicks via Win32 (defaults to safe `dry-run`).
 - `--frame-mode desktop` captures live desktop frames via `PIL.ImageGrab` (defaults to privacy-safe `synthetic` telemetry HUD).
 - Stop with `Ctrl+C`; no temporary files require cleanup.
+
+Native input and desktop frames require a loopback listener. For a LAN listener keep both defaults. Restrict access to trusted clients because the companion has no authentication.
 
 ## Tests
 

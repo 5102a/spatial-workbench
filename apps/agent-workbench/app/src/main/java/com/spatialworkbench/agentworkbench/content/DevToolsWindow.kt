@@ -39,7 +39,9 @@ import com.spatialworkbench.agentworkbench.platform.CompanionBridgeClient
 import com.spatialworkbench.agentworkbench.platform.WorkspacePrefsStore
 import com.spatialworkbench.agentworkbench.spatialkit.MrSurfaceKind
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialAnchorBinding
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialPanelScaffold
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSceneLayout
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeProvider
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialVec3
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
@@ -81,13 +83,14 @@ fun DevToolsWindow() {
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(18.dp)
-            .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
+    SpatialThemeProvider(themeId = state.effectiveUiTheme) {
+        SpatialPanelScaffold(paddingDp = 18.dp) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -290,6 +293,8 @@ fun DevToolsWindow() {
                     style = PicoTheme.typography.labelSmall,
                 )
             }
+        }
+        }
         }
     }
 }

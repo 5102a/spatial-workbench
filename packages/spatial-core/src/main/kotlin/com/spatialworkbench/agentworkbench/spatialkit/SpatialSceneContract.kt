@@ -280,13 +280,13 @@ object SpatialSceneLayout {
             return emptyList()
         }
         val count = agents.size
-        val defaultSize = SpatialVec3(0.22f, 0.22f, 0.22f)
+        val defaultSize = SpatialVec3(0.09f, 0.09f, 0.09f)
         return agents.mapIndexed { index, agent ->
             val position = if (count == 3) {
                 when (index) {
-                    0 -> SpatialVec3(-1.02f, 1.46f, -1.38f)
-                    1 -> SpatialVec3(0.0f, 2.02f, -1.48f)
-                    else -> SpatialVec3(1.02f, 1.46f, -1.38f)
+                    0 -> SpatialVec3(-1.12f, 2.02f, -1.78f)
+                    1 -> SpatialVec3(0.0f, 2.12f, -1.86f)
+                    else -> SpatialVec3(1.12f, 2.02f, -1.78f)
                 }
             } else {
                 val fraction = if (count == 1) 0.5f else index.toFloat() / (count - 1).toFloat()

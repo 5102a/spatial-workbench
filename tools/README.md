@@ -7,36 +7,12 @@ This directory holds development, debugging, and maintenance tools. Document eac
 ## Companion Host & Agent Bus
 
 - [companion_host](companion_host/README.md) — local PC companion server for live JPEG screen streaming, normalized input forwarding, and Live Agent Bus verification.
-- `generate_panoramas.py` — reproducible Pillow script that synthesizes the four `2048x1024` equirectangular 360-degree environment maps into `apps/agent-workbench/app/src/main/assets/environments/` (`python tools/generate_panoramas.py`).
+- `generate_panoramas.py` — fallback procedural Pillow generator for synthetic `2048x1024` equirectangular skyboxes (`python tools/generate_panoramas.py`).
+- `build_spatial_assets.py` — pure-stdlib OpenUSD `.usdz` prop builder (`status_pedestal.usdz`, `atelier_desk.usdz`, `mr_desk_badge.usdz`) plus Pillow `2048x1024` equirectangular normalization & seamless horizontal ±180° wrap-blending (`python tools/build_spatial_assets.py`).
 
-## Reproduce the bundled demo media offline
+## Reproduce the bundled OpenUSD props & demo video offline
 
-The app ships four 2048×1024 panoramas and a six-second 640×360 test clip with a 220 Hz tone. Only verification needs Python 3.12.10, Pillow 12.3.0 (libjpeg-turbo 3.1.4.1) and FFmpeg 9.0 full build (libx264 core 165 r3223) on PATH. Run this Python snippet from the repository root. It compares five files byte for byte in a temporary directory and cleans up automatically. Expect five OK lines. If bytes differ, check the encoder builds before replacing assets.
-
-```python
-from pathlib import Path
-from tempfile import TemporaryDirectory
-import runpy
-import subprocess
-
-media = Path("apps/agent-workbench/app/src/main")
-with TemporaryDirectory() as tmp:
-    files = runpy.run_path("tools/generate_panoramas.py")["generate_all"](Path(tmp))
-    clip = Path(tmp) / "demo_cinema.mp4"
-    options = (
-        "-nostdin -v error -f lavfi -i testsrc2=size=640x360:rate=24:duration=6 "
-        "-f lavfi -i sine=frequency=220:sample_rate=44100:duration=6 "
-        "-c:v libx264 -profile:v baseline -level 3.0 -crf 28 -threads:v 11 "
-        "-pix_fmt yuv420p -c:a aac -b:a 64k -movflags +faststart"
-    )
-    subprocess.run(["ffmpeg", *options.split(), clip], check=True, timeout=30,
-                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    for generated in [*files, clip]:
-        folder = "res/raw" if generated == clip else "assets/environments"
-        if generated.read_bytes() != (media / folder / generated.name).read_bytes():
-            raise SystemExit(f"Mismatch: {generated.name}")
-        print("OK", generated.name)
-```
+Run `python tools/build_spatial_assets.py --props-dir <tmp>` to reproduce the three OpenUSD `.usdz` foreground props byte for byte using only Python 3.12+ standard library. The four bundled `2048×1024` photorealistic 360-degree panoramas in `apps/agent-workbench/app/src/main/assets/environments/` are normalized and edge-wrapped with `build_spatial_assets.py` from bespoke AI-generated equirectangular renders (with `generate_panoramas.py` retained as a procedural offline fallback). The six-second `640×360` H.264 clip (`demo_cinema.mp4`) can be reproduced with FFmpeg (`libx264` baseline, 220 Hz sine tone).
 
 ## Offline checks
 

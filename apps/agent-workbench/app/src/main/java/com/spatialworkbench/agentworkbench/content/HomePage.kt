@@ -73,7 +73,13 @@ import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.input.RemoteInputEvent
 import com.spatialworkbench.agentworkbench.platform.CompanionBridgeClient
 import com.spatialworkbench.agentworkbench.platform.WorkspacePrefsStore
+import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialThemeTokens
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialAugmentBar
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialPanelScaffold
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeProvider
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
+import com.spatialworkbench.agentworkbench.spatialkit.WingSlotSide
+import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
@@ -115,10 +121,13 @@ fun HomePage() {
         SpatialWorkspaceStore.dispatch(
             WorkspaceAction.RestoreMrAnchors(restored.mrAnchors, hardwareAvailable = false),
         )
+        SpatialWorkspaceStore.dispatch(WorkspaceAction.SetUiThemeOverride(restored.uiThemeOverride))
+        SpatialWorkspaceStore.dispatch(WorkspaceAction.BindWingSlot(WingSlotSide.LEFT, restored.leftWingModule))
+        SpatialWorkspaceStore.dispatch(WorkspaceAction.BindWingSlot(WingSlotSide.RIGHT, restored.rightWingModule))
         preferencesRestored = true
     }
 
-    // Persist preferences whenever user updates language, 360° env pack, custom layout, or MR anchors.
+    // Persist preferences whenever user updates language, 360° env pack, custom layout, skin, slots, or MR anchors.
     if (preferencesRestored) {
         LaunchedEffect(
             state.language,
@@ -126,6 +135,10 @@ fun HomePage() {
             state.activeEnvironmentPackId,
             state.environmentPacks,
             state.customLayout,
+            state.uiThemeOverride,
+            state.leftWingModule,
+            state.rightWingModule,
+            state.activeDirection,
             state.activePreset,
             state.cinemaState.theaterDimming,
             state.cinemaState.audioDuckingEnabled,
@@ -244,87 +257,123 @@ fun HomePage() {
                 }
             }
 
+            is WorkspaceAction.ApplySceneDirection -> {
+                val previousMode = state.activeStageMode
+                SpatialWorkspaceStore.dispatch(action)
+                val targetMode = action.direction.stageMode
+                val style = when (targetMode) {
+                    StageImmersionMode.MIXED -> StageStyle.Mixed
+                    StageImmersionMode.PROGRESSIVE -> StageStyle.Progressive
+                    StageImmersionMode.FULL -> StageStyle.Full
+                }
+                coroutineScope.launch {
+                    if (previousMode != null && previousMode != targetMode) {
+                        navigator.closeStage()
+                    }
+                    if (previousMode != targetMode) {
+                        val result = navigator.openStage(
+                            id = WorkspaceContainerId.IMMERSIVE_STAGE,
+                            style = style,
+                            upperLimbRenderMode = UpperLimbRenderMode.Visible,
+                        )
+                        if (result !is OpenStageResult.Allowed) {
+                            SpatialWorkspaceStore.dispatch(WorkspaceAction.ExitStage)
+                        }
+                    }
+                }
+            }
+
             else -> {
                 SpatialWorkspaceStore.dispatch(action)
             }
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        HeaderBar(
-            state = state,
-            strings = strings,
-            dispatch = dispatch,
-            onToggleCompanion = {
-                val current = state.companionState
-                if (current.connected) {
-                    SpatialWorkspaceStore.dispatch(
-                        WorkspaceAction.UpdateCompanionState(
-                            current.copy(connected = false, hostSummary = "Offline (Loopback)"),
-                        ),
-                    )
-                } else {
-                    coroutineScope.launch {
-                        val health = CompanionBridgeClient.pingHealth(current.endpointUrl)
+    SpatialThemeProvider(themeId = state.effectiveUiTheme) {
+        SpatialPanelScaffold(
+            paddingDp = 20.dp,
+            bottomAugmentBar = {
+                SpatialAugmentBar(
+                    activeDirection = state.activeDirection,
+                    effectiveTheme = state.effectiveUiTheme,
+                    activeLayout = state.customLayout.profile,
+                    strings = strings,
+                    onApplyDirection = { dir -> dispatch(WorkspaceAction.ApplySceneDirection(dir)) },
+                    onCycleLayout = { dispatch(WorkspaceAction.CycleLayoutProfile) },
+                    onCycleSkin = { dispatch(WorkspaceAction.CycleUiTheme) },
+                )
+            },
+        ) {
+            HeaderBar(
+                state = state,
+                strings = strings,
+                dispatch = dispatch,
+                onToggleCompanion = {
+                    val current = state.companionState
+                    if (current.connected) {
                         SpatialWorkspaceStore.dispatch(
                             WorkspaceAction.UpdateCompanionState(
-                                current.copy(
-                                    connected = health.connected,
-                                    hostSummary = health.hostSummary,
-                                    lastRttMs = health.rttMs,
-                                    lastError = health.error,
-                                ),
+                                current.copy(connected = false, hostSummary = "Offline (Loopback)"),
                             ),
                         )
-                        if (health.connected) {
-                            CompanionBridgeClient.fetchAgents(current.endpointUrl)?.let { snapshot ->
-                                SpatialWorkspaceStore.dispatch(
-                                    WorkspaceAction.SyncLiveAgents(snapshot.agents, snapshot.lastLog),
-                                )
+                    } else {
+                        coroutineScope.launch {
+                            val health = CompanionBridgeClient.pingHealth(current.endpointUrl)
+                            SpatialWorkspaceStore.dispatch(
+                                WorkspaceAction.UpdateCompanionState(
+                                    current.copy(
+                                        connected = health.connected,
+                                        hostSummary = health.hostSummary,
+                                        lastRttMs = health.rttMs,
+                                        lastError = health.error,
+                                    ),
+                                ),
+                            )
+                            if (health.connected) {
+                                CompanionBridgeClient.fetchAgents(current.endpointUrl)?.let { snapshot ->
+                                    SpatialWorkspaceStore.dispatch(
+                                        WorkspaceAction.SyncLiveAgents(snapshot.agents, snapshot.lastLog),
+                                    )
+                                }
                             }
                         }
                     }
-                }
-            },
-        )
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            AgentSidebar(
-                state = state,
-                strings = strings,
-                dispatch = dispatch,
-                modifier = Modifier
-                    .width(240.dp)
-                    .fillMaxHeight(),
+                },
             )
 
-            AgentCommandPanel(
-                state = state,
-                strings = strings,
-                dispatch = dispatch,
+            Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight(),
-            )
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                AgentSidebar(
+                    state = state,
+                    strings = strings,
+                    dispatch = dispatch,
+                    modifier = Modifier
+                        .width(240.dp)
+                        .fillMaxHeight(),
+                )
 
-            RemoteSurfacePanel(
-                state = state,
-                strings = strings,
-                dispatch = dispatch,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight(),
-            )
+                AgentCommandPanel(
+                    state = state,
+                    strings = strings,
+                    dispatch = dispatch,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                )
+
+                RemoteSurfacePanel(
+                    state = state,
+                    strings = strings,
+                    dispatch = dispatch,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                )
+            }
         }
     }
 }
@@ -358,12 +407,12 @@ private fun HeaderBar(
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 text = strings.appTitle,
-                color = PicoTheme.colorScheme.labelPrimary,
+                color = LocalSpatialThemeTokens.current.primaryText.toComposeColor(),
                 style = PicoTheme.typography.titleLarge,
             )
             Text(
                 text = "${strings.spaceModeLabel(state.activeStageMode)} · ${strings.localizeLastEvent(state.lastEvent)}",
-                color = PicoTheme.colorScheme.labelSecondary,
+                color = LocalSpatialThemeTokens.current.secondaryText.toComposeColor(),
                 style = PicoTheme.typography.labelMedium,
             )
         }
@@ -531,14 +580,14 @@ private fun AgentSidebar(
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(18.dp))
-            .background(PicoTheme.colorScheme.fillSecondary)
+            .background(LocalSpatialThemeTokens.current.cardFill.toComposeColor())
             .padding(14.dp)
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
             text = strings.agentsHeading,
-            color = PicoTheme.colorScheme.labelPrimary,
+            color = LocalSpatialThemeTokens.current.primaryText.toComposeColor(),
             style = PicoTheme.typography.titleMedium,
         )
 
@@ -549,8 +598,8 @@ private fun AgentSidebar(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
                     .background(
-                        if (selected) PicoTheme.colorScheme.fillPrimary
-                        else PicoTheme.colorScheme.fillTertiary,
+                        if (selected) LocalSpatialThemeTokens.current.accentSoft.toComposeColor()
+                        else LocalSpatialThemeTokens.current.elevatedFill.toComposeColor(),
                     )
                     .clickable { dispatch(WorkspaceAction.SelectAgent(agent.id)) }
                     .padding(12.dp),
@@ -558,17 +607,17 @@ private fun AgentSidebar(
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         text = strings.agentName(agent),
-                        color = PicoTheme.colorScheme.labelPrimary,
+                        color = LocalSpatialThemeTokens.current.primaryText.toComposeColor(),
                         style = PicoTheme.typography.titleSmall,
                     )
                     Text(
                         text = strings.agentStatusLabel(agent.status),
-                        color = PicoTheme.colorScheme.labelSecondary,
+                        color = LocalSpatialThemeTokens.current.secondaryText.toComposeColor(),
                         style = PicoTheme.typography.labelSmall,
                     )
                     Text(
                         text = strings.agentRole(agent),
-                        color = PicoTheme.colorScheme.labelSecondary,
+                        color = LocalSpatialThemeTokens.current.secondaryText.toComposeColor(),
                         style = PicoTheme.typography.labelSmall,
                     )
                 }
@@ -579,12 +628,12 @@ private fun AgentSidebar(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
-                .background(PicoTheme.colorScheme.fillTertiary)
+                .background(LocalSpatialThemeTokens.current.elevatedFill.toComposeColor())
                 .padding(10.dp),
         ) {
             Text(
                 text = "${strings.containersHeading}\n${state.openWindowIds.sorted().joinToString("\n") { strings.containerLabel(it) }}",
-                color = PicoTheme.colorScheme.labelSecondary,
+                color = LocalSpatialThemeTokens.current.secondaryText.toComposeColor(),
                 style = PicoTheme.typography.labelSmall,
             )
         }
@@ -602,7 +651,7 @@ private fun AgentCommandPanel(
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(18.dp))
-            .background(PicoTheme.colorScheme.fillSecondary)
+            .background(LocalSpatialThemeTokens.current.cardFill.toComposeColor())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -614,12 +663,12 @@ private fun AgentCommandPanel(
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = "${strings.agentName(active)} · ${strings.agentStatusLabel(active.status)}",
-                    color = PicoTheme.colorScheme.labelPrimary,
+                    color = LocalSpatialThemeTokens.current.primaryText.toComposeColor(),
                     style = PicoTheme.typography.titleMedium,
                 )
                 Text(
                     text = strings.agentSummary(active),
-                    color = PicoTheme.colorScheme.labelSecondary,
+                    color = LocalSpatialThemeTokens.current.secondaryText.toComposeColor(),
                     style = PicoTheme.typography.labelMedium,
                 )
             }
@@ -635,7 +684,7 @@ private fun AgentCommandPanel(
                 .fillMaxWidth()
                 .weight(1f)
                 .clip(RoundedCornerShape(12.dp))
-                .background(PicoTheme.colorScheme.fillTertiary)
+                .background(LocalSpatialThemeTokens.current.elevatedFill.toComposeColor())
                 .padding(12.dp)
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -643,7 +692,7 @@ private fun AgentCommandPanel(
             state.conversationLog.forEach { line ->
                 Text(
                     text = strings.localizeLogEntry(line),
-                    color = PicoTheme.colorScheme.labelPrimary,
+                    color = LocalSpatialThemeTokens.current.primaryText.toComposeColor(),
                     style = PicoTheme.typography.labelMedium,
                 )
             }
@@ -704,7 +753,7 @@ private fun VirtualKeybar(
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
             text = strings.virtualKeybarCaption,
-            color = PicoTheme.colorScheme.labelSecondary,
+            color = LocalSpatialThemeTokens.current.secondaryText.toComposeColor(),
             style = PicoTheme.typography.labelSmall,
         )
         Row(
@@ -789,7 +838,7 @@ private fun RemoteSurfacePanel(
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(18.dp))
-            .background(PicoTheme.colorScheme.fillSecondary)
+            .background(LocalSpatialThemeTokens.current.cardFill.toComposeColor())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -797,12 +846,12 @@ private fun RemoteSurfacePanel(
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = strings.remoteSurfaceTitle,
-                    color = PicoTheme.colorScheme.labelPrimary,
+                    color = LocalSpatialThemeTokens.current.primaryText.toComposeColor(),
                     style = PicoTheme.typography.titleMedium,
                 )
                 Text(
                     text = strings.remoteStatusLine(cursorText, surface.hitCount, surface.activeButton),
-                    color = PicoTheme.colorScheme.labelSecondary,
+                    color = LocalSpatialThemeTokens.current.secondaryText.toComposeColor(),
                     style = PicoTheme.typography.labelSmall,
                 )
             }
@@ -1002,20 +1051,20 @@ private fun RemoteSurfacePanel(
                 .fillMaxWidth()
                 .weight(1f)
                 .clip(RoundedCornerShape(12.dp))
-                .background(PicoTheme.colorScheme.fillTertiary)
+                .background(LocalSpatialThemeTokens.current.elevatedFill.toComposeColor())
                 .padding(10.dp)
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
                 text = strings.wireEventsHeading,
-                color = PicoTheme.colorScheme.labelSecondary,
+                color = LocalSpatialThemeTokens.current.secondaryText.toComposeColor(),
                 style = PicoTheme.typography.labelSmall,
             )
             surface.eventLog.takeLast(5).forEach { entry ->
                 Text(
                     text = entry,
-                    color = PicoTheme.colorScheme.labelPrimary,
+                    color = LocalSpatialThemeTokens.current.primaryText.toComposeColor(),
                     style = PicoTheme.typography.labelSmall,
                 )
             }

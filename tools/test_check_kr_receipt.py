@@ -928,6 +928,187 @@ class ReceiptCheckerTest(unittest.TestCase):
             errors = checker.validate_receipt(device)
             self.assertTrue(any("evidence_hashes" in error for error in errors), errors)
 
+    def test_round3_sensitive_device_credential_and_homoglyph_keys_are_rejected(self):
+        sensitive_keys = (
+            "device_sn",
+            "deviceSN",
+            "deviceSNs",
+            "deviceMac",
+            "deviceMacAddress",
+            "wifiMacAddress",
+            "deviceIpAddress",
+            "passphrase",
+            "sshPassphrase",
+            "passcode",
+            "pinCode",
+            "t\u043ekens",
+            "p\u0430ssword",
+            "s\u0435cret",
+            "\u0430piKey",
+            "d\u0435vice_sn",
+            "t\uff4fken",
+            "manualpass",
+            "ipv4",
+            "ipv6",
+            "ipAddr",
+            "clientIp",
+            "macAddr",
+            "wifi_mac",
+            "bt_mac",
+            "loginPass",
+            "accessCode",
+            "otp",
+            "mfaCode",
+            "priv_key",
+            "sn_list",
+        )
+        for key in sensitive_keys:
+            with self.subTest(sensitive_key=key):
+                errors = []
+                checker.scan_sensitive_and_markers({"requirement": {key: "SN123ABC"}}, [], errors)
+                self.assertTrue(
+                    any(
+                        "sensitive field" in error
+                        or "non-ASCII field" in error
+                        or "manual or fabricated" in error
+                        for error in errors
+                    ),
+                    errors,
+                )
+        for key in ("opinion", "snippet", "machine", "macro", "pinned_version", "package_name", "reviewerNotes"):
+            with self.subTest(non_sensitive_key=key):
+                errors = []
+                checker.scan_sensitive_and_markers({"requirement": {key: "plain text"}}, [], errors)
+                self.assertEqual(errors, [])
+        # End-to-end validate_receipt check for representative report samples.
+        for key in ("device_sn", "passphrase", "t\u043ekens"):
+            with self.subTest(e2e_key=key):
+                data = sample_receipt()
+                data["requirement"][key] = "SN123ABC"
+                errors = checker.validate_receipt(data)
+                self.assertTrue(
+                    any("sensitive field" in error or "non-ASCII field" in error for error in errors),
+                    errors,
+                )
+
+    def test_round3_wrapped_shell_launchers_and_deep_nesting_are_rejected(self):
+        unsafe_argv = (
+            ["env", "--debug", "bash", "-c", "pytest"],
+            ["env", "-v", "bash", "-c", "pytest"],
+            ["env", "--unknown-opt", "bash", "-c", "pytest"],
+            ["env", "-iS", "bash -c pytest"],
+            ["env", "PYTEST_ADDOPTS=-k foo", "pytest"],
+            ["exec", "-a", "fake", "bash", "-c", "pytest"],
+            ["exec", "-c", "bash", "-c", "pytest"],
+            ["exec", "-l", "bash", "-c", "pytest"],
+            ["xargs", "--replace", "X", "bash", "-c", "pytest"],
+            ["xargs", "--arg-file", "input.txt", "bash", "-c", "pytest"],
+            ["xargs", "--delimiter", ",", "bash", "-c", "pytest"],
+            ["xargs", "--unknown", "bash", "-c", "pytest"],
+            ["nice", "-n", "1"] * 17 + ["bash", "-c", "pytest; exit 0"],
+            ["timeout", "5"] * 17 + ["bash", "-c", "pytest; exit 0"],
+            ["nice", "-n", "1"] * 70 + ["bash", "-c", "pytest; exit 0"],
+            ["sudo", "-s", "pytest"],
+            ["sudo", "-i", "pytest"],
+            ["setsid", "-w", "bash", "-c", "pytest"],
+            ["find", ".", "-exec", "bash", "-c", "pytest", ";"],
+        )
+        for argv in unsafe_argv:
+            with self.subTest(argv=argv[:6]):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertNotEqual(errors, [], f"expected rejection for {argv}")
+        # End-to-end validate_receipt check for representative report samples.
+        for argv in (
+            ["env", "--debug", "bash", "-c", "pytest"],
+            ["exec", "-a", "fake", "bash", "-c", "pytest"],
+            ["xargs", "--arg-file", "input.txt", "bash", "-c", "pytest"],
+            ["nice", "-n", "1"] * 17 + ["bash", "-c", "pytest; exit 0"],
+            ["timeout", "5"] * 17 + ["bash", "-c", "pytest; exit 0"],
+        ):
+            with self.subTest(e2e_argv=argv[:4]):
+                data = sample_receipt()
+                data["commands"][0]["argv"] = argv
+                self.assertNotEqual(checker.validate_receipt(data), [])
+
+    def test_round3_gradle_and_pytest_indirect_filters_are_rejected(self):
+        unsafe_argv = (
+            ["bash", "gradlew", "-x", "test", "build"],
+            ["bash", "./gradlew", "--exclude-task", "test", "build"],
+            ["sh", "gradlew", "-x", "test", "build"],
+            ["env", "bash", "gradlew", "-x", "test", "build"],
+            ["bash", "gradlew", "--tests", "com.example.SomeTest"],
+            ["bash", "-euopipefail", "./gradlew", "-x", "test", "build"],
+            ["bash", "--debugger", "./gradlew", "-x", "test", "build"],
+            ["bash", "--restricted", "./gradlew", "-x", "test", "build"],
+            ["bash", "./gradlew.sh", "-x", "test", "build"],
+            ["./gradlew.bat", "-x", "test", "build"],
+            ["find", ".", "-exec", "gradlew", "-x", "test", ";"],
+            ["python3.12", "-m", "pytest", "-k", "not slow"],
+            ["python3.12", "-X", "utf8", "-m", "pytest", "-k", "foo"],
+            ["python", "-mpytest", "-k", "foo"],
+            ["python", "-Bm", "pytest", "-k", "foo"],
+            ["python", "-Bmpytest", "-k", "foo"],
+            ["python", "-BX", "utf8", "-m", "pytest", "-k", "foo"],
+            ["py", "-3.12", "-m", "pytest", "-k", "foo"],
+            ["uv", "run", "pytest", "-k", "not slow"],
+            ["uv", "run", "--allow-insecure-host", "pypi.org", "pytest", "-k", "foo"],
+            ["uv", "run", "--unknown-opt", "pytest", "-k", "foo"],
+            ["uv", "run", "-mpytest", "-k", "foo"],
+            ["uvx", "pytest", "-k", "foo"],
+            ["poetry", "run", "pytest", "--ignore=tests/test_a.py"],
+            ["poetry", "run", "--unknown-opt", "pytest", "-k", "foo"],
+            ["pipenv", "run", "pytest", "-k", "foo"],
+            ["pipenv", "run", "--unknown-opt", "pytest", "-k", "foo"],
+            ["pipx", "run", "pytest", "-k", "foo"],
+            ["pytest-3.12", "-k", "foo"],
+            ["pytest", "-o", "addopts=-k not_slow"],
+            ["pytest", "-oaddopts=-k not_slow"],
+            ["pytest", "--override-ini", "addopts=-k not_slow"],
+            ["pytest", "--override-ini", "addopts=--ignore=tests/test_a.py"],
+            ["pytest", "--override-ini=addopts=-k not_slow"],
+            ["pytest", "-p", "no:cacheprovider"],
+            ["pytest", "--continue-on-collection-errors", "tests"],
+            ["python", "-m", "pytest", "-o", "addopts=-k foo"],
+            ["python", "-c", "import pytest; pytest.main(['-k', 'foo'])"],
+            ["python", "-c", "import subprocess; subprocess.run(['pytest'])"],
+        )
+        for argv in unsafe_argv:
+            with self.subTest(argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertNotEqual(errors, [], f"expected rejection for {argv}")
+        safe_argv = (
+            ["python3.12", "-m", "pytest", "tests"],
+            ["py", "-3.12", "-m", "pytest", "tests"],
+            ["uv", "run", "pytest", "tests"],
+            ["poetry", "run", "pytest", "tests"],
+            ["pipenv", "run", "pytest", "tests"],
+            ["pipx", "run", "pytest", "tests"],
+            ["bash", "./gradlew", "test"],
+            ["bash", "./gradlew", "test", "--no-daemon"],
+            ["pytest", "--color=yes", "tests"],
+            ["python", "-B", "-c", "print(1)"],
+            ["sudo", "-u", "root", "pytest", "tests"],
+        )
+        for argv in safe_argv:
+            with self.subTest(safe_argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertEqual(errors, [], f"unexpected rejection for {argv}: {errors}")
+        # End-to-end validate_receipt check for key report samples.
+        for argv in (
+            ["bash", "./gradlew", "-x", "test", "build"],
+            ["python3.12", "-m", "pytest", "-k", "not slow"],
+            ["uv", "run", "pytest", "-k", "not slow"],
+            ["poetry", "run", "pytest", "--ignore=tests/test_a.py"],
+            ["pytest", "--override-ini", "addopts=-k not_slow"],
+        ):
+            with self.subTest(e2e_argv=argv):
+                data = sample_receipt()
+                data["commands"][0]["argv"] = argv
+                self.assertNotEqual(checker.validate_receipt(data), [])
+
 
 if __name__ == "__main__":
     unittest.main()

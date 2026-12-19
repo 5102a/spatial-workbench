@@ -23,7 +23,7 @@ data class AcpStreamStatusSnapshot(
     val connecting: Boolean = false,
     val fps: Float = 0f,
     val rttMs: Float = 0f,
-    val qualityPreset: String = "coding_sharp",
+    val qualityPreset: String = "smooth",
 )
 
 data class AcpRemoteAgentSummary(

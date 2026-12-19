@@ -283,11 +283,11 @@ class SpatialPlatformCoreTest {
         assertEquals("abc123endpoint", shorthand!!.hostId)
         assertEquals("10.0.2.2:55123", shorthand.directAddr)
         assertEquals("sharp", shorthand.qualityPreset)
-        assertEquals(90, shorthand.targetFps)
+        assertEquals(60, shorthand.targetFps)
 
         val clamped = AetherTargetValidator.normalize("host_id_1", "192.168.1.5:4000", qualityPreset = "unknown", targetFps = 999)
         assertEquals("smooth", clamped!!.qualityPreset)
-        assertEquals(120, clamped.targetFps)
+        assertEquals(60, clamped.targetFps)
 
         assertTrue(AetherTargetValidator.isPairOrConnectUri("aether://pair?id=abc"))
         assertFalse(AetherTargetValidator.isPairOrConnectUri("http://example.com"))
@@ -297,17 +297,63 @@ class SpatialPlatformCoreTest {
 
     @Test
     fun aetherReconnectPolicyUsesBoundedExponentialBackoff() {
-        assertEquals(listOf(1_000L, 2_000L, 4_000L, 8_000L, 16_000L), AetherReconnectPolicy.RETRY_DELAYS_MS)
-        assertEquals(5, AetherReconnectPolicy.MAX_ATTEMPTS)
+        assertEquals(listOf(1_000L, 2_000L, 4_000L), AetherReconnectPolicy.RETRY_DELAYS_MS)
+        assertEquals(3, AetherReconnectPolicy.MAX_ATTEMPTS)
         assertEquals(1_000L, AetherReconnectPolicy.delayForAttempt(0))
-        assertEquals(16_000L, AetherReconnectPolicy.delayForAttempt(4))
+        assertEquals(4_000L, AetherReconnectPolicy.delayForAttempt(2))
         assertEquals(null, AetherReconnectPolicy.delayForAttempt(-1))
-        assertEquals(null, AetherReconnectPolicy.delayForAttempt(5))
-        assertEquals(0, AetherReconnectPolicy.attemptAfterResult(4, connected = true))
+        assertEquals(null, AetherReconnectPolicy.delayForAttempt(3))
+        assertEquals(0, AetherReconnectPolicy.attemptAfterResult(2, connected = true))
         assertEquals(1, AetherReconnectPolicy.attemptAfterResult(0, connected = false))
-        assertEquals(5, AetherReconnectPolicy.attemptAfterResult(4, connected = false))
-        assertTrue(AetherReconnectPolicy.canRetry(4))
-        assertTrue(!AetherReconnectPolicy.canRetry(5))
+        assertEquals(3, AetherReconnectPolicy.attemptAfterResult(2, connected = false))
+        assertTrue(AetherReconnectPolicy.canRetry(2))
+        assertTrue(!AetherReconnectPolicy.canRetry(3))
+        assertTrue(AetherReconnectPolicy.shouldRetry(0))
+        assertTrue(AetherReconnectPolicy.shouldRetry(2))
+        assertFalse(AetherReconnectPolicy.shouldRetry(3))
+        assertFalse(AetherReconnectPolicy.shouldRetry(0, manualDisconnect = true))
+        assertEquals(1, AetherReconnectPolicy.nextAttempt(0))
+        assertEquals(3, AetherReconnectPolicy.nextAttempt(2))
+        assertEquals(null, AetherReconnectPolicy.nextAttempt(3))
+        assertEquals(1_000L, AetherReconnectPolicy.delayMsForAttempt(0))
+        assertEquals(2_000L, AetherReconnectPolicy.delayMsForAttempt(1))
+        assertEquals(4_000L, AetherReconnectPolicy.delayMsForAttempt(2))
+        assertEquals(4_000L, AetherReconnectPolicy.delayMsForAttempt(99))
+
+        val retrying = AetherReconnectPolicy.retryingState(2, "transport closed")
+        assertTrue(retrying.isRetrying)
+        assertEquals(2, retrying.attempt)
+        assertEquals(2_000L, retrying.nextRetryInMs)
+        assertFalse(retrying.hasExhaustedRetries)
+
+        val exhausted = AetherReconnectPolicy.exhaustedState("codec unavailable")
+        assertFalse(exhausted.isRetrying)
+        assertEquals(3, exhausted.attempt)
+        assertTrue(exhausted.hasExhaustedRetries)
+        assertFalse(AetherReconnectPolicy.idleState().hasExhaustedRetries)
+    }
+
+    @Test
+    fun aetherQualityAliasesNormalizeToSupportedSdkPresets() {
+        assertEquals("sharp", AetherTargetValidator.normalizeQualityPreset("coding_sharp"))
+        assertEquals("bandwidth_saver", AetherTargetValidator.normalizeQualityPreset("bandwidth_saver"))
+        assertEquals("smooth", AetherTargetValidator.normalizeQualityPreset(" Medium "))
+        assertEquals("smooth", AetherTargetValidator.normalizeQualityPreset("balanced"))
+        assertEquals("bandwidth_saver", AetherTargetValidator.normalizeQualityPreset("saver"))
+        assertEquals("bandwidth_saver", AetherTargetValidator.normalizeQualityPreset("low_bandwidth"))
+        assertEquals("bandwidth_saver", AetherTargetValidator.normalizeQualityPreset("low"))
+        assertEquals("smooth", AetherTargetValidator.normalizeQualityPreset("auto"))
+        assertEquals("sharp", AetherTargetValidator.normalizeQualityPreset("clear"))
+        assertEquals("sharp", AetherTargetValidator.normalizeQualityPreset("HIGH"))
+        assertEquals("smooth", AetherTargetValidator.normalizeQualityPreset("not-a-preset"))
+        assertEquals(listOf("smooth", "sharp", "bandwidth_saver"), AetherTargetValidator.QUALITY_PRESETS)
+
+        val legacy = AetherTargetValidator.normalize(
+            "host_id_1",
+            "192.168.1.5:4000",
+            qualityPreset = "coding_sharp",
+        )
+        assertEquals("sharp", legacy!!.qualityPreset)
     }
 
     @Test

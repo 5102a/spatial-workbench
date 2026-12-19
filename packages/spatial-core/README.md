@@ -9,7 +9,7 @@ Pure Kotlin/JVM shared platform core for PICO Spatial SDK apps in this repositor
 - `com.spatialworkbench.agentworkbench.workspace.*`: `WorkspaceState`, `WorkspaceAction`, `WorkspaceReducer`, `SurfaceModuleKind`, `WorkspacePreset`, `CinemaPlaybackState`, `CompanionConnectionState`, `DevToolsTelemetry`, `MrAnchorState`.
 - `com.spatialworkbench.agentworkbench.input.*`: `NormalizedPoint`, `RemoteInputEvent`, `RemoteInputProtocol` (`formatWireLine`, `toJson`), `InputFocusRouterState`, `SurfaceInputReducer`.
 - `com.spatialworkbench.agentworkbench.spatialkit.*`: `SpatialBackdropTheme`, `AppRuntimeSummary`, `SpatialScenePalette`, `SpatialSceneLayout`, `SpatialAnchorBinding`, `MrAnchorCodec`, `EnvironmentPackSpec`, `EnvironmentPackRegistry`, `SpatialLayoutProfile`, `CustomLayoutConfig`, `SpatialLayoutEngine`, `CustomLayoutCodec`, `SpatialUiThemeId`, `SceneDirectionPreset`, `WingSlotSide`, `WingSlotModule`, `SpatialSurfaceTokens`, `SpatialDesignSystemRegistry`.
-- `com.spatialworkbench.agentworkbench.streaming.*`: `StreamTransportMode`, `AetherTargetInput`, `AetherTargetValidator`.
+- `com.spatialworkbench.agentworkbench.streaming.*`: `StreamTransportMode`, `AetherTargetInput`, `AetherTargetValidator`, `AetherReconnectPolicy`, `AetherReconnectState`.
 - `com.spatialworkbench.agentworkbench.i18n.*`: `AppLanguage`, `WorkbenchStrings`, `WorkbenchLocalizer`.
 
 ## Dependencies and Runtime
@@ -29,3 +29,9 @@ Run from `apps/agent-workbench/`:
 ```sh
 ./gradlew :spatial-core:test
 ```
+
+## Reconnect policy and target contract
+
+- `AetherReconnectPolicy` lives in one file (`AetherReconnectPolicy.kt`) and defines the unified Spatial Workbench host policy: three normal reconnect attempts with `1s / 2s / 4s` delays (`MAX_ATTEMPTS = 3`). `AetherReconnectState` is the UI-facing snapshot surfaced by the stream window. Manual disconnect/release never retries, and a verified connection resets the budget.
+- `AetherTargetValidator.QUALITY_PRESETS` is `smooth`, `sharp`, and `bandwidth_saver`; legacy aliases are normalized by `normalizeQualityPreset` at every ingress. The product-level target FPS contract is unified to `15..60` in both `AetherTargetValidator` and `AetherSpatialVideoSlot`.
+- The custom stream slot layers one-shot HEVC fallback and finite retry reporting (`reconnectState`) on top of the AetherDesk 0.8.4 lock-free `DecodeOutcome` and held-input lifecycle (`releaseHeldInputs`). SDK 0.8.4 itself does not provide client-side codec negotiation.

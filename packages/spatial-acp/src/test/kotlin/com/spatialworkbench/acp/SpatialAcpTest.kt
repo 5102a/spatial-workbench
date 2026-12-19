@@ -21,6 +21,7 @@ class SpatialAcpTest {
         var currentState: WorkspaceState = WorkspaceState.initial()
         val remoteTasks = ArrayList<Pair<String, String>>()
         val remoteInputs = ArrayList<String>()
+        var lastQualityPreset: String? = null
 
         override fun getState(): WorkspaceState = currentState
         override fun dispatch(action: WorkspaceAction): WorkspaceState {
@@ -43,6 +44,11 @@ class SpatialAcpTest {
         ): AcpActionOutcome {
             remoteInputs += "$action:${shortcut ?: text ?: "$x,$y"}"
             return AcpActionOutcome(ok = true, summary = "Injected $action")
+        }
+
+        override fun controlStream(command: String, qualityPreset: String?): AcpActionOutcome {
+            lastQualityPreset = qualityPreset
+            return AcpActionOutcome(ok = true, summary = "Controlled $command")
         }
 
         override fun discoverRemoteAgents(skillFilter: String?): List<AcpRemoteAgentSummary> =
@@ -224,6 +230,48 @@ class SpatialAcpTest {
         remoteAllowed = false
         val statusRes = registry.execute(localCtx, "stream.control", jsonObject { put("command", "status") })
         assertTrue(statusRes.ok)
+        assertEquals("smooth", statusRes.result.str("qualityPreset"))
+
+        val deniedQuality = registry.execute(
+            "stream.control",
+            jsonObject {
+                put("command", "set_quality")
+                put("qualityPreset", "coding_sharp")
+            },
+        )
+        assertFalse(deniedQuality.ok)
+        assertEquals("REMOTE_CONTROL_DISABLED", deniedQuality.error)
+
+        remoteAllowed = true
+        val codingSharp = registry.execute(
+            "stream.control",
+            jsonObject {
+                put("command", "set_quality")
+                put("qualityPreset", "coding_sharp")
+            },
+        )
+        assertTrue(codingSharp.ok)
+        assertEquals("sharp", host.lastQualityPreset)
+
+        val bandwidthSaver = registry.execute(
+            "stream.control",
+            jsonObject {
+                put("command", "set_quality")
+                put("qualityPreset", "bandwidth_saver")
+            },
+        )
+        assertTrue(bandwidthSaver.ok)
+        assertEquals("bandwidth_saver", host.lastQualityPreset)
+
+        val medium = registry.execute(
+            "stream.control",
+            jsonObject {
+                put("command", "set_quality")
+                put("qualityPreset", "medium")
+            },
+        )
+        assertTrue(medium.ok)
+        assertEquals("smooth", host.lastQualityPreset)
 
         // Underscore wire name alias (`workspace__get_state`) resolves cleanly.
         val aliasRes = registry.execute(localCtx, "workspace__get_state")

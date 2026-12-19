@@ -9,7 +9,7 @@
 - `com.spatialworkbench.agentworkbench.workspace.*`：`WorkspaceState`、`WorkspaceAction`、`WorkspaceReducer`、`SurfaceModuleKind`、`WorkspacePreset`、`CinemaPlaybackState`、`CompanionConnectionState`、`DevToolsTelemetry`、`MrAnchorState`。
 - `com.spatialworkbench.agentworkbench.input.*`：`NormalizedPoint`、`RemoteInputEvent`、`RemoteInputProtocol`（`formatWireLine`、`toJson`）、`InputFocusRouterState`、`SurfaceInputReducer`。
 - `com.spatialworkbench.agentworkbench.spatialkit.*`：`SpatialBackdropTheme`、`AppRuntimeSummary`、`SpatialScenePalette`、`SpatialSceneLayout`、`SpatialAnchorBinding`、`MrAnchorCodec`、`EnvironmentPackSpec`、`EnvironmentPackRegistry`、`SpatialLayoutProfile`、`CustomLayoutConfig`、`SpatialLayoutEngine`、`CustomLayoutCodec`、`SpatialUiThemeId`、`SceneDirectionPreset`、`WingSlotSide`、`WingSlotModule`、`SpatialSurfaceTokens`、`SpatialDesignSystemRegistry`。
-- `com.spatialworkbench.agentworkbench.streaming.*`：`StreamTransportMode`、`AetherTargetInput`、`AetherTargetValidator`。
+- `com.spatialworkbench.agentworkbench.streaming.*`：`StreamTransportMode`、`AetherTargetInput`、`AetherTargetValidator`、`AetherReconnectPolicy`、`AetherReconnectState`。
 - `com.spatialworkbench.agentworkbench.i18n.*`：`AppLanguage`、`WorkbenchStrings`、`WorkbenchLocalizer`。
 
 ## 依赖与运行时
@@ -29,3 +29,9 @@
 ```sh
 ./gradlew :spatial-core:test
 ```
+
+## 重连策略与目标契约
+
+- `AetherReconnectPolicy` 只保留一份实现（`AetherReconnectPolicy.kt`），定义统一的 Spatial Workbench 本机策略：普通重连最多 3 次，延迟为 `1s / 2s / 4s`（`MAX_ATTEMPTS = 3`）；`AetherReconnectState` 是暴露给串流窗的状态快照。手动断开/释放不会重试，验证成功的连接会重置预算。
+- `AetherTargetValidator.QUALITY_PRESETS` 为 `smooth`、`sharp`、`bandwidth_saver`，旧别名会在各入口通过 `normalizeQualityPreset` 归一化。目标 FPS 的产品层契约统一为 `15..60`，`AetherTargetValidator` 与 `AetherSpatialVideoSlot` 使用同一范围。
+- 自定义串流 slot 在 AetherDesk 0.8.4 无锁 `DecodeOutcome` 与 held-input 生命周期（`releaseHeldInputs`）之上叠加一次性 HEVC 回退与有限重试状态（`reconnectState`）。SDK 0.8.4 本身没有客户端 codec 协商入口。

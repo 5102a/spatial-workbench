@@ -29,6 +29,7 @@ import com.spatialworkbench.agentworkbench.spatialkit.WingSlotModule
 import com.spatialworkbench.agentworkbench.spatialkit.WingSlotSide
 import com.spatialworkbench.agentworkbench.spatialkit.WorkspaceWindowTopology
 import com.spatialworkbench.agentworkbench.streaming.AetherTargetValidator
+import com.spatialworkbench.agentworkbench.streaming.AetherReconnectPolicy
 import com.spatialworkbench.agentworkbench.workspace.AgentSession
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.CinemaAspectRatio
@@ -292,6 +293,21 @@ class SpatialPlatformCoreTest {
         assertFalse(AetherTargetValidator.isPairOrConnectUri("http://example.com"))
         assertEquals(null, AetherTargetValidator.normalize("   "))
         assertEquals(null, AetherTargetValidator.normalize("bad host id", "10.0.2.2:1234"))
+    }
+
+    @Test
+    fun aetherReconnectPolicyUsesBoundedExponentialBackoff() {
+        assertEquals(listOf(1_000L, 2_000L, 4_000L, 8_000L, 16_000L), AetherReconnectPolicy.RETRY_DELAYS_MS)
+        assertEquals(5, AetherReconnectPolicy.MAX_ATTEMPTS)
+        assertEquals(1_000L, AetherReconnectPolicy.delayForAttempt(0))
+        assertEquals(16_000L, AetherReconnectPolicy.delayForAttempt(4))
+        assertEquals(null, AetherReconnectPolicy.delayForAttempt(-1))
+        assertEquals(null, AetherReconnectPolicy.delayForAttempt(5))
+        assertEquals(0, AetherReconnectPolicy.attemptAfterResult(4, connected = true))
+        assertEquals(1, AetherReconnectPolicy.attemptAfterResult(0, connected = false))
+        assertEquals(5, AetherReconnectPolicy.attemptAfterResult(4, connected = false))
+        assertTrue(AetherReconnectPolicy.canRetry(4))
+        assertTrue(!AetherReconnectPolicy.canRetry(5))
     }
 
     @Test

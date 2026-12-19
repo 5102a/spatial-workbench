@@ -128,7 +128,8 @@ SENSITIVE_FIELD_FRAGMENTS = (
 )
 # Two-letter identifiers would match unrelated words as substrings ("sn" inside
 # "snmp_enabled" or "snapshot"), so these match only the whole compacted key
-# after case/separator folding (e.g. "sn", "s_n", "sN" all fold to "sn").
+# after case/separator folding (e.g. "sn", "s_n", "sN" all fold to "sn") or two
+# adjacent folded fragments ("s" + "n" in "s_n_id" / "s_n_hash" / "s_n_value").
 SENSITIVE_COMPACT_KEYS = {"sn"}
 # A field that records a derived/descriptive form (digest, count, scheme, ...)
 # of an identifier instead of the raw value stays auditable under the runbook's
@@ -709,7 +710,8 @@ def is_sensitive_key(normalized):
     ):
         return True
     for variant in variants:
-        for part in variant.split("_"):
+        parts = variant.split("_")
+        for part in parts:
             if part in SENSITIVE_KEY_SEGMENTS:
                 return True
             candidates = {part}
@@ -720,6 +722,12 @@ def is_sensitive_key(normalized):
             if part.endswith("es"):
                 candidates.add(part[:-2])
             if any(candidate in SENSITIVE_KEY_SEGMENTS for candidate in candidates):
+                return True
+        for left, right in zip(parts, parts[1:]):
+            combined = left + right
+            if combined in SENSITIVE_COMPACT_KEYS:
+                return True
+            if combined.endswith("s") and combined[:-1] in SENSITIVE_COMPACT_KEYS:
                 return True
     return False
 

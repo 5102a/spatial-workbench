@@ -1554,6 +1554,53 @@ class ReceiptCheckerTest(unittest.TestCase):
             self.assertEqual(status, 0, stdout)
             self.assertEqual(json.loads(stdout), {"valid": True, "errors": []})
 
+    def test_round7_adjacent_sn_fragment_keys_are_rejected(self):
+        for key in (
+            "s_n_id", "s_n_hash", "s_n_value", "S_N_ID", "sNId", "sn_id",
+            "sn_hash", "snHash", "sn_value",
+        ):
+            with self.subTest(sensitive_key=key):
+                data = sample_receipt()
+                data["requirement"][key] = "redacted-value"
+                errors = checker.validate_receipt(data)
+                self.assertTrue(
+                    any("sensitive field name" in error for error in errors), errors
+                )
+        for key in ("s_n_id", "s_n_hash", "s_n_value"):
+            with self.subTest(raw_serial_key=key):
+                data = sample_receipt()
+                data["requirement"][key] = "a1b2c3d4e5f60718"
+                errors = checker.validate_receipt(data)
+                self.assertTrue(
+                    any("sensitive field name" in error for error in errors), errors
+                )
+        for key in (
+            "snmp_enabled", "snapshot", "status_name", "step_number",
+            "sample_name", "reason_summary", "snippet", "snake_case",
+            "task_name", "session_name", "s_note", "pudding",
+        ):
+            with self.subTest(allowed_key=key):
+                data = sample_receipt()
+                data["requirement"][key] = "plain text"
+                self.assertEqual(checker.validate_receipt(data), [])
+        with tempfile.TemporaryDirectory() as directory:
+            bad = sample_receipt()
+            bad["requirement"]["s_n_id"] = "a1b2c3d4e5f60718"
+            bad_path = write_receipt(directory, bad)
+            status, stdout, stderr = run_cli_subprocess([str(bad_path), "--json"])
+            self.assertEqual(stderr, "")
+            self.assertEqual(status, 1, stdout)
+            self.assertTrue(
+                any("sensitive field name" in error for error in json.loads(stdout)["errors"])
+            )
+            good = sample_receipt()
+            good["requirement"]["status_name"] = "passed"
+            good_path = write_receipt(directory, good)
+            status, stdout, stderr = run_cli_subprocess([str(good_path), "--json"])
+            self.assertEqual(stderr, "")
+            self.assertEqual(status, 0, stdout)
+            self.assertEqual(json.loads(stdout), {"valid": True, "errors": []})
+
 
 if __name__ == "__main__":
     unittest.main()

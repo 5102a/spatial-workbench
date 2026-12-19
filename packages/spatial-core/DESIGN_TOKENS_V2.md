@@ -146,7 +146,7 @@ Android/PICO 光学覆盖（`SpatialOpticalOverridesV2` 与 `SpatialTypographySc
 
 ## 9. 验证
 
-`SpatialDesignTokensV2Test` 覆盖默认主题、全部颜色与 alpha、Always-Dark、六主题别名、旧 token 兼容、字体栈、三档字重、排版参数、PICO 光学覆盖边界、间距/圆角/控件/布局、动效与 reduced-motion、栅格取整和 1px 线宽边界、角色域、Phosphor 契约/fallback/白名单来源、HUD/Safety Orb 的 WP-00 断言、`PerHostViewerOverrides` 控制端覆盖边界与异常报文校验，以及五份上游冻结快照的 SHA-256 与离线一致性校验（含漂移与注释遮蔽反例）。执行方式：
+`SpatialDesignTokensV2Test` 覆盖默认主题、全部颜色与 alpha、Always-Dark、六主题别名、旧 token 兼容、字体栈、三档字重、排版参数、PICO 光学覆盖边界、间距/圆角/控件/布局、动效与 reduced-motion、栅格取整和 1px 线宽边界、角色域、Phosphor 契约/fallback/白名单来源（`Locale.ROOT`）、HUD/Safety Orb 及各 token `init` 非法值边界断言、`PerHostViewerOverrides` 控制端覆盖边界与 RFC 8259 严格 JSON 异常报文校验，以及五份上游冻结快照的 SHA-256 与离线一致性校验（含对象类型错位、`TYPOGRAPHY_WEIGHTS`、调色板额外键、CSS 声明级校验与注释遮蔽反例）。执行方式：
 
 ```sh
 python -B tools/check_docs.py

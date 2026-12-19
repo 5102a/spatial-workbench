@@ -2,6 +2,7 @@ package com.spatialworkbench.agentworkbench.spatialkit
 
 import java.math.BigDecimal
 import java.math.RoundingMode
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
@@ -847,7 +848,7 @@ object SpatialIconTokensV2 {
     }
 
     fun requireAllowedSourceUsage(source: String): String {
-        val normalized = source.trim().lowercase()
+        val normalized = source.trim().lowercase(Locale.ROOT)
         require(normalized.isNotEmpty()) { "Icon source usage must not be blank" }
         require(normalized in ALLOWED_SOURCE_USAGES) {
             "Unsupported icon source usage: $normalized; allowed: $ALLOWED_SOURCE_USAGES"
@@ -1628,19 +1629,7 @@ object SpatialUpstreamTokenParityV2 {
 
         val weights = meta.mapValue("weights", issues)
         if (weights != null) {
-            val expectedWeights = listOf("regular" to 400, "medium" to 500, "semibold" to 600)
-            expectedWeights.forEach { (name, value) ->
-                issues.compareValue("meta.weights.$name", value, weights[name])
-            }
-            val extraWeightKeys = weights.keys.filter { it !in expectedWeights.map { pair -> pair.first }.toSet() }
-            if (extraWeightKeys.isNotEmpty()) {
-                issues += SpatialParityIssueV2(
-                    "meta.weights.keys",
-                    expectedWeights.map { it.first }.toString(),
-                    weights.keys.toString(),
-                )
-            }
-            compareIntList("meta.weights", snapshot.weights, expectedWeights.map { it.second }, issues)
+            compareWeightsMap("meta.weights", snapshot.weights, weights, issues)
         }
 
         val controls = meta.mapValue("controlScale", issues)
@@ -1748,6 +1737,12 @@ object SpatialUpstreamTokenParityV2 {
             rootVars["--ad-safety-orb-bg"],
             issues,
         )
+        compareFontStack("css.--font-display", snapshot.fontFamilies.display, rootVars["--font-display"], issues)
+        compareFontStack("css.--font-body", snapshot.fontFamilies.sans, rootVars["--font-body"], issues)
+        compareFontStack("css.--font-mono", snapshot.fontFamilies.mono, rootVars["--font-mono"], issues)
+        issues.compareValue("css.--weight-regular", SpatialWeightsV2.REGULAR.toString(), rootVars["--weight-regular"])
+        issues.compareValue("css.--weight-medium", SpatialWeightsV2.MEDIUM.toString(), rootVars["--weight-medium"])
+        issues.compareValue("css.--weight-semibold", SpatialWeightsV2.SEMIBOLD.toString(), rootVars["--weight-semibold"])
         issues.compareValue("css.--motion-fast", "${snapshot.motion.fastMs}ms", rootVars["--motion-fast"])
         issues.compareValue("css.--motion-base", "${snapshot.motion.baseMs}ms", rootVars["--motion-base"])
         compareCubicBezier(
@@ -1762,6 +1757,28 @@ object SpatialUpstreamTokenParityV2 {
             val name = scaleNames.getOrNull(index)
             if (name != null) issues.compareValue("css.$name", "${value}px", rootVars[name])
         }
+        val s = snapshot.spacing
+        issues.compareValue("css.--gap-inline", "${s.inlineIconTextDp}px", rootVars["--gap-inline"])
+        issues.compareValue("css.--gap-control", "${s.siblingControlsDp}px", rootVars["--gap-control"])
+        issues.compareValue("css.--gap-grid", "${s.bentoGridGapDp}px", rootVars["--gap-grid"])
+        issues.compareValue("css.--gap-grid-mobile", "${s.bentoGridGapMobileDp}px", rootVars["--gap-grid-mobile"])
+        issues.compareValue("css.--pad-card-sm", "${s.cardPadSmDp}px", rootVars["--pad-card-sm"])
+        issues.compareValue("css.--pad-card-lg", "${s.cardPadLgDp}px", rootVars["--pad-card-lg"])
+        issues.compareValue("css.--gap-section", "${s.sectionGapDp}px", rootVars["--gap-section"])
+        val controlsBySize = snapshot.controls.associateBy { it.size }
+        controlsBySize[SpatialControlSizeV2.XS]?.let {
+            issues.compareValue("css.--ctrl-h-xs", "${it.heightDp}px", rootVars["--ctrl-h-xs"])
+        }
+        controlsBySize[SpatialControlSizeV2.SM]?.let {
+            issues.compareValue("css.--ctrl-h-sm", "${it.heightDp}px", rootVars["--ctrl-h-sm"])
+        }
+        controlsBySize[SpatialControlSizeV2.MD]?.let {
+            issues.compareValue("css.--ctrl-h-md", "${it.heightDp}px", rootVars["--ctrl-h-md"])
+        }
+        controlsBySize[SpatialControlSizeV2.LG]?.let {
+            issues.compareValue("css.--ctrl-h-lg", "${it.heightDp}px", rootVars["--ctrl-h-lg"])
+            issues.compareValue("css.--ctrl-h-lg-mobile", "${it.mobileHeightDp}px", rootVars["--ctrl-h-lg-mobile"])
+        }
         issues.compareValue("css.--radius-sm", "${snapshot.radii.cardSmDp}px", rootVars["--radius-sm"])
         issues.compareValue("css.--radius-md", "${snapshot.radii.cardMdDp}px", rootVars["--radius-md"])
         issues.compareValue("css.--radius-lg", "${snapshot.radii.cardLgDp}px", rootVars["--radius-lg"])
@@ -1769,6 +1786,9 @@ object SpatialUpstreamTokenParityV2 {
         // Upstream JSON/WP plan freeze control XS at 999dp while the CSS reference uses 9999px.
         // The snapshot records that declared upstream divergence without silently accepting drift.
         issues.compareValue("css.--radius-ctrl-xs", "9999px", rootVars["--radius-ctrl-xs"])
+        issues.compareValue("css.--radius-ctrl-sm", "${snapshot.radii.controlSmDp}px", rootVars["--radius-ctrl-sm"])
+        issues.compareValue("css.--radius-ctrl-md", "${snapshot.radii.controlMdDp}px", rootVars["--radius-ctrl-md"])
+        issues.compareValue("css.--radius-ctrl-lg", "${snapshot.radii.controlLgDp}px", rootVars["--radius-ctrl-lg"])
 
         val light = extractCssBlock(stripped, "[data-theme=\"light\"]")
         if (light == null) {
@@ -1780,13 +1800,8 @@ object SpatialUpstreamTokenParityV2 {
         if (alwaysDark == null) {
             issues += SpatialParityIssueV2("css..surface-always-dark", "present", "missing")
         } else {
-            if (!alwaysDark.contains("color-scheme: only dark")) {
-                issues += SpatialParityIssueV2(
-                    "css..surface-always-dark.color-scheme",
-                    "only dark",
-                    "missing",
-                )
-            }
+            val declarations = parseCssDeclarations(alwaysDark)
+            issues.compareValue("css..surface-always-dark.color-scheme", "only dark", declarations["color-scheme"])
         }
         val reduced = extractCssBlock(stripped, "@media (prefers-reduced-motion: reduce)")
         if (reduced == null) {
@@ -1819,7 +1834,20 @@ object SpatialUpstreamTokenParityV2 {
             return value
         }
 
-        val meta = parseConst("DESIGN_SYSTEM_META") as? Map<*, *>
+        fun parseConstObject(name: String): Map<*, *>? {
+            val value = parseConst(name) ?: return null
+            if (value !is Map<*, *>) {
+                issues += SpatialParityIssueV2(
+                    "tokens-index.$name",
+                    "object",
+                    value::class.simpleName ?: value.toString(),
+                )
+                return null
+            }
+            return value
+        }
+
+        val meta = parseConstObject("DESIGN_SYSTEM_META")
         if (meta != null) {
             val iconLibrary = meta["iconLibrary"] as? Map<*, *>
             if (iconLibrary != null) {
@@ -1839,8 +1867,11 @@ object SpatialUpstreamTokenParityV2 {
             }
         }
 
-        val iconSizes = parseConst("ICON_SIZES") as? Map<*, *>
-        if (iconSizes != null) {
+        parseConstObject("TYPOGRAPHY_WEIGHTS")?.let {
+            compareWeightsMap("tokens-index.TYPOGRAPHY_WEIGHTS", snapshot.weights, it, issues)
+        }
+
+        parseConstObject("ICON_SIZES")?.let { iconSizes ->
             compareIntList(
                 "tokens-index.ICON_SIZES",
                 snapshot.iconLibrary.allowedDisplaySizesPx,
@@ -1848,10 +1879,10 @@ object SpatialUpstreamTokenParityV2 {
                 issues,
             )
         }
-        (parseConst("CONTROL_SCALE") as? Map<*, *>)?.let {
+        parseConstObject("CONTROL_SCALE")?.let {
             compareControls("tokens-index.CONTROL_SCALE", snapshot.controls, it, issues)
         }
-        (parseConst("SPACING") as? Map<*, *>)?.let {
+        parseConstObject("SPACING")?.let {
             val s = snapshot.spacing
             issues.compareValue("tokens-index.SPACING.inlineIconText", s.inlineIconTextDp, it["inlineIconText"])
             issues.compareValue("tokens-index.SPACING.siblingControls", s.siblingControlsDp, it["siblingControls"])
@@ -1865,7 +1896,7 @@ object SpatialUpstreamTokenParityV2 {
             issues.compareValue("tokens-index.SPACING.cardPadLg", s.cardPadLgDp, it["cardPadLg"])
             issues.compareValue("tokens-index.SPACING.sectionGap", s.sectionGapDp, it["sectionGap"])
         }
-        (parseConst("LAYOUT_TOKENS") as? Map<*, *>)?.let {
+        parseConstObject("LAYOUT_TOKENS")?.let {
             val l = snapshot.layout
             issues.compareValue("tokens-index.LAYOUT.titlebarHeightPx", l.titlebarHeightPx, it["titlebarHeightPx"])
             issues.compareValue("tokens-index.LAYOUT.pcSidebarWidthPx", l.pcSidebarWidthPx, it["pcSidebarWidthPx"])
@@ -1901,13 +1932,13 @@ object SpatialUpstreamTokenParityV2 {
                 it["mobileFloatingTabHeightPx"],
             )
         }
-        (parseConst("MOTION_TOKENS") as? Map<*, *>)?.let {
+        parseConstObject("MOTION_TOKENS")?.let {
             compareMotion("tokens-index.MOTION_TOKENS", snapshot.motion, it, issues)
         }
-        (parseConst("SPATIAL_DARK_PALETTE") as? Map<*, *>)?.let {
+        parseConstObject("SPATIAL_DARK_PALETTE")?.let {
             comparePaletteMap("tokens-index.SPATIAL_DARK_PALETTE", snapshot.darkColors, snapshot.alwaysDark, it, issues)
         }
-        (parseConst("PORCELAIN_LIGHT_PALETTE") as? Map<*, *>)?.let {
+        parseConstObject("PORCELAIN_LIGHT_PALETTE")?.let {
             comparePaletteMap(
                 "tokens-index.PORCELAIN_LIGHT_PALETTE",
                 snapshot.lightColors,
@@ -2023,14 +2054,46 @@ object SpatialUpstreamTokenParityV2 {
         compareStringList("contracts.$name", expected, actual, issues)
     }
 
+    private fun compareWeightsMap(
+        base: String,
+        expectedValues: List<Int>,
+        raw: Map<*, *>,
+        issues: MutableList<SpatialParityIssueV2>,
+    ) {
+        val expectedWeights = listOf("regular" to 400, "medium" to 500, "semibold" to 600)
+        expectedWeights.forEach { (name, value) ->
+            issues.compareValue("$base.$name", value, raw[name])
+        }
+        val expectedKeys = expectedWeights.map { it.first }.toSet()
+        val extraWeightKeys = raw.keys.filter { it !in expectedKeys }
+        if (extraWeightKeys.isNotEmpty()) {
+            issues += SpatialParityIssueV2(
+                "$base.keys",
+                expectedWeights.map { it.first }.toString(),
+                raw.keys.toString(),
+            )
+        }
+        compareIntList(base, expectedValues, expectedWeights.map { it.second }, issues)
+    }
+
     private fun compareColors(
         base: String,
         expected: SpatialColorTokensV2,
         raw: Map<*, *>,
         issues: MutableList<SpatialParityIssueV2>,
+        allowedExtraKeys: Set<String> = emptySet(),
     ) {
         colorKeys.forEach { (key, getter) ->
             compareColor("$base.$key", getter(expected), raw[key], issues)
+        }
+        val allowedKeys = colorKeys.keys + allowedExtraKeys
+        val extraColorKeys = raw.keys.filter { it !in allowedKeys }
+        if (extraColorKeys.isNotEmpty()) {
+            issues += SpatialParityIssueV2(
+                "$base.keys",
+                allowedKeys.toString(),
+                raw.keys.toString(),
+            )
         }
     }
 
@@ -2067,7 +2130,13 @@ object SpatialUpstreamTokenParityV2 {
         raw: Map<*, *>,
         issues: MutableList<SpatialParityIssueV2>,
     ) {
-        compareColors(base, expected, raw, issues)
+        compareColors(
+            base,
+            expected,
+            raw,
+            issues,
+            allowedExtraKeys = setOf("remoteCanvasBg", "telemetryBg", "safetyOrbBg"),
+        )
         compareColor("$base.remoteCanvasBg", alwaysDark.remoteCanvasBg, raw["remoteCanvasBg"], issues)
         compareColor("$base.telemetryBg", alwaysDark.telemetryBg, raw["telemetryBg"], issues)
         compareColor("$base.safetyOrbBg", alwaysDark.safetyOrbBg, raw["safetyOrbBg"], issues)
@@ -2231,6 +2300,23 @@ object SpatialUpstreamTokenParityV2 {
         Regex("""(--[a-zA-Z0-9-]+)\s*:\s*([^;]+);""").findAll(block).associate {
             it.groupValues[1] to it.groupValues[2].trim()
         }
+
+    private fun parseCssDeclarations(block: String): Map<String, String> {
+        val inner = block.trim().removePrefix("{").removeSuffix("}")
+        val declarations = linkedMapOf<String, String>()
+        inner.split(';').forEach { rawEntry ->
+            val entry = rawEntry.trim()
+            if (entry.isEmpty()) return@forEach
+            val colon = entry.indexOf(':')
+            if (colon <= 0) return@forEach
+            val property = entry.substring(0, colon).trim().lowercase(Locale.ROOT)
+            val value = entry.substring(colon + 1).trim().replace(Regex("\\s+"), " ")
+            if (property.matches(Regex("[a-z][a-z0-9-]*"))) {
+                declarations[property] = value
+            }
+        }
+        return declarations
+    }
 
     private fun extractCssBlock(source: String, marker: String): String? =
         extractMarkerBlock(source, marker, '{', '}')
@@ -2675,7 +2761,10 @@ private class SpatialMiniJsonParser(private val source: String) {
         }
         val token = source.substring(start, index)
         return if (floating) {
-            token.toDouble()
+            val parsed = token.toDoubleOrNull()
+                ?: throw IllegalArgumentException("JSON number out of range at $start: $token")
+            require(parsed.isFinite()) { "JSON number overflow/non-finite at $start: $token" }
+            parsed
         } else {
             val parsed = token.toLongOrNull()
                 ?: throw IllegalArgumentException("JSON integer out of range at $start: $token")
@@ -2690,6 +2779,11 @@ private class SpatialMiniJsonParser(private val source: String) {
     }
 
     private fun skipWhitespace() {
-        while (index < source.length && source[index].isWhitespace()) index++
+        while (index < source.length) {
+            when (source[index]) {
+                ' ', '\t', '\r', '\n' -> index++
+                else -> return
+            }
+        }
     }
 }

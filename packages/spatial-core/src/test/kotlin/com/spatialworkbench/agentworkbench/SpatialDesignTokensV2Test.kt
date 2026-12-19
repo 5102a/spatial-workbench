@@ -6,11 +6,13 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialColorTokenV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialColorTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialControlScaleV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialControlSizeV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialCubicBezierV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignSystemRegistry
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignThemeV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialDisplayScaleModeV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialEffectiveViewerConfigV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialFontFamiliesV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialFontWeightV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGridV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialHostSafetyOrbContractV2
@@ -18,6 +20,7 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialHostViewerDefaultsV
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialHudContractV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialIconResolutionV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialIconTokensV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialLayoutTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialMotionPreferenceV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialMotionTierV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialMotionTokensV2
@@ -25,9 +28,13 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialOpticalOverridesV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialOpticalTargetV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialPerHostViewerOverridesV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialQualityPresetV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialRadiusTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialRoleDomainV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSafetyOrbInputPolicyV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSafetyOrbLayerV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialSpacingTokensV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialTelemetryFieldV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialTypographyScaleV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialUpstreamTokenParityV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWeightsV2
@@ -593,15 +600,129 @@ class SpatialDesignTokensV2Test {
     fun contractTypesRejectDisallowedBoundaryValues() {
         assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(sizePt = 44) }
         assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(alwaysDark = false) }
+        assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(background = SpatialDesignTokensV2.light.colors.bg) }
+        assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(outlineRecipe = "border-red-500") }
+        assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(localFirstHitTarget = false) }
         assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(remoteMayDisable = true) }
         assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(remoteMayClick = true) }
+        assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(emergencyButtonAlwaysLocal = false) }
+        assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(emergencyAccessibleWhileInputLocked = false) }
+        assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(emergencyClickDisconnectsImmediately = false) }
+        assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(emergencyClickReleasesAllInputAndCapture = false) }
+        assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(supportsDragRecall = false) }
+        assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(systemLevelUnescapableInputLockAllowed = true) }
+        assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(localCursorFreeInsideViewer = false) }
+        assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(localEmergencyShortcutAlwaysIntercepted = false) }
         assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(localEscapeHoldMs = 500) }
+        assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(picoControllerEmergencyChordAlwaysLocal = false) }
         assertThrowsIllegalArgument { SpatialHostSafetyOrbContractV2(edgeSnapMarginDp = 4) }
+
+        assertThrowsIllegalArgument { SpatialHudContractV2(pointerEventsNoneEquivalent = false) }
         assertThrowsIllegalArgument { SpatialHudContractV2(cornerRadiusDp = 16) }
         assertThrowsIllegalArgument { SpatialHudContractV2(capturesPointerInput = true) }
         assertThrowsIllegalArgument { SpatialHudContractV2(focusable = true) }
+        assertThrowsIllegalArgument { SpatialHudContractV2(exposesSemanticsNode = true) }
+        assertThrowsIllegalArgument {
+            SpatialHudContractV2(forbiddenModifierNames = setOf("pointerInput", "clickable", "focusable"))
+        }
+        assertThrowsIllegalArgument {
+            SpatialHudContractV2(
+                forbiddenModifierNames = setOf("pointerInput", "clickable", "focusable", "semantics", "draggable"),
+            )
+        }
         assertThrowsIllegalArgument { SpatialHudContractV2(webViewAllowedByDefault = true) }
+        assertThrowsIllegalArgument { SpatialHudContractV2(webViewRequiresAdAndChiefApproval = false) }
+        assertThrowsIllegalArgument { SpatialHudContractV2(webViewMustRemainNonInteractive = false) }
+        assertThrowsIllegalArgument {
+            SpatialHudContractV2(telemetryFields = SpatialTelemetryFieldV2.entries.drop(1))
+        }
+        assertThrowsIllegalArgument {
+            SpatialHudContractV2(telemetryFields = SpatialTelemetryFieldV2.entries.reversed())
+        }
         assertThrowsIllegalArgument { SpatialHudContractV2(background = SpatialDesignTokensV2.light.colors.bg) }
+        assertThrowsIllegalArgument { SpatialHudContractV2(monospace = false) }
+        assertThrowsIllegalArgument { SpatialHudContractV2(tabularNums = false) }
+        assertThrowsIllegalArgument { SpatialHudContractV2(selectableText = true) }
+        assertThrowsIllegalArgument { SpatialHudContractV2(passThroughEventKinds = setOf("touch", "scroll")) }
+        assertThrowsIllegalArgument {
+            SpatialHudContractV2(passThroughEventKinds = setOf("touch", "scroll", "key", "drag"))
+        }
+    }
+
+    @Test
+    fun tokenDataTypesRejectInvalidInitValues() {
+        val validFamilies = SpatialFontFamiliesV2.REFERENCE
+        assertThrowsIllegalArgument { validFamilies.copy(sans = emptyList()) }
+        assertThrowsIllegalArgument { validFamilies.copy(display = emptyList()) }
+        assertThrowsIllegalArgument { validFamilies.copy(mono = emptyList()) }
+        assertThrowsIllegalArgument { validFamilies.copy(tabularNumsMono = false) }
+
+        val validStyle = SpatialTypographyScaleV2.REFERENCE.body
+        assertThrowsIllegalArgument { validStyle.copy(fontSizeSp = 0f) }
+        assertThrowsIllegalArgument { validStyle.copy(fontSizeSp = Float.NaN) }
+        assertThrowsIllegalArgument { validStyle.copy(lineHeightMultiplier = 0f) }
+        assertThrowsIllegalArgument { validStyle.copy(lineHeightMultiplier = Float.POSITIVE_INFINITY) }
+        assertThrowsIllegalArgument { validStyle.copy(letterSpacingEm = Float.NaN) }
+
+        val validScale = SpatialTypographyScaleV2.REFERENCE
+        assertThrowsIllegalArgument {
+            validScale.copy(telemetryMono = validScale.telemetryMono.copy(usesMonospace = false))
+        }
+        assertThrowsIllegalArgument {
+            validScale.copy(telemetryMono = validScale.telemetryMono.copy(tabularNums = false))
+        }
+        assertThrowsIllegalArgument { validScale.withMinimumFontSizeSp(0f) }
+        assertThrowsIllegalArgument { validScale.withMinimumFontSizeSp(Float.NaN) }
+
+        val validSpacing = SpatialSpacingTokensV2.REFERENCE
+        assertThrowsIllegalArgument { validSpacing.copy(inlineIconTextDp = -1) }
+        assertThrowsIllegalArgument { validSpacing.copy(sectionGapDp = -2) }
+        assertThrowsIllegalArgument { validSpacing.copy(scaleDp = emptyList()) }
+        assertThrowsIllegalArgument { validSpacing.copy(scaleDp = listOf(4, 0, 8)) }
+
+        val validRadii = SpatialRadiusTokensV2.REFERENCE
+        assertThrowsIllegalArgument { validRadii.copy(cardSmDp = -1) }
+        assertThrowsIllegalArgument { validRadii.copy(hudOverlayDp = -1) }
+
+        val validControl = SpatialControlScaleV2.MD
+        assertThrowsIllegalArgument { validControl.copy(heightDp = 0) }
+        assertThrowsIllegalArgument { validControl.copy(mobileHeightDp = 0) }
+        assertThrowsIllegalArgument { validControl.copy(fontSizeSp = 0f) }
+        assertThrowsIllegalArgument { validControl.copy(fontSizeSp = Float.POSITIVE_INFINITY) }
+        assertThrowsIllegalArgument { validControl.copy(horizontalPaddingDp = -1) }
+        assertThrowsIllegalArgument { validControl.copy(cornerRadiusDp = -1) }
+        assertThrowsIllegalArgument { validControl.copy(iconSizePx = 13) }
+
+        val validLayout = SpatialLayoutTokensV2.REFERENCE
+        assertThrowsIllegalArgument { validLayout.copy(titlebarHeightPx = 0) }
+        assertThrowsIllegalArgument { validLayout.copy(pcWorkbenchColumns = -1) }
+        assertThrowsIllegalArgument { validLayout.copy(previewAspectRatio = "   ") }
+
+        val validBezier = SpatialCubicBezierV2.STANDARD
+        assertThrowsIllegalArgument { validBezier.copy(x1 = Float.NaN) }
+        assertThrowsIllegalArgument { validBezier.copy(y1 = Float.POSITIVE_INFINITY) }
+        assertThrowsIllegalArgument { validBezier.copy(x1 = -0.1f) }
+        assertThrowsIllegalArgument { validBezier.copy(x2 = 1.1f) }
+
+        val validSpring = SpatialMotionTokensV2.REFERENCE.springSnappy
+        assertThrowsIllegalArgument { validSpring.copy(damping = 0f) }
+        assertThrowsIllegalArgument { validSpring.copy(stiffness = -10f) }
+        assertThrowsIllegalArgument { validSpring.copy(mass = Float.NaN) }
+
+        val validMotion = SpatialMotionTokensV2.REFERENCE
+        assertThrowsIllegalArgument { validMotion.copy(fastMs = 0) }
+        assertThrowsIllegalArgument { validMotion.copy(baseMs = -1) }
+        assertThrowsIllegalArgument { validMotion.copy(picoCompositorEyeGazeLatencyMs = -1) }
+
+        assertThrowsIllegalArgument { SpatialColorTokenV2("", 0, 0, 0, 1f, "#000000") }
+        assertThrowsIllegalArgument { SpatialColorTokenV2("#000000", 0, -1, 0, 1f, "#000000") }
+        assertThrowsIllegalArgument { SpatialColorTokenV2("#000000", 0, 0, 0, Float.NaN, "#000000") }
+        assertThrowsIllegalArgument {
+            SpatialOpticalOverridesV2.fontSizeSpFor(0f, SpatialOpticalTargetV2.REFERENCE)
+        }
+        assertThrowsIllegalArgument {
+            SpatialOpticalOverridesV2.fontSizeSpFor(Float.NaN, SpatialOpticalTargetV2.REFERENCE)
+        }
     }
 
     @Test
@@ -788,6 +909,15 @@ class SpatialDesignTokensV2Test {
             PerHostViewerOverrides.decodeWireJson("""{"target_fps":9999999999}""")
         }
         assertThrowsIllegalArgument {
+            PerHostViewerOverrides.decodeWireJson("""{"target_fps":1e400}""")
+        }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.decodeWireJson("""{"target_fps":-1e400}""")
+        }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.decodeWireJson("{\u00A0\"target_fps\":60}")
+        }
+        assertThrowsIllegalArgument {
             PerHostViewerOverrides.decodeWireJson("""{"target_fps":{}}""")
         }
         assertThrowsIllegalArgument {
@@ -816,17 +946,23 @@ class SpatialDesignTokensV2Test {
         val snapshot = SpatialDesignTokensV2.paritySnapshot
         val driftedJson = readUpstreamResourceText("design-tokens.json")
             .replace("\"semibold\": 600", "\"semibold\": 600,\n      \"bold\": 700")
-        assertTrue(
-            SpatialUpstreamTokenParityV2.compareDesignTokensJson(driftedJson, snapshot)
-                .any { it.path == "meta.weights.keys" },
-        )
+            .replace("\"danger\": \"#FB7185\"", "\"danger\": \"#FB7185\",\n        \"unexpected\": \"#123456\"")
+        val jsonIssues = SpatialUpstreamTokenParityV2.compareDesignTokensJson(driftedJson, snapshot)
+        assertTrue(jsonIssues.any { it.path == "meta.weights.keys" })
+        assertTrue(jsonIssues.any { it.path == "meta.colors.dark.keys" })
 
         val brokenCss = readUpstreamResourceText("tokens.css")
-            .replace(".surface-always-dark {\n    color-scheme: only dark;", ".surface-always-dark {\n    color-scheme: light;")
-        assertTrue(
-            SpatialUpstreamTokenParityV2.compareTokensCss(brokenCss, snapshot)
-                .any { it.path == "css..surface-always-dark.color-scheme" },
-        )
+            .replace(".surface-always-dark {\n    color-scheme: only dark;", ".surface-always-dark {\n    --note-color-scheme: only dark;\n    color-scheme: light;")
+            .replace("--weight-semibold: 600;", "--weight-semibold: 700;")
+            .replace("--ctrl-h-md: 34px;", "--ctrl-h-md: 36px;")
+            .replace("--radius-ctrl-md: 9px;", "--radius-ctrl-md: 10px;")
+            .replace("--gap-grid: 12px;", "--gap-grid: 14px;")
+        val cssIssues = SpatialUpstreamTokenParityV2.compareTokensCss(brokenCss, snapshot)
+        assertTrue(cssIssues.any { it.path == "css..surface-always-dark.color-scheme" })
+        assertTrue(cssIssues.any { it.path == "css.--weight-semibold" })
+        assertTrue(cssIssues.any { it.path == "css.--ctrl-h-md" })
+        assertTrue(cssIssues.any { it.path == "css.--radius-ctrl-md" })
+        assertTrue(cssIssues.any { it.path == "css.--gap-grid" })
 
         val missingConstTs = readUpstreamResourceText("tokens-index.ts")
             .replace("export const ICON_SIZES =", "export const REMOVED_ICON_SIZES =")
@@ -834,6 +970,16 @@ class SpatialDesignTokensV2Test {
             SpatialUpstreamTokenParityV2.compareTokensIndexTs(missingConstTs, snapshot)
                 .any { it.path == "tokens-index.ICON_SIZES" },
         )
+
+        val wrongTypeConstTs = readUpstreamResourceText("tokens-index.ts")
+            .replace(
+                "export const ICON_SIZES = {\n  xs: 12,\n  sm: 14,\n  md: 16,\n  lg: 17,\n  cardTitle: 18,\n  dock: 19,\n} as const;",
+                "export const ICON_SIZES = [12, 14] as const;",
+            )
+            .replace("semibold: 600,", "semibold: 600,\n  bold: 700,")
+        val wrongTypeIssues = SpatialUpstreamTokenParityV2.compareTokensIndexTs(wrongTypeConstTs, snapshot)
+        assertTrue(wrongTypeIssues.any { it.path == "tokens-index.ICON_SIZES" && it.expected == "object" })
+        assertTrue(wrongTypeIssues.any { it.path == "tokens-index.TYPOGRAPHY_WEIGHTS.keys" })
 
         val badIconSizesTs = readUpstreamResourceText("tokens-index.ts")
             .replace("dock: 19,", "dock: \"19px\",")

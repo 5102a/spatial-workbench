@@ -58,7 +58,7 @@ python -B tools/test_check_ci_workflows.py
 - `docs` 运行文档检查、文档测试与 CI 工作流门禁测试；`Contract matrix` 另运行契约矩阵测试与同一份门禁测试。
 - `conventions` 从目标分支的基线提交读取检查器，按 GitHub 事件中的短名、基线和头提交检查本次 PR，再运行候选版本的规范测试。修改检查器时，新的判据要在合入后才用于后续 PR。
 - `Contract matrix` 运行离线契约矩阵检查；`Android unit tests, lint and debug APK` 使用 Temurin JDK 21 与 Android SDK 35 运行 Gradle 单测、Lint 与调试 APK 构建，并校验产物。任一作业失败时，`CI Complete` 必须失败。
-- `com.aetherdesk:aether-client-sdk:0.6.1` 仅从 `mavenLocal()` 解析、三项冻结常量尚未交付时，H1/M1 保持真实失败；不得注入假常量、跳过检查或伪造成功，需由 AD 与首席协调最小方案后再解除。
+- `com.aetherdesk:aether-client-sdk:0.8.4` 仅从 `mavenLocal()` 解析、三项冻结常量尚未交付时，H1/M1 保持真实失败；不得注入假常量、跳过检查或伪造成功，需由 AD 与首席协调最小方案后再解除。
 
 外部贡献需维护者独立审阅。主线要求 `docs`、`conventions`、Android CI 的 `Contract matrix` 与 `Android unit tests, lint and debug APK` 以及 `CI Complete` 全部通过，管理员也要通过。审查者判断改动范围、摘要是否清楚、两版内容是否一致，以及测试和恢复证据是否充分。
 

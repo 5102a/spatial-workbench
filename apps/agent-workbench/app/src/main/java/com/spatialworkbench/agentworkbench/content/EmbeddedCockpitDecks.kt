@@ -12,6 +12,7 @@ import com.spatialworkbench.agentworkbench.R
 import androidx.compose.foundation.background
 import androidx.core.app.ActivityCompat
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -41,6 +42,8 @@ import androidx.core.content.ContextCompat
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
@@ -99,6 +102,7 @@ import com.spatialworkbench.agentworkbench.spatialkit.openPicoInteractionModeDia
 import com.spatialworkbench.agentworkbench.spatialkit.spatialInteractiveHover
 import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
 import com.spatialworkbench.agentworkbench.streaming.AetherTargetValidator
+import com.spatialworkbench.agentworkbench.streaming.AetherReconnectState
 import com.spatialworkbench.agentworkbench.workspace.CinemaAspectRatio
 import com.spatialworkbench.agentworkbench.workspace.StreamControlMode
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
@@ -164,6 +168,7 @@ fun EmbeddedAetherDesktopDeck(
     val aetherSlot = remember(context, slotId) { AetherStreamBridge.slotFor(context, slotId) }
     val fallbackState = remember(slotId) { AetherStreamState(slotId = slotId) }
     val aetherState by (aetherSlot?.state?.collectAsState() ?: remember { mutableStateOf(fallbackState) })
+    val reconnectState by (aetherSlot?.reconnectState?.collectAsState() ?: remember { mutableStateOf(AetherReconnectState()) })
     val restoredTarget = remember(context) { WorkspacePrefsStore.loadAetherTarget(context) }
 
     var activeSurfaceRef by remember { mutableStateOf<Surface?>(null) }
@@ -173,6 +178,7 @@ fun EmbeddedAetherDesktopDeck(
     var pointerPressed by remember { mutableStateOf(false) }
     var rightClickFlash by remember { mutableStateOf(false) }
     var showOverflowControls by remember(slotId) { mutableStateOf(false) }
+    val streamFocusRequester = remember(slotId) { FocusRequester() }
     var localCursorNorm by remember { mutableStateOf(0.5f to 0.5f) }
     val density = LocalDensity.current
     val gestureScope = rememberCoroutineScope()
@@ -184,7 +190,6 @@ fun EmbeddedAetherDesktopDeck(
     val handLaser by SpatialHandLaserController.state.collectAsState()
     val lifecycleOwner = LocalLifecycleOwner.current
     val isWindowFocused = LocalWindowInfo.current.isWindowFocused
-    var streamHasFocus by remember { mutableStateOf(false) }
 
     // Never leave a remote mouse button or key held while the cockpit is backgrounded or paused.
     DisposableEffect(lifecycleOwner, aetherSlot) {
@@ -197,7 +202,13 @@ fun EmbeddedAetherDesktopDeck(
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            aetherSlot?.releaseHeldInputs()
+            pointerPressed = false
+            pointerHovered = false
+            rightClickFlash = false
+        }
     }
 
     // Release held remote inputs immediately when the spatial window loses focus.
@@ -395,9 +406,10 @@ fun EmbeddedAetherDesktopDeck(
     }
 
     LaunchedEffect(aetherState.connectionState, aetherState.hostName) {
-        if (aetherState.connectionState != AetherConnectionState.CONNECTED) {
+        if (!aetherState.isConnected) {
             aetherSlot?.releaseHeldInputs()
             pointerPressed = false
+            pointerHovered = false
             rightClickFlash = false
         }
         SpatialWorkspaceStore.updateAetherHost {
@@ -550,6 +562,19 @@ fun EmbeddedAetherDesktopDeck(
                     onClick = { openPicoInteractionModeDialog(context) },
                 )
                 if (aetherState.isConnected) {
+                    SpatialSegmentedControl(
+                        options = AetherTargetValidator.QUALITY_PRESETS,
+                        selectedIndex = AetherTargetValidator.QUALITY_PRESETS
+                            .indexOf(aetherState.qualityPreset)
+                            .coerceAtLeast(0),
+                        compact = true,
+                        onSelect = { idx ->
+                            aetherSlot?.updateQuality(
+                                AetherTargetValidator.QUALITY_PRESETS[idx],
+                                aetherState.targetFps,
+                            )
+                        },
+                    )
                     SpatialGhostIconButton(
                         text = if (isZh) "关键帧" else "IDR",
                         compact = true,
@@ -561,6 +586,7 @@ fun EmbeddedAetherDesktopDeck(
                         onClick = {
                             aetherSlot?.releaseHeldInputs()
                             pointerPressed = false
+                            pointerHovered = false
                             rightClickFlash = false
                             aetherSlot?.disconnect()
                             showOverflowControls = false
@@ -623,16 +649,20 @@ fun EmbeddedAetherDesktopDeck(
                     .height(fittedHeight)
                     .clip(RoundedCornerShape(8.dp))
                     .background(Color(0xFF060912))
-                    .onSizeChanged { canvasSize = it }
+                    .focusRequester(streamFocusRequester)
+                    .focusable()
                     .onFocusChanged { focusState ->
-                        if (streamHasFocus && !focusState.hasFocus) {
+                        if (focusState.isFocused) {
+                            aetherSlot?.setFocusActive(true)
+                        } else {
+                            aetherSlot?.setFocusActive(false)
                             aetherSlot?.releaseHeldInputs()
                             pointerPressed = false
                             pointerHovered = false
                             rightClickFlash = false
                         }
-                        streamHasFocus = focusState.hasFocus
                     }
+                    .onSizeChanged { canvasSize = it }
                     .pointerInput(state.surfaceState.activeButton, aetherState.isConnected, canvasSize, mouseModeOn, longPinchRightOn) {
                         if (!aetherState.isConnected) return@pointerInput
                         var held = false
@@ -673,6 +703,7 @@ fun EmbeddedAetherDesktopDeck(
                                                     // User is dragging -> cancel long-press right-click and start left drag
                                                     holdToken += 1L
                                                     holdJob?.cancel()
+                                                    holdJob = null
                                                     leftDownSent = true
                                                     aetherSlot?.sendMouseButton(
                                                         pressStartNorm.first,
@@ -684,6 +715,8 @@ fun EmbeddedAetherDesktopDeck(
                                             }
                                         }
                                         PointerEventType.Press -> {
+                                            aetherSlot?.setFocusActive(true)
+                                            runCatching { streamFocusRequester.requestFocus() }
                                             pointerHovered = true
                                             pointerPressed = true
                                             rightClickFlash = false
@@ -698,10 +731,12 @@ fun EmbeddedAetherDesktopDeck(
                                             val token = holdToken
                                             holdJob?.cancel()
                                             if (longPinchRightOn && defaultBtn == AetherMouseButton.LEFT) {
-                                                val origin = pressStartNorm
                                                 holdJob = gestureScope.launch {
+                                                    val origin = pressStartNorm
                                                     runLongPressRightClick(
-                                                        isStillValid = { holdToken == token && held && !leftDownSent },
+                                                        isStillValid = {
+                                                            holdToken == token && held && !leftDownSent
+                                                        },
                                                         onRightFired = {
                                                             rightClickFired = true
                                                             rightClickFlash = true
@@ -733,6 +768,7 @@ fun EmbeddedAetherDesktopDeck(
                                         PointerEventType.Release -> {
                                             holdToken += 1L
                                             holdJob?.cancel()
+                                            holdJob = null
                                             pointerPressed = false
                                             rightClickFlash = false
                                             change.consume()
@@ -758,10 +794,8 @@ fun EmbeddedAetherDesktopDeck(
                                         PointerEventType.Exit -> {
                                             holdToken += 1L
                                             holdJob?.cancel()
+                                            holdJob = null
                                             pointerHovered = false
-                                            if (held && leftDownSent) {
-                                                aetherSlot?.sendMouseButton(last.first, last.second, defaultBtn, false)
-                                            }
                                             aetherSlot?.releaseHeldInputs()
                                             held = false
                                             leftDownSent = false
@@ -782,6 +816,7 @@ fun EmbeddedAetherDesktopDeck(
                             // Covers cancelled gestures, mode switches, disconnects and RIGHT long-press cleanup.
                             aetherSlot?.releaseHeldInputs()
                             pointerPressed = false
+                            pointerHovered = false
                             rightClickFlash = false
                         }
                     }
@@ -837,24 +872,51 @@ fun EmbeddedAetherDesktopDeck(
                     ) {
                         if (aetherState.connectionState == AetherConnectionState.CONNECTING) {
                             SpatialSpinner(sizeDp = 28.dp, color = tokens.accent.toComposeColor(), strokeWidthDp = 2.8.dp)
+                        } else if (reconnectState.isRetrying) {
+                            SpatialSpinner(sizeDp = 24.dp, color = Color(0xFFF5A629), strokeWidthDp = 2.6.dp)
                         }
                         SpatialStatusTag(
-                            text = when (aetherState.connectionState) {
-                                AetherConnectionState.CONNECTING -> if (isZh) "正在连接 ${restoredTarget.hostName.ifBlank { "Windows PC" }}…" else "Connecting PC…"
-                                AetherConnectionState.ERROR -> if (isZh) "连接中断 · 点击重连" else "Connection Error"
+                            text = when {
+                                reconnectState.isRetrying -> if (isZh) {
+                                    "自动重连 ${reconnectState.attempt}/${reconnectState.maxAttempts} · ${reconnectState.nextRetryInMs / 1000}s"
+                                } else {
+                                    "Reconnecting ${reconnectState.attempt}/${reconnectState.maxAttempts} · ${reconnectState.nextRetryInMs / 1000}s"
+                                }
+                                aetherState.connectionState == AetherConnectionState.CONNECTING ->
+                                    if (isZh) "正在连接 ${restoredTarget.hostName.ifBlank { "Windows PC" }}…" else "Connecting PC…"
+                                aetherState.connectionState == AetherConnectionState.ERROR ->
+                                    if (isZh) "连接中断 · 点击重连" else "Connection Error"
                                 else -> if (isZh) "16:9 4K 电脑串流就绪" else "16:9 4K Stream Ready"
                             },
-                            accent = if (aetherState.connectionState == AetherConnectionState.ERROR) Color(0xFFEB4752) else tokens.accent.toComposeColor(),
+                            accent = when {
+                                reconnectState.isRetrying -> Color(0xFFF5A629)
+                                aetherState.connectionState == AetherConnectionState.ERROR -> Color(0xFFEB4752)
+                                else -> tokens.accent.toComposeColor()
+                            },
                         )
-                        val lastErr = aetherState.lastError
-                        if (!lastErr.isNullOrBlank()) {
+                        val detailError = reconnectState.lastError ?: aetherState.lastError
+                        if (!detailError.isNullOrBlank()) {
                             Text(
-                                text = lastErr,
+                                text = detailError,
                                 color = Color(0xFFFCA5A5),
                                 style = SpatialTypography.meta,
                             )
                         }
-                        if (aetherState.connectionState != AetherConnectionState.CONNECTING && restoredTarget.hostId.isNotBlank()) {
+                        if (reconnectState.isRetrying) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                SpatialGlassButton(
+                                    text = if (isZh) "立即重连" else "Retry Now",
+                                    variant = GlassButtonVariant.PRIMARY,
+                                    compact = true,
+                                    onClick = connectNow,
+                                )
+                                SpatialGhostIconButton(
+                                    text = if (isZh) "取消重连" else "Cancel",
+                                    compact = true,
+                                    onClick = { aetherSlot?.disconnect() },
+                                )
+                            }
+                        } else if (aetherState.connectionState != AetherConnectionState.CONNECTING && restoredTarget.hostId.isNotBlank()) {
                             SpatialGlassButton(
                                 text = if (isZh) "连接 ${restoredTarget.hostName.ifBlank { "Windows PC" }}" else "Connect PC",
                                 variant = GlassButtonVariant.PRIMARY,

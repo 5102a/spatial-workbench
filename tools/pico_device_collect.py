@@ -196,6 +196,15 @@ IPV6_ADDRESS = re.compile(
 MAC_ADDRESS = re.compile(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b")
 SAFE_NAME = re.compile(r"[^a-z0-9._-]+")
 WINDOWS_CMD_UNSAFE_CHARS = frozenset('%!"&|<>^\r\n\t\0')
+WINDOWS_ILLEGAL_FILENAME_CHARS = frozenset('<>:"/\\|?*')
+WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+RESERVED_EVIDENCE_NAMES = frozenset({"raw", "receipt.json"})
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MAX_PNG_DIMENSION = 32768
 MAX_PNG_RAW_BYTES = 256 * 1024 * 1024
@@ -327,13 +336,109 @@ def _is_inside_worktree(target: Path, cwd: Path) -> bool:
     return False
 
 
+def _is_windows_reserved_name(component: str) -> bool:
+    stem = component.split(".", 1)[0].rstrip(" .").upper()
+    return stem in WINDOWS_RESERVED_NAMES
+
+
+def _has_disallowed_colon(value: str) -> bool:
+    """Reject alternate data streams and drive-relative paths; allow only C:\\ or C:/."""
+    if ":" not in value:
+        return False
+    if (
+        len(value) >= 3
+        and value[0].isascii()
+        and value[0].isalpha()
+        and value[1] == ":"
+        and value[2] in {"/", "\\"}
+        and ":" not in value[2:]
+    ):
+        return False
+    return True
+
+
+def _normalize_windows_component(part: str, *, context: str = "output path") -> str:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in part):
+        raise CollectorError(f"{context} contains a control character")
+    if ":" in part:
+        raise CollectorError(
+            f"{context} must not contain ':' (drive or alternate data stream)"
+        )
+    if any(ch in WINDOWS_ILLEGAL_FILENAME_CHARS for ch in part):
+        raise CollectorError(f"{context} contains an illegal Windows filename character")
+    normalized = part.rstrip(" .")
+    if not normalized:
+        raise CollectorError(f"{context} contains an invalid path component")
+    if _is_windows_reserved_name(normalized):
+        raise CollectorError(
+            f"{context} uses a reserved Windows device name: {normalized!r}"
+        )
+    return normalized
+
+
+def _normalize_relative_output_path(
+    relative: str, *, context: str = "output path"
+) -> str:
+    """Canonicalize a relative evidence path using Windows alias rules."""
+    if not isinstance(relative, str) or not relative:
+        raise CollectorError(f"{context} is empty")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in relative):
+        raise CollectorError(f"{context} contains a control character")
+    if relative.startswith(("/", "\\")):
+        raise CollectorError(f"{context} escapes the external output directory")
+    if relative.endswith(("/", "\\")):
+        raise CollectorError(f"{context} must refer to a file, not a directory")
+    if ":" in relative:
+        raise CollectorError(
+            f"{context} must not contain ':' (drive or alternate data stream)"
+        )
+    normalized_parts: list[str] = []
+    for part in re.split(r"[/\\]+", relative):
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            raise CollectorError(f"{context} escapes the external output directory")
+        normalized_parts.append(_normalize_windows_component(part, context=context))
+    if not normalized_parts:
+        raise CollectorError(f"{context} is empty")
+    return "/".join(normalized_parts)
+
+
+def _validate_output_dir_components(target: Path) -> None:
+    anchor = target.anchor
+    for part in target.parts:
+        if part == anchor or part in {"", ".", ".."}:
+            continue
+        normalized = _normalize_windows_component(part, context="output directory")
+        if part != normalized:
+            raise CollectorError(
+                f"output directory component must not have trailing dots or spaces: {part!r}"
+            )
+
+
+def _path_collision_key(path: Path, output_dir: Path) -> str:
+    try:
+        relative = path.relative_to(output_dir)
+    except ValueError:
+        return os.path.normcase(str(path))
+    return _normalize_relative_output_path(relative.as_posix()).lower()
+
+
 def validate_output_dir(output_dir: Path, cwd: Path | None = None) -> Path:
     """Resolve output_dir and reject paths inside any current Git worktree."""
+    raw_output = str(output_dir)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_output):
+        raise CollectorError("output directory contains a control character")
+    if _has_disallowed_colon(raw_output):
+        raise CollectorError(
+            "output directory must not contain ':' (drive or alternate data stream)"
+        )
     base = (cwd or Path.cwd()).resolve()
     candidate = output_dir.expanduser()
     if not candidate.is_absolute():
         candidate = base / candidate
     target = candidate.resolve(strict=False)
+    _validate_output_dir_components(target)
     if _is_inside_worktree(target, base):
         raise CollectorError("output directory must be outside the Git repository/worktree")
     if target.exists() and not target.is_dir():
@@ -342,7 +447,8 @@ def validate_output_dir(output_dir: Path, cwd: Path | None = None) -> Path:
 
 
 def _safe_output_target(output_dir: Path, relative: str) -> Path:
-    relative_path = Path(relative)
+    normalized_relative = _normalize_relative_output_path(relative)
+    relative_path = Path(*normalized_relative.split("/"))
     if relative_path.is_absolute() or ".." in relative_path.parts:
         raise CollectorError("output path escapes the external output directory")
     target = output_dir / relative_path
@@ -504,7 +610,10 @@ def _read_existing_artifact(output_dir: Path, target: Path) -> tuple[Path, bytes
 def _safe_slug(value: str, fallback: str) -> str:
     slug = SAFE_NAME.sub("-", value.strip().lower()).strip("-._")
     slug = re.sub(r"-{2,}", "-", slug)
-    return (slug or fallback)[:64].rstrip("-._") or fallback
+    candidate = (slug or fallback)[:64].rstrip("-._") or fallback
+    if _is_windows_reserved_name(candidate):
+        candidate = f"cmd-{candidate}"[:64].rstrip("-._") or fallback
+    return candidate
 
 
 def _safe_name(value: str, fallback: str) -> str:
@@ -747,7 +856,12 @@ def _is_reserved_evidence_path(target: Path, output_dir: Path) -> bool:
         return True
     if not relative.parts:
         return True
-    return relative.parts[0].lower() in {"raw", "receipt.json"}
+    try:
+        normalized = _normalize_relative_output_path(relative.as_posix())
+    except CollectorError:
+        return True
+    first = normalized.split("/", 1)[0].lower()
+    return first in RESERVED_EVIDENCE_NAMES
 
 
 def _build_invocation(
@@ -793,22 +907,40 @@ def _build_invocation(
             )
         else:
             supplied_index, supplied_value = outs[0]
-            supplied = Path(supplied_value).expanduser()
-            if not supplied.is_absolute():
-                supplied = output_dir / supplied
-            try:
-                supplied_relative = supplied.relative_to(output_dir)
-            except ValueError:
-                supplied_relative = None
-            if supplied_relative is None:
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in supplied_value):
+                raise CollectorError("capture screenshot --out contains a control character")
+            if _has_disallowed_colon(supplied_value):
                 raise CollectorError(
-                    "capture screenshot --out must stay inside the external output directory"
+                    "capture screenshot --out must not contain ':' (drive or alternate data stream)"
                 )
-            supplied = _safe_output_target(
-                output_dir, supplied_relative.as_posix()
+            if supplied_value.endswith(("/", "\\")):
+                raise CollectorError(
+                    "capture screenshot --out must refer to a file, not a directory"
+                )
+            supplied_raw = Path(supplied_value).expanduser()
+            is_abs_or_rooted = (
+                supplied_raw.is_absolute() or supplied_value.startswith(("/", "\\"))
             )
-            if not supplied.suffix:
-                supplied = supplied.with_suffix(".png")
+            if is_abs_or_rooted:
+                try:
+                    supplied_rel_str = supplied_raw.relative_to(output_dir).as_posix()
+                except ValueError:
+                    raise CollectorError(
+                        "capture screenshot --out must stay inside the external output directory"
+                    )
+            else:
+                supplied_rel_str = supplied_value
+            normalized_relative = _normalize_relative_output_path(
+                supplied_rel_str, context="capture screenshot --out"
+            )
+            normalized_path = output_dir / Path(*normalized_relative.split("/"))
+            if _is_reserved_evidence_path(normalized_path, output_dir):
+                raise CollectorError(
+                    "capture screenshot --out must not overlap raw evidence or receipt.json"
+                )
+            if not Path(normalized_relative.split("/")[-1]).suffix:
+                normalized_relative = normalized_relative + ".png"
+            supplied = _safe_output_target(output_dir, normalized_relative)
             if argv[supplied_index].lower().startswith("--out="):
                 argv[supplied_index] = "--out=" + str(supplied)
             else:
@@ -1586,13 +1718,13 @@ def collect(
     # Validate all invocations and screenshot destinations before creating anything.
     invocations: dict[str, tuple[list[str], Path | None]] = {}
     screenshot_counter = 0
-    screenshot_targets: dict[Path, str] = {}
+    screenshot_targets: dict[str, str] = {}
     for command in parsed_commands:
         invocation_argv, screenshot_path = _build_invocation(
             command, device, validated_output, screenshot_counter
         )
         if screenshot_path is not None:
-            screenshot_key = os.path.normcase(str(screenshot_path))
+            screenshot_key = _path_collision_key(screenshot_path, validated_output)
             if screenshot_key in screenshot_targets:
                 raise CollectorError(
                     "capture screenshot --out must be unique; "

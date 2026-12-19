@@ -7,10 +7,12 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 import zlib
@@ -715,9 +717,41 @@ class CollectorTests(unittest.TestCase):
         self.assertFalse(outside.exists())
 
     def test_capture_screenshot_cannot_overlap_raw_or_receipt_paths(self):
-        for supplied in ("raw/device-info.stdout", "raw/shot.png", "RAW/x.png", "receipt.json", "RECEIPT.JSON"):
+        cases = (
+            "raw/device-info.stdout",
+            "raw/shot.png",
+            "RAW/x.png",
+            "receipt.json",
+            "RECEIPT.JSON",
+            "raw./device-info.stdout",
+            "raw./x.png",
+            "raw.",
+            "raw /device-info.stdout",
+            "raw /x.png",
+            "raw ",
+            "RAW./x.png",
+            "Raw. /device-info.stdout",
+            "RAW . /x.png",
+            "receipt.json ",
+            "receipt.json.",
+            "RECEIPT.JSON...",
+            "RECEIPT.JSON   ",
+            "receipt.json. ",
+            "ReCeIpT.JsOn .",
+            "receipt.json/sub.png",
+            "receipt.json /sub.png",
+            "receipt.json./sub.png",
+            r"raw.\device-info.stdout",
+            r"RAW \x.png",
+            r"receipt.json\sub.png",
+            "artifacts/../raw/x.png",
+            "artifacts/../raw./x.png",
+            "artifacts/../receipt.json ",
+        )
+        for index, supplied in enumerate(cases):
             with self.subTest(supplied=supplied):
-                output = Path(self.temp.name) / f"reserved-{supplied.replace('/', '-')}"
+                output = Path(self.temp.name) / f"reserved-{index}"
+                runner = FakeRunner()
                 commands = [
                     (
                         "capture-screenshot",
@@ -725,32 +759,214 @@ class CollectorTests(unittest.TestCase):
                     )
                 ]
                 with self.assertRaises(collector.CollectorError):
-                    self.run_collect(FakeRunner(), commands=commands, output=output)
+                    self.run_collect(runner, commands=commands, output=output)
+                self.assertEqual(runner.calls, [])
                 self.assertFalse(output.exists())
 
+        # Also test --out=, -o, and absolute paths inside output_dir.
+        output = Path(self.temp.name) / "reserved-forms"
+        form_cases = (
+            ["capture", "screenshot", "--format", "json", "--out=raw./device-info.stdout"],
+            ["capture", "screenshot", "--format", "json", "-o", "receipt.json "],
+            [
+                "capture", "screenshot", "--format", "json",
+                "--out", str(output / "raw." / "device-info.stdout"),
+            ],
+            [
+                "capture", "screenshot", "--format", "json",
+                "--out", str(output / "receipt.json "),
+            ],
+        )
+        for argv in form_cases:
+            with self.subTest(argv=argv):
+                runner = FakeRunner()
+                with self.assertRaises(collector.CollectorError):
+                    self.run_collect(
+                        runner,
+                        commands=[("capture-screenshot", argv)],
+                        output=output,
+                    )
+                self.assertEqual(runner.calls, [])
+                self.assertFalse(output.exists())
+
+    def test_windows_invalid_paths_ads_and_reserved_names_are_rejected(self):
+        output = Path(self.temp.name) / "invalid-win-paths"
+        bad_outs = (
+            "artifacts/shot.png:stream",
+            "raw:stream",
+            "artifacts/sub:dir/shot.png",
+            ":stream",
+            "C:artifacts/shot.png",
+            str(output / "artifacts" / "shot.png:ads"),
+            "CON",
+            "artifacts/CON",
+            "artifacts/CON.png",
+            "artifacts/nul.txt",
+            "artifacts/PRN",
+            "artifacts/aux.png",
+            "artifacts/COM1.png",
+            "artifacts/lpt9.png",
+            "artifacts/con. ",
+            "artifacts/a<b>c.png",
+            "artifacts/a>b.png",
+            'artifacts/a"b.png',
+            "artifacts/a|b.png",
+            "artifacts/a?b.png",
+            "artifacts/a*b.png",
+            "artifacts/...",
+            "artifacts/   ",
+            "artifacts/. .",
+            "artifacts/",
+            "raw./",
+        )
+        for supplied in bad_outs:
+            with self.subTest(supplied=supplied):
+                runner = FakeRunner()
+                with self.assertRaises(collector.CollectorError):
+                    self.run_collect(
+                        runner,
+                        commands=[
+                            (
+                                "capture-screenshot",
+                                ["capture", "screenshot", "--format", "json", "--out", supplied],
+                            )
+                        ],
+                        output=output,
+                    )
+                self.assertEqual(runner.calls, [])
+                self.assertFalse(output.exists())
+
+        # Direct predicate checks.
+        for reserved_rel in (
+            Path("raw") / "device-info.stdout",
+            Path("raw.") / "device-info.stdout",
+            Path("raw ") / "x.png",
+            Path("RAW. ") / "x.png",
+            Path("receipt.json "),
+            Path("receipt.json."),
+            Path("RECEIPT.JSON. "),
+            Path("raw:stream"),
+            Path("artifacts") / "CON.png",
+        ):
+            with self.subTest(reserved_rel=str(reserved_rel)):
+                self.assertTrue(
+                    collector._is_reserved_evidence_path(output / reserved_rel, output)
+                )
+        self.assertFalse(
+            collector._is_reserved_evidence_path(output / "artifacts" / "shot.png", output)
+        )
+
+        # Output directory validation rejects trailing dot/space, ADS, and reserved names.
+        for bad_name in ("evidence.", "evidence ", "ev:ads", "CON", "nul.dir"):
+            with self.subTest(output_dir=bad_name):
+                with self.assertRaises(collector.CollectorError):
+                    collector.validate_output_dir(Path(self.temp.name) / bad_name, self.cwd)
+
     def test_duplicate_screenshot_targets_are_rejected_before_write(self):
+        alias_pairs = (
+            ("artifacts/same.png", "artifacts/./same.png"),
+            ("artifacts/same.png", "artifacts/same.png "),
+            ("artifacts/same.png", "artifacts/same.png."),
+            ("artifacts/same.png", "ARTIFACTS/SAME.PNG."),
+            ("artifacts/same.png", r"artifacts\SAME.png "),
+        )
+        for index, (first, second) in enumerate(alias_pairs):
+            with self.subTest(first=first, second=second):
+                output = Path(self.temp.name) / f"dup-{index}"
+                runner = FakeRunner()
+                commands = [
+                    (
+                        "capture-one",
+                        ["capture", "screenshot", "--format", "json", "--out", first],
+                    ),
+                    (
+                        "capture-two",
+                        ["capture", "screenshot", "--format", "json", "--out", second],
+                    ),
+                ]
+                with self.assertRaises(collector.CollectorError):
+                    self.run_collect(runner, commands=commands, output=output)
+                self.assertEqual(runner.calls, [])
+                self.assertFalse(output.exists())
+
+    def test_capture_screenshot_trailing_dot_and_space_are_canonicalized_in_argv(self):
+        for index, (supplied, expected_rel) in enumerate(
+            (
+                ("custom/shot.png ", "custom/shot.png"),
+                ("custom/shot. ", "custom/shot.png"),
+            )
+        ):
+            with self.subTest(supplied=supplied):
+                output = Path(self.temp.name) / f"canon-{index}"
+                captured = {}
+
+                def capture_response(argv, captured=captured):
+                    out = argv[argv.index("--out") + 1]
+                    captured["out"] = out
+                    Path(out).write_bytes(make_png(pattern=True))
+                    return make_proc(
+                        json.dumps({"tool_status": "SUCCESS", "data": {"captured": True}})
+                    )
+
+                runner = FakeRunner(
+                    {
+                        "device:info": make_proc(device_info_json()),
+                        "capture:screenshot": capture_response,
+                    }
+                )
+                commands = [
+                    ("device-info", ["device", "info", "--format", "json"]),
+                    (
+                        "capture-screenshot",
+                        ["capture", "screenshot", "--format", "json", "--out", supplied],
+                    ),
+                ]
+                receipt, code = self.run_collect(runner, commands=commands, output=output)
+                self.assertEqual(code, 0)
+                self.assertFalse(captured["out"].endswith((" ", ".")))
+                self.assertEqual(
+                    receipt["commands"][1]["screenshot_path"], expected_rel
+                )
+                shot_artifacts = [
+                    item for item in receipt["artifacts"] if item["kind"] == "screenshot"
+                ]
+                self.assertEqual(len(shot_artifacts), 1)
+                self.assertEqual(shot_artifacts[0]["path"], expected_rel)
+                self.assertEqual(
+                    shot_artifacts[0]["sha256"],
+                    collector.sha256_bytes((output / expected_rel).read_bytes()),
+                )
+
+    def test_reserved_command_names_are_sanitized_in_derived_raw_paths(self):
+        runner = FakeRunner(
+            {
+                "device:list": make_proc(
+                    json.dumps(
+                        {"data": {"devices": [{"id": "PICO123456", "state": "device"}]}}
+                    )
+                ),
+                "device:info": make_proc(device_info_json()),
+            }
+        )
         commands = [
-            (
-                "capture-one",
-                ["capture", "screenshot", "--format", "json", "--out", "artifacts/same.png"],
-            ),
-            (
-                "capture-two",
-                ["capture", "screenshot", "--format", "json", "--out", "artifacts/./same.png"],
-            ),
+            ("CON", ["device", "list", "--format", "json"]),
+            ("nul", ["device", "info", "--format", "json"]),
+            ("COM1.", ["device", "list", "--format", "json"]),
+            ("LPT9 ", ["device", "list", "--format", "json"]),
         ]
-        with self.assertRaises(collector.CollectorError):
-            self.run_collect(FakeRunner(), commands=commands)
-        self.assertFalse(self.output.exists())
+        receipt, code = self.run_collect(runner, commands=commands)
+        self.assertEqual(code, 0)
+        names = [item["name"] for item in receipt["commands"]]
+        self.assertEqual(names, ["cmd-con", "cmd-nul", "cmd-com1", "cmd-lpt9"])
+        for item in receipt["commands"]:
+            self.assertTrue((self.output / item["stdout_path"]).is_file())
+            self.assertTrue((self.output / item["stderr_path"]).is_file())
 
     def test_receipt_hardlink_is_refused_without_modifying_victim(self):
         victim = Path(self.temp.name) / "victim.txt"
         victim.write_text("untouched victim\n", encoding="utf-8")
         self.output.mkdir(parents=True)
-        try:
-            os.link(victim, self.output / "receipt.json")
-        except OSError as error:
-            self.skipTest(f"hard links unavailable: {error}")
+        os.link(victim, self.output / "receipt.json")
         runner = FakeRunner(
             {
                 "device:list": make_proc(
@@ -771,51 +987,116 @@ class CollectorTests(unittest.TestCase):
         victim.write_text("untouched artifact victim\n", encoding="utf-8")
         raw = self.output / "raw"
         raw.mkdir(parents=True)
-        try:
-            os.link(victim, raw / "device-list.stdout")
-        except OSError as error:
-            self.skipTest(f"hard links unavailable: {error}")
+        os.link(victim, raw / "device-list.stdout")
         runner = FakeRunner()
         with self.assertRaises(collector.CollectorError):
             self.run_collect(runner)
         self.assertEqual(victim.read_text(encoding="utf-8"), "untouched artifact victim\n")
         self.assertEqual(runner.calls, [])
 
-    def test_receipt_symlink_is_refused_if_supported(self):
+    def test_receipt_symlink_and_reparse_are_refused(self):
         victim = Path(self.temp.name) / "victim-symlink.txt"
         victim.write_text("untouched symlink victim\n", encoding="utf-8")
         self.output.mkdir(parents=True)
         link = self.output / "receipt.json"
-        try:
-            link.symlink_to(victim)
-        except (OSError, NotImplementedError) as error:
-            self.skipTest(f"symlinks unavailable: {error}")
-        with self.assertRaises(collector.CollectorError):
-            self.run_collect(FakeRunner())
-        self.assertEqual(victim.read_text(encoding="utf-8"), "untouched symlink victim\n")
-        self.assertTrue(link.is_symlink())
+        link.write_text("placeholder\n", encoding="utf-8")
+        real_lstat = os.lstat
+        fake_stats = (
+            ("symlink", SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_nlink=1, st_file_attributes=0)),
+            ("reparse", SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_nlink=1, st_file_attributes=0x0400)),
+        )
+        for label, fake_info in fake_stats:
+            with self.subTest(kind=label):
+                runner = FakeRunner()
 
-    def test_linked_output_subdirectory_is_refused_if_supported(self):
+                def fake_lstat(path, fake_info=fake_info):
+                    if Path(path) == link:
+                        return fake_info
+                    return real_lstat(path)
+
+                with mock.patch.object(
+                    collector.stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400, create=True
+                ), mock.patch.object(collector.os, "lstat", side_effect=fake_lstat):
+                    with self.assertRaises(collector.CollectorError):
+                        self.run_collect(runner)
+                self.assertEqual(runner.calls, [])
+                self.assertEqual(victim.read_text(encoding="utf-8"), "untouched symlink victim\n")
+
+    def test_linked_output_subdirectory_is_refused(self):
         other_repo = Path(self.temp.name) / "other-repo"
         other_repo.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=other_repo, check=True)
-        link = self.output / "linked"
+        linked = self.output / "linked"
+        linked.mkdir(parents=True)
+        real_lstat = os.lstat
+        fake_stats = (
+            ("symlink", SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_nlink=1, st_file_attributes=0)),
+            ("reparse", SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_nlink=1, st_file_attributes=0x0400)),
+        )
+        for label, fake_info in fake_stats:
+            with self.subTest(kind=label):
+                runner = FakeRunner()
+
+                def fake_lstat(path, fake_info=fake_info):
+                    if Path(path) == linked:
+                        return fake_info
+                    return real_lstat(path)
+
+                with mock.patch.object(
+                    collector.stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400, create=True
+                ), mock.patch.object(collector.os, "lstat", side_effect=fake_lstat):
+                    with self.assertRaises(collector.CollectorError):
+                        self.run_collect(
+                            runner,
+                            commands=[
+                                (
+                                    "capture-screenshot",
+                                    ["capture", "screenshot", "--format", "json", "--out", "linked/shot.png"],
+                                )
+                            ],
+                        )
+                self.assertEqual(runner.calls, [])
+                self.assertFalse((other_repo / "shot.png").exists())
+
+        if os.name == "nt":
+            import _winapi
+
+            junction_output = Path(self.temp.name) / "junction-evidence"
+            junction_output.mkdir(parents=True)
+            junction = junction_output / "linked"
+            _winapi.CreateJunction(str(other_repo), str(junction))
+            runner = FakeRunner()
+            with self.assertRaises(collector.CollectorError):
+                self.run_collect(
+                    runner,
+                    commands=[
+                        (
+                            "capture-screenshot",
+                            ["capture", "screenshot", "--format", "json", "--out", "linked/shot.png"],
+                        )
+                    ],
+                    output=junction_output,
+                )
+            self.assertEqual(runner.calls, [])
+            self.assertFalse((other_repo / "shot.png").exists())
+
+    def test_output_target_guards_reject_links_hardlinks_and_nonregular_files(self):
         self.output.mkdir(parents=True)
-        try:
-            link.symlink_to(other_repo, target_is_directory=True)
-        except (OSError, NotImplementedError) as error:
-            self.skipTest(f"symlinks unavailable: {error}")
-        with self.assertRaises(collector.CollectorError):
-            self.run_collect(
-                FakeRunner(),
-                commands=[
-                    (
-                        "capture-screenshot",
-                        ["capture", "screenshot", "--format", "json", "--out", "linked/shot.png"],
-                    )
-                ],
-            )
-        self.assertFalse((other_repo / "shot.png").exists())
+        target = self.output / "receipt.json"
+        target.write_text("x", encoding="utf-8")
+        cases = (
+            ("symlink", SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_nlink=1, st_file_attributes=0)),
+            ("reparse", SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_nlink=1, st_file_attributes=0x0400)),
+            ("hardlink", SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_nlink=2, st_file_attributes=0)),
+            ("directory", SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_nlink=1, st_file_attributes=0)),
+        )
+        for label, fake_info in cases:
+            with self.subTest(kind=label):
+                with mock.patch.object(
+                    collector.stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400, create=True
+                ), mock.patch.object(collector.os, "lstat", return_value=fake_info):
+                    with self.assertRaises(collector.CollectorError):
+                        collector._assert_safe_writable_target(target)
 
     def test_capture_screenshot_explicit_relative_out_is_normalized_inside(self):
         captured = {}

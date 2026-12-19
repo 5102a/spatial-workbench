@@ -1495,6 +1495,65 @@ class ReceiptCheckerTest(unittest.TestCase):
                 )
                 self.assertEqual(errors, [])
 
+    def test_round6_sensitive_key_variants_and_padded_tokens_are_rejected(self):
+        for key in (
+            "ud_id", "u_did", "UdId", "udId", "udID", "uDid", "UDiD",
+            "p_uk", "pUk", "pu_k", "s_n", "S_N", "sN",
+        ):
+            with self.subTest(sensitive_key=key):
+                data = sample_receipt()
+                data["requirement"][key] = "redacted-value"
+                errors = checker.validate_receipt(data)
+                self.assertTrue(
+                    any("sensitive field name" in error for error in errors), errors
+                )
+        data = sample_receipt()
+        data["requirement"]["ud_id"] = "a1b2c3d4e5f60718"
+        errors = checker.validate_receipt(data)
+        self.assertTrue(
+            any("sensitive field name" in error for error in errors), errors
+        )
+        for key, value in (
+            ("udidHash", "c" * 64),
+            ("pukReference", "docs/puk.md"),
+            ("snmp_enabled", "enabled"),
+            ("snapshot", "baseline"),
+            ("pudding", "dessert"),
+        ):
+            with self.subTest(allowed_key=key):
+                data = sample_receipt()
+                data["requirement"][key] = value
+                self.assertEqual(checker.validate_receipt(data), [])
+        for value in (
+            "eyJhbGciOiJIUzI1NiJ9==.eyJzdWIiOiIxIn0==.abc123==",
+            "A" * 16 + "==." + "B" * 16 + "==." + "C" * 16 + "==",
+        ):
+            with self.subTest(padded_token=value[:24]):
+                data = sample_receipt()
+                data["requirement"]["title"] = value
+                errors = checker.validate_receipt(data)
+                self.assertTrue(
+                    any("plaintext credentials or sensitive data" in error for error in errors),
+                    errors,
+                )
+        with tempfile.TemporaryDirectory() as directory:
+            bad = sample_receipt()
+            bad["requirement"]["ud_id"] = "a1b2c3d4e5f60718"
+            bad_path = write_receipt(directory, bad)
+            status, stdout, stderr = run_cli_subprocess([str(bad_path), "--json"])
+            self.assertEqual(stderr, "")
+            self.assertEqual(status, 1, stdout)
+            self.assertTrue(
+                any("sensitive field name" in error for error in json.loads(stdout)["errors"])
+            )
+            good = sample_receipt()
+            good["requirement"]["snmp_enabled"] = "enabled"
+            good_path = write_receipt(directory, good)
+            status, stdout, stderr = run_cli_subprocess([str(good_path), "--json"])
+            self.assertEqual(stderr, "")
+            self.assertEqual(status, 0, stdout)
+            self.assertEqual(json.loads(stdout), {"valid": True, "errors": []})
+
 
 if __name__ == "__main__":
     unittest.main()

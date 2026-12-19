@@ -123,9 +123,13 @@ SENSITIVE_FIELD_FRAGMENTS = (
     "accesscode", "authcode", "mfacode",
     "wifimac", "btmac", "ethmac", "clientip", "hostip", "publicip", "privateip",
     "hwaddr", "bssid", "wpapsk", "devicepw", "hmackey", "sessionid", "androidid",
-    "passw0rd", "bearer", "jwt",
+    "udid", "puk", "passw0rd", "bearer", "jwt",
     "imsi", "oaid", "vaid", "aaid", "ssid", "geo", "latitude", "longitude",
 )
+# Two-letter identifiers would match unrelated words as substrings ("sn" inside
+# "snmp_enabled" or "snapshot"), so these match only the whole compacted key
+# after case/separator folding (e.g. "sn", "s_n", "sN" all fold to "sn").
+SENSITIVE_COMPACT_KEYS = {"sn"}
 # A field that records a derived/descriptive form (digest, count, scheme, ...)
 # of an identifier instead of the raw value stays auditable under the runbook's
 # redaction rule. Only these identifier stems with a derived suffix are exempt;
@@ -419,11 +423,11 @@ OPENAI_KEY = re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b")
 AWS_KEY = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
 SLACK_TOKEN = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")
 JWT = re.compile(
-    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}(?![A-Za-z0-9_-])"
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_=-]{2,}\.[A-Za-z0-9_=-]{2,}\.[A-Za-z0-9_=-]{2,}(?![A-Za-z0-9_-])"
 )
 # A bare three-segment token without an eyJ header cannot be proven safe.
 OPAQUE_TOKEN = re.compile(
-    r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_.-])"
+    r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_=-]{16,}\.[A-Za-z0-9_=-]{16,}\.[A-Za-z0-9_=-]{16,}(?![A-Za-z0-9_.-])"
 )
 AUTH_HEADER = re.compile(
     r"(?i)\b(?:authorization|proxy-authorization|cookie|set-cookie)\s*:\s*\S+"
@@ -696,6 +700,8 @@ def is_sensitive_key(normalized):
     if any(phrase in variant for variant in variants for phrase in SENSITIVE_KEY_PHRASES):
         return True
     compact_variants = {variant.replace("_", "") for variant in variants}
+    if any(compact in SENSITIVE_COMPACT_KEYS for compact in compact_variants):
+        return True
     if any(
         fragment in variant
         for variant in compact_variants

@@ -22,6 +22,30 @@ SIGNATURE_ALGORITHMS = {
     "ed25519", "ed25519-sha256", "ecdsa", "ecdsa-sha256",
     "rsa", "rsa-sha256", "sigstore", "cosign", "gpg",
 }
+ED25519_ALGORITHMS = {"ed25519", "ed25519-sha256"}
+ED25519_Q = 2**255 - 19
+ED25519_L = 2**252 + 27742317777372353535851937790883648493
+ED25519_D = (-121665 * pow(121666, ED25519_Q - 2, ED25519_Q)) % ED25519_Q
+ED25519_I = pow(2, (ED25519_Q - 1) // 4, ED25519_Q)
+ED25519_IDENTITY = (0, 1)
+ED25519_BASE = (
+    15112221349535400772501151409588531511454012693041857206046113283949847762202,
+    46316835694926478169428394003475163141307993866256225615783033603165251855960,
+)
+ED25519_SIGNING_FIELDS = (
+    "reviewer",
+    "role",
+    "reviewed_head_sha",
+    "reviewed_base_sha",
+    "reviewed_tree_sha",
+    "decision",
+    "complete",
+    "report_path",
+    "report_sha256",
+    "public_key",
+    "public_key_fingerprint",
+    "signed_at",
+)
 MAX_JSON_DEPTH = 64
 WINDOWS_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
@@ -50,6 +74,14 @@ SENSITIVE_KEY_SEGMENTS = {
     "secret", "serial", "imei", "meid", "credential", "credentials", "email",
     "phone", "apikey",
 }
+SENSITIVE_KEY_PHRASES = (
+    "private_key", "api_key", "access_key", "secret_key", "signing_key",
+    "encryption_key", "client_secret", "auth_header", "authorization_header",
+)
+SENSITIVE_FIELD_FRAGMENTS = (
+    "token", "password", "passwd", "secret", "apikey", "privatekey",
+    "authorization", "credential", "cookie", "serial", "imei", "meid",
+)
 FORBIDDEN_MARKER_KEYS = {
     "manual", "manual_pass", "manual_passed", "manual_pass_marker", "hand_filled",
     "handwritten", "fabricated", "forged", "fake", "fake_pass", "mock_pass",
@@ -96,6 +128,28 @@ SUPPRESSION_FLAGS = (
     "--ignore-failures",
     "--xfail",
 )
+COMMAND_WRAPPERS = {
+    "env", "xargs", "command", "exec", "nohup", "time", "setsid",
+    "timeout", "nice", "stdbuf", "sudo", "doas", "busybox", "wine", "wine64",
+}
+GRADLE_EXECUTABLES = {"gradle", "gradlew"}
+PYTEST_EXECUTABLES = {"pytest", "py.test"}
+PYTHON_EXECUTABLES = {"python", "python3", "py"}
+ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+PYTEST_FILTER_FLAGS = {
+    "-k", "-m", "--ignore", "--ignore-glob", "--deselect", "--lf",
+    "--last-failed", "--ff", "--failed-first", "--sw", "--stepwise",
+    "--xfail", "--runxfail", "--suppress-no-test-exit-code",
+    "--collect-only", "--co",
+}
+PYTEST_FILTER_PREFIXES = (
+    "--ignore=", "--ignore-glob=", "--deselect=", "-k", "-m",
+)
+GRADLE_FILTER_FLAGS = {"-x", "--exclude-task", "--tests"}
+SHELL_COMMAND_FLAGS = {
+    "sh", "bash", "zsh", "dash", "ksh", "fish",
+    "powershell", "pwsh", "cmd",
+}
 POSIX_COMMAND_FLAG = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
 MANUAL_MARKER = re.compile(
     r"(?i)(?<![a-z0-9])(?:manual[-_ ]?pass(?:ed)?|hand[-_ ]?filled|handwritten|"
@@ -115,8 +169,8 @@ AUTH_HEADER = re.compile(
 )
 BEARER = re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}")
 ASSIGNMENT = re.compile(
-    r"(?i)(?<![a-z0-9])(?:[a-z0-9_-]*(?:password|passwd|pwd|token|secret|cookie)"
-    r"|api[_-]?key|authorization)\s*[:=]\s*[\"']?[^\s\"',;&]{4,}"
+    r"(?i)(?<![a-z0-9])(?:[a-z0-9_-]*(?:passwords?|passwd|pwd|tokens?|secrets?|cookies?)"
+    r"|api[_-]?keys?|authorization|credentials?)\s*[:=]\s*[\"']?[^\s\"',;&]{4,}"
 )
 URL_CREDENTIALS = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@")
 PERSONAL_PATH = re.compile(
@@ -261,6 +315,9 @@ def validate_sha(container, key, path, errors, length=40):
             f"expected {length} lowercase hexadecimal characters",
         )
         return None
+    if set(value) == {"0"}:
+        add_error(errors, field, "placeholder all-zero SHA is not allowed")
+        return None
     return value
 
 
@@ -345,11 +402,29 @@ def normalize_key(key):
 
 
 def is_sensitive_key(normalized):
-    if normalized in SENSITIVE_KEY_EXACT:
+    variants = {normalized}
+    if normalized.endswith("s"):
+        variants.add(normalized[:-1])
+    if normalized.endswith("es"):
+        variants.add(normalized[:-2])
+    if any(variant in SENSITIVE_KEY_EXACT for variant in variants):
         return True
-    if "private_key" in normalized:
+    if any(phrase in variant for variant in variants for phrase in SENSITIVE_KEY_PHRASES):
         return True
-    return any(part in SENSITIVE_KEY_SEGMENTS for part in normalized.split("_"))
+    if any(fragment in variant for variant in variants for fragment in SENSITIVE_FIELD_FRAGMENTS):
+        return True
+    for variant in variants:
+        for part in variant.split("_"):
+            if part in SENSITIVE_KEY_SEGMENTS:
+                return True
+            candidates = {part}
+            if part.endswith("s"):
+                candidates.add(part[:-1])
+            if part.endswith("es"):
+                candidates.add(part[:-2])
+            if any(candidate in SENSITIVE_KEY_SEGMENTS for candidate in candidates):
+                return True
+    return False
 
 
 def is_forbidden_marker_key(normalized):
@@ -441,6 +516,52 @@ def scan_sensitive_and_markers(value, path, errors):
             check_string_value(current, field_path(current_path), errors)
 
 
+def has_surrogate(value):
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if any(0xD800 <= ord(char) <= 0xDFFF for char in current):
+                return True
+        elif isinstance(current, dict):
+            for key, child in current.items():
+                if has_surrogate(key):
+                    return True
+                stack.append(child)
+        elif isinstance(current, list):
+            stack.extend(current)
+    return False
+
+
+def validate_optional_size(command, key, path, errors):
+    if key not in command:
+        return None
+    value = command[key]
+    if not is_integer(value) or value < 0:
+        add_error(errors, f"{path}.{key}", "expected a non-negative integer")
+        return None
+    return value
+
+
+def validate_optional_sizes_input(data):
+    """Reject malformed optional evidence-size fields as input errors."""
+    if not isinstance(data, dict):
+        return None
+    commands = data.get("commands")
+    if not isinstance(commands, list):
+        return None
+    for index, command in enumerate(commands):
+        if not isinstance(command, dict):
+            continue
+        for key in ("raw_log_size_bytes", "stdout_size_bytes", "stderr_size_bytes"):
+            if key not in command:
+                continue
+            value = command[key]
+            if not is_integer(value) or value < 0:
+                return f"commands[{index}].{key} must be a non-negative integer"
+    return None
+
+
 def validate_requirement(data, errors):
     requirement = require_object(data, "requirement", "$", errors)
     if requirement is None:
@@ -520,6 +641,222 @@ def validate_environment(data, errors):
                 add_error(errors, field, "expected a non-negative API level")
 
 
+def executable_name(value):
+    if not is_nonempty_string(value):
+        return ""
+    executable = value.strip().replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat", ".com"):
+        if executable.endswith(suffix):
+            executable = executable[: -len(suffix)]
+            break
+    return executable
+
+
+def expand_wrapped_command(argv):
+    """Return (executable, effective_argv, skipped) after unwrapping common launchers."""
+    items = [item.strip() if isinstance(item, str) else item for item in argv]
+    skipped = set()
+    for _ in range(16):
+        while items and isinstance(items[0], str) and ENV_ASSIGNMENT.match(items[0]):
+            skipped.add(items.pop(0))
+        if not items:
+            return "", [], skipped
+        executable = executable_name(items[0])
+        if executable == "env":
+            skipped.add(items.pop(0))
+            while items:
+                candidate = items[0]
+                if not isinstance(candidate, str):
+                    break
+                lowered = candidate.strip().lower()
+                if lowered in {"-i", "--ignore-environment", "-0", "--null"}:
+                    skipped.add(items.pop(0))
+                    continue
+                if lowered in {"-u", "--unset"}:
+                    skipped.add(items.pop(0))
+                    if items:
+                        skipped.add(items.pop(0))
+                    continue
+                if lowered.startswith("--unset=") or lowered.startswith("-u"):
+                    skipped.add(items.pop(0))
+                    continue
+                if lowered in {"-s", "--split-string"} or lowered.startswith("--split-string="):
+                    skipped.add(items.pop(0))
+                    return "env", ["--split-string"] + items, skipped
+                if lowered.startswith("-s") and not lowered.startswith("--"):
+                    skipped.add(items.pop(0))
+                    return "env", ["--split-string"] + items, skipped
+                if lowered in {"-c", "--chdir", "-a", "--argv0"}:
+                    skipped.add(items.pop(0))
+                    if items:
+                        skipped.add(items.pop(0))
+                    continue
+                if lowered == "--":
+                    skipped.add(items.pop(0))
+                    continue
+                if lowered.startswith(("--chdir=", "--argv0=")) or (
+                    lowered.startswith("-") and len(lowered) > 2 and not lowered.startswith("--")
+                ):
+                    skipped.add(items.pop(0))
+                    continue
+                if ENV_ASSIGNMENT.match(candidate):
+                    skipped.add(items.pop(0))
+                    continue
+                break
+            continue
+        if executable == "xargs":
+            skipped.add(items.pop(0))
+            while items:
+                candidate = items[0]
+                if not isinstance(candidate, str):
+                    break
+                lowered = candidate.strip().lower()
+                if lowered in {
+                    "-0", "--null", "-r", "--no-run-if-empty", "-t", "--verbose",
+                    "-p", "--interactive", "-x", "--exit",
+                }:
+                    skipped.add(items.pop(0))
+                    continue
+                if lowered == "--":
+                    skipped.add(items.pop(0))
+                    continue
+                if lowered in {"-n", "--max-args", "-l", "--max-lines", "-p", "-a", "-d", "-e", "-i", "-s"}:
+                    skipped.add(items.pop(0))
+                    if items:
+                        skipped.add(items.pop(0))
+                    continue
+                if lowered.startswith("-"):
+                    skipped.add(items.pop(0))
+                    continue
+                break
+            continue
+        if executable == "command":
+            skipped.add(items.pop(0))
+            while items and isinstance(items[0], str) and items[0].strip().lower() in {"-p", "--"}:
+                skipped.add(items.pop(0))
+            continue
+        if executable in {"exec", "nohup", "time", "setsid"}:
+            skipped.add(items.pop(0))
+            while items and isinstance(items[0], str) and items[0].strip().lower().startswith("-"):
+                skipped.add(items.pop(0))
+            continue
+        if executable == "timeout":
+            skipped.add(items.pop(0))
+            while items and isinstance(items[0], str):
+                option = items[0].strip().lower()
+                if not option.startswith("-") or option == "--":
+                    break
+                skipped.add(items.pop(0))
+                if option in {"-k", "--kill-after", "-s", "--signal"} and items:
+                    skipped.add(items.pop(0))
+            if items:
+                skipped.add(items.pop(0))  # duration
+            continue
+        if executable == "nice":
+            skipped.add(items.pop(0))
+            while items and isinstance(items[0], str) and items[0].strip().lower().startswith("-"):
+                option = items.pop(0)
+                skipped.add(option)
+                if option.strip().lower() in {"-n", "--adjustment"} and items:
+                    skipped.add(items.pop(0))
+            continue
+        if executable in {"sudo", "doas"}:
+            skipped.add(items.pop(0))
+            while items and isinstance(items[0], str) and items[0].strip().lower().startswith("-"):
+                option = items.pop(0)
+                skipped.add(option)
+                if option.strip().lower() in {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U"} and items:
+                    skipped.add(items.pop(0))
+            continue
+        if executable in {"stdbuf", "busybox", "wine", "wine64"}:
+            skipped.add(items.pop(0))
+            while items and isinstance(items[0], str) and items[0].strip().lower().startswith("-"):
+                skipped.add(items.pop(0))
+            continue
+        return executable, items, skipped
+    return executable_name(items[0]) if items else "", items, skipped
+
+
+def shell_string_risk(executable, args):
+    if executable not in SHELLS:
+        return False
+    if executable in POSIX_SHELLS:
+        for index, item in enumerate(args):
+            if not isinstance(item, str):
+                continue
+            lowered = item.strip().lower()
+            if POSIX_COMMAND_FLAG.fullmatch(lowered):
+                # An explicit command string after -c is what makes a shell a launcher.
+                if index + 1 < len(args) and isinstance(args[index + 1], str):
+                    return True
+                return True
+    elif executable in POWERSHELL_SHELLS:
+        for item in args:
+            if not isinstance(item, str):
+                continue
+            lowered = item.strip().lower()
+            if lowered in POWERSHELL_COMMAND_FLAGS or lowered.startswith(
+                ("-command", "-encodedcommand", "-enc")
+            ):
+                return True
+    elif executable == "cmd":
+        for item in args:
+            if isinstance(item, str) and item.strip().lower() in {"/c", "/k"}:
+                return True
+    return False
+
+
+def pytest_invocation(args):
+    if not args or not isinstance(args[0], str):
+        return False, []
+    if executable_name(args[0]) in PYTEST_EXECUTABLES:
+        return True, args[1:]
+    executable = executable_name(args[0])
+    if executable in PYTHON_EXECUTABLES:
+        index = 1
+        while index < len(args) and isinstance(args[index], str):
+            lowered = args[index].strip().lower()
+            if lowered == "-m":
+                if index + 1 < len(args) and executable_name(args[index + 1]) in PYTEST_EXECUTABLES:
+                    return True, args[index + 2:]
+                return False, []
+            if lowered in {"-c", "-I", "-S"}:
+                break
+            if lowered.startswith("-"):
+                index += 1
+                continue
+            break
+    return False, []
+
+
+def command_suppression_errors(executable, args, field, errors):
+    if executable in GRADLE_EXECUTABLES:
+        for index, item in enumerate(args):
+            if not isinstance(item, str):
+                continue
+            lowered = item.strip().lower()
+            if lowered == "-x":
+                errors.append(f"{field}[{index}]: Gradle task exclusion is not allowed")
+            elif lowered == "--exclude-task":
+                errors.append(f"{field}[{index}]: Gradle task exclusion is not allowed")
+            elif lowered.startswith("--exclude-task="):
+                errors.append(f"{field}[{index}]: Gradle task exclusion is not allowed")
+            elif lowered == "--tests" or lowered.startswith("--tests="):
+                errors.append(f"{field}[{index}]: Gradle test filtering is not allowed")
+    is_pytest, pytest_args = pytest_invocation(args)
+    if executable in PYTEST_EXECUTABLES:
+        is_pytest, pytest_args = True, args[1:]
+    if is_pytest:
+        for index, item in enumerate(pytest_args):
+            if not isinstance(item, str):
+                continue
+            lowered = item.strip().lower()
+            if lowered in PYTEST_FILTER_FLAGS or any(
+                lowered.startswith(prefix) for prefix in PYTEST_FILTER_PREFIXES
+            ):
+                errors.append(f"{field}: pytest test filtering or suppression is not allowed")
+
+
 def validate_argv(argv, field, errors):
     if not isinstance(argv, list):
         add_error(errors, field, "expected an array of command arguments")
@@ -530,39 +867,19 @@ def validate_argv(argv, field, errors):
     for index, item in enumerate(argv):
         if not is_nonempty_string(item):
             add_error(errors, f"{field}[{index}]", "expected a non-empty string argument")
-    if is_nonempty_string(argv[0]):
-        executable = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
-        if executable.endswith(".exe"):
-            executable = executable[:-4]
-        if executable in SHELLS:
-            for item in argv[1:]:
-                if not isinstance(item, str):
-                    continue
-                lowered = item.strip().lower()
-                is_shell_flag = False
-                if executable in POSIX_SHELLS:
-                    is_shell_flag = bool(POSIX_COMMAND_FLAG.fullmatch(lowered))
-                elif executable in POWERSHELL_SHELLS:
-                    is_shell_flag = lowered in POWERSHELL_COMMAND_FLAGS or lowered.startswith(
-                        ("-command", "-encodedcommand", "-enc")
-                    )
-                elif executable == "cmd":
-                    is_shell_flag = lowered in {"/c", "/k"}
-                if is_shell_flag:
-                    add_error(errors, field, "shell string concatenation is not allowed; pass argv directly")
-                    break
-        for index, item in enumerate(argv):
-            if isinstance(item, str) and item.strip().lower() in SUPPRESSION_FLAGS:
-                add_error(errors, f"{field}[{index}]", "contains a test suppression marker")
+    if any(not isinstance(item, str) for item in argv):
+        return
+    executable, effective_argv, skipped = expand_wrapped_command(argv)
+    if executable and shell_string_risk(executable, effective_argv[1:]):
+        add_error(errors, field, "shell string concatenation is not allowed; pass argv directly")
+    if executable == "env" and effective_argv:
+        # A failed split-string expansion leaves the remaining payload as env arguments.
+        add_error(errors, field, "env split-string execution is not allowed")
     for index, item in enumerate(argv):
-        if isinstance(item, str) and (
-            "||" in item
-            or "@test(" in item.lower()
-            or "@ignore" in item.lower()
-            or "@disabled" in item.lower()
-            or "pytest.mark" in item.lower()
-        ):
-            check_string_value(item, f"{field}[{index}]", errors)
+        if item.strip().lower() in SUPPRESSION_FLAGS:
+            add_error(errors, f"{field}[{index}]", "contains a test suppression marker")
+        check_string_value(item, f"{field}[{index}]", errors)
+    command_suppression_errors(executable, effective_argv, field, errors)
 
 
 def validate_command(command, index, errors):
@@ -585,6 +902,8 @@ def validate_command(command, index, errors):
         add_error(errors, f"{path}.finished_at", "must not precede started_at")
     for key in ("stdout_sha256", "stderr_sha256"):
         validate_sha(command, key, path, errors, length=64)
+    for key in ("raw_log_size_bytes", "stdout_size_bytes", "stderr_size_bytes"):
+        validate_optional_size(command, key, path, errors)
     if "raw_log_path" in command:
         validate_relative_path(command.get("raw_log_path"), f"{path}.raw_log_path", errors)
     result = validate_enum(command, "result", path, errors, ALLOWED_RESULTS)
@@ -791,11 +1110,11 @@ def validate_device_run(run, index, errors):
             add_error(errors, f"{path}.evidence_hashes", "must be a non-empty array of SHA-256 hashes")
         else:
             for item_index, item in enumerate(hashes):
-                if not isinstance(item, str) or not SHA256.fullmatch(item):
+                if not isinstance(item, str) or not SHA256.fullmatch(item) or set(item) == {"0"}:
                     add_error(
                         errors,
                         f"{path}.evidence_hashes[{item_index}]",
-                        "expected 64 lowercase hexadecimal characters",
+                        "expected a non-placeholder SHA-256 hash",
                     )
     if isinstance(paths, list) and isinstance(hashes, list) and len(paths) != len(hashes):
         add_error(errors, f"{path}.evidence_hashes", "must align one-to-one with evidence_paths")
@@ -920,6 +1239,116 @@ def is_degenerate_bytes(data):
     return len(set(data)) <= 1
 
 
+def ed25519_recover_x(y):
+    yy = (y * y) % ED25519_Q
+    numerator = (yy - 1) % ED25519_Q
+    denominator = (ED25519_D * yy + 1) % ED25519_Q
+    if denominator == 0:
+        return None
+    xx = (numerator * pow(denominator, ED25519_Q - 2, ED25519_Q)) % ED25519_Q
+    x = pow(xx, (ED25519_Q + 3) // 8, ED25519_Q)
+    if (x * x - xx) % ED25519_Q != 0:
+        x = (x * ED25519_I) % ED25519_Q
+    if (x * x - xx) % ED25519_Q != 0:
+        return None
+    return x
+
+
+def ed25519_decode_point(encoded):
+    if not isinstance(encoded, (bytes, bytearray)) or len(encoded) != 32:
+        return None
+    raw = bytes(encoded)
+    y = int.from_bytes(raw, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    if y >= ED25519_Q:
+        return None
+    x = ed25519_recover_x(y)
+    if x is None:
+        return None
+    if x == 0 and sign:
+        return None
+    if (x & 1) != sign:
+        x = ED25519_Q - x
+    return (x, y)
+
+
+def ed25519_add_points(left, right):
+    if left is None or right is None:
+        return None
+    x1, y1 = left
+    x2, y2 = right
+    product = (ED25519_D * x1 * x2 * y1 * y2) % ED25519_Q
+    denominator1 = (1 + product) % ED25519_Q
+    denominator2 = (1 - product) % ED25519_Q
+    if denominator1 == 0 or denominator2 == 0:
+        return None
+    inverse1 = pow(denominator1, ED25519_Q - 2, ED25519_Q)
+    inverse2 = pow(denominator2, ED25519_Q - 2, ED25519_Q)
+    x3 = ((x1 * y2 + x2 * y1) * inverse1) % ED25519_Q
+    y3 = ((y1 * y2 + x1 * x2) * inverse2) % ED25519_Q
+    return (x3, y3)
+
+
+def ed25519_multiply(point, scalar):
+    result = ED25519_IDENTITY
+    addend = point
+    while scalar:
+        if scalar & 1:
+            result = ed25519_add_points(result, addend)
+            if result is None:
+                return None
+        addend = ed25519_add_points(addend, addend)
+        if addend is None and scalar > 1:
+            return None
+        scalar >>= 1
+    return result
+
+
+def ed25519_verify(public_key, message, signature):
+    if (
+        not isinstance(public_key, (bytes, bytearray))
+        or len(public_key) != 32
+        or not isinstance(signature, (bytes, bytearray))
+        or len(signature) != 64
+    ):
+        return False
+    public_point = ed25519_decode_point(public_key)
+    if public_point is None or public_point == ED25519_IDENTITY:
+        return False
+    if ed25519_multiply(public_point, ED25519_L) != ED25519_IDENTITY:
+        return False
+    signature_bytes = bytes(signature)
+    r_point = ed25519_decode_point(signature_bytes[:32])
+    if r_point is None or r_point == ED25519_IDENTITY:
+        return False
+    if ed25519_multiply(r_point, ED25519_L) != ED25519_IDENTITY:
+        return False
+    scalar = int.from_bytes(signature_bytes[32:], "little")
+    if scalar >= ED25519_L:
+        return False
+    challenge = int.from_bytes(
+        hashlib.sha512(signature_bytes[:32] + bytes(public_key) + message).digest(),
+        "little",
+    ) % ED25519_L
+    left = ed25519_multiply(ED25519_BASE, scalar)
+    right = ed25519_add_points(r_point, ed25519_multiply(public_point, challenge))
+    return left is not None and right is not None and left == right
+
+
+def review_signing_payload(review):
+    payload = {key: review.get(key) for key in ED25519_SIGNING_FIELDS}
+    return (
+        b"kr31-independent-review-v1\n"
+        + json.dumps(
+            payload,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+
+
 def validate_fingerprint_value(value, field, errors):
     if not is_nonempty_string(value) or not re.fullmatch(r"sha256:[0-9a-f]{64}", value.strip()):
         add_error(errors, field, "expected sha256:<64 lowercase hex characters>")
@@ -934,6 +1363,7 @@ def validate_fingerprint_value(value, field, errors):
 def validate_public_key(container, path, errors):
     key_field = f"{path}.public_key"
     if "public_key" not in container:
+        add_error(errors, key_field, "missing required Ed25519 32-byte public key")
         return
     value = container.get("public_key")
     if not is_nonempty_string(value):
@@ -950,6 +1380,12 @@ def validate_public_key(container, path, errors):
         decoded = decode_strict_base64(raw_key)
     if decoded is None or len(decoded) != 32 or is_degenerate_bytes(decoded):
         add_error(errors, key_field, "expected a non-placeholder Ed25519 32-byte public key")
+        return
+    point = ed25519_decode_point(decoded)
+    if point is None or point == ED25519_IDENTITY or ed25519_multiply(point, ED25519_L) != ED25519_IDENTITY:
+        add_error(errors, key_field, "public key is not a valid Ed25519 prime-order point")
+        return
+    return decoded
 
 
 def validate_signature(container, path, errors):
@@ -979,6 +1415,16 @@ def validate_signature(container, path, errors):
             add_error(errors, field, "signature fingerprint must use sha256")
             return
         embedded_fingerprint = f"sha256:{parts[3]}"
+        validate_fingerprint_value(embedded_fingerprint, field, errors)
+    else:
+        add_error(errors, field, "signature must embed a sha256 public key fingerprint")
+    if algorithm not in ED25519_ALGORITHMS:
+        add_error(
+            errors,
+            field,
+            "signature algorithm is not supported for local verification; ed25519 is required",
+        )
+        return
     decoded = decode_strict_base64(signature_text)
     if decoded is None:
         decoded = decode_strict_base64(signature_text, allow_urlsafe=True)
@@ -992,10 +1438,6 @@ def validate_signature(container, path, errors):
         add_error(errors, field, "Ed25519 signature must decode to exactly 64 bytes")
         return
     fingerprint = container.get("public_key_fingerprint")
-    if fingerprint is not None:
-        validate_fingerprint_value(fingerprint, f"{path}.public_key_fingerprint", errors)
-    if embedded_fingerprint is not None:
-        validate_fingerprint_value(embedded_fingerprint, field, errors)
     if (
         is_nonempty_string(fingerprint)
         and embedded_fingerprint is not None
@@ -1008,7 +1450,40 @@ def validate_signature(container, path, errors):
         )
     if fingerprint is None and embedded_fingerprint is None:
         add_error(errors, field, "must include a public key fingerprint")
-    validate_public_key(container, path, errors)
+    if fingerprint is None:
+        add_error(errors, f"{path}.public_key_fingerprint", "missing required public key fingerprint")
+    if fingerprint is not None:
+        validate_fingerprint_value(fingerprint, f"{path}.public_key_fingerprint", errors)
+    public_key = validate_public_key(container, path, errors)
+    if public_key is not None:
+        computed_fingerprint = "sha256:" + hashlib.sha256(public_key).hexdigest()
+        if is_nonempty_string(fingerprint) and fingerprint.strip() != computed_fingerprint:
+            add_error(
+                errors,
+                f"{path}.public_key_fingerprint",
+                "must match sha256 of public_key",
+            )
+        if embedded_fingerprint is not None and embedded_fingerprint != computed_fingerprint:
+            add_error(
+                errors,
+                field,
+                "embedded fingerprint must match sha256 of public_key",
+            )
+        if fingerprint is None and embedded_fingerprint is not None and embedded_fingerprint != computed_fingerprint:
+            add_error(errors, field, "embedded fingerprint must match sha256 of public_key")
+        if len(decoded) == 64:
+            try:
+                message = review_signing_payload(container)
+            except (TypeError, ValueError, UnicodeError) as error:
+                add_error(errors, field, f"cannot build canonical review payload: {error}")
+            else:
+                if not ed25519_verify(public_key, message, decoded):
+                    add_error(
+                        errors,
+                        field,
+                        "Ed25519 signature verification failed against canonical review payload",
+                    )
+    return public_key
 
 
 def validate_independent_review(data, candidate, requirement, errors):
@@ -1138,11 +1613,11 @@ def validate_integrity(data, errors):
             add_error(errors, "integrity.raw_inputs_sha256", "expected an array of SHA-256 hashes")
         else:
             for index, value in enumerate(raw_hashes):
-                if not isinstance(value, str) or not SHA256.fullmatch(value):
+                if not isinstance(value, str) or not SHA256.fullmatch(value) or set(value) == {"0"}:
                     add_error(
                         errors,
                         f"integrity.raw_inputs_sha256[{index}]",
-                        "expected 64 lowercase hexadecimal characters",
+                        "expected a non-placeholder SHA-256 hash",
                     )
     provenance = integrity.get("provenance")
     if "provenance" in integrity:
@@ -1247,9 +1722,9 @@ def verify_evidence_files(data, root, errors):
                 continue
             stdout_sha = command.get("stdout_sha256") if isinstance(command.get("stdout_sha256"), str) else None
             stdout_size = command.get("raw_log_size_bytes")
-            if stdout_size is None:
+            if stdout_size is None and "stdout_size_bytes" in command:
                 stdout_size = command.get("stdout_size_bytes")
-            if not is_integer(stdout_size):
+            if not is_integer(stdout_size) or stdout_size < 0:
                 stdout_size = None
             if is_nonempty_string(command.get("raw_log_path")):
                 verify_file(
@@ -1266,7 +1741,7 @@ def verify_evidence_files(data, root, errors):
             if is_nonempty_string(stderr_path):
                 stderr_sha = command.get("stderr_sha256") if isinstance(command.get("stderr_sha256"), str) else None
                 stderr_size = command.get("stderr_size_bytes")
-                if not is_integer(stderr_size):
+                if not is_integer(stderr_size) or stderr_size < 0:
                     stderr_size = None
                 verify_file(
                     root,
@@ -1380,7 +1855,10 @@ def reject_constant(value):
 
 def load_receipt(path):
     text = path.read_text(encoding="utf-8")
-    return json.loads(text, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    data = json.loads(text, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    if has_surrogate(data):
+        raise ValueError("receipt contains an isolated Unicode surrogate")
+    return data
 
 
 def check_json_depth(value, max_depth=MAX_JSON_DEPTH):
@@ -1406,7 +1884,7 @@ class JsonArgumentParser(argparse.ArgumentParser):
 
 def emit_input_error(message, json_output):
     if json_output:
-        print(json.dumps({"valid": False, "errors": [f"input: {message}"]}))
+        print(json.dumps({"valid": False, "errors": [f"input: {message}"]}, ensure_ascii=True))
     else:
         print(f"ERROR: input: {message}", file=sys.stderr)
 
@@ -1431,7 +1909,7 @@ def main(argv=None):
         return 2
     if args.show_help:
         if args.json_output:
-            print(json.dumps({"valid": False, "errors": ["input: help requested"]}))
+            print(json.dumps({"valid": False, "errors": ["input: help requested"]}, ensure_ascii=True))
             return 2
         parser.print_help()
         return 0
@@ -1454,6 +1932,10 @@ def main(argv=None):
         emit_input_error(message, args.json_output)
         return 2
     if isinstance(data, dict):
+        optional_size_error = validate_optional_sizes_input(data)
+        if optional_size_error is not None:
+            emit_input_error(optional_size_error, args.json_output)
+            return 2
         integrity = data.get("integrity")
         if (
             isinstance(integrity, dict)
@@ -1470,7 +1952,7 @@ def main(argv=None):
         emit_input_error(message, args.json_output)
         return 2
     if args.json_output:
-        print(json.dumps({"valid": not errors, "errors": errors}, ensure_ascii=False))
+        print(json.dumps({"valid": not errors, "errors": errors}, ensure_ascii=True))
     elif errors:
         for error in errors:
             print(f"ERROR: {error}", file=sys.stderr)

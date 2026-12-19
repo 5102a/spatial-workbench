@@ -7,12 +7,24 @@ import hashlib
 from io import StringIO
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_kr_receipt as checker
+
+
+REPORT_CONTENT = "# Independent review\n\nDecision: CLEAN\n"
+REPORT_SHA256 = "576bb2ed823a6f931294241d6e3713e0e51ad33765d74889a2736c900af26b36"
+PUBLIC_KEY_B64 = "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg="
+PUBLIC_KEY_FINGERPRINT = "sha256:56475aa75463474c0285df5dbf2bcab73da651358839e9b77481b2eab107708c"
+VALID_SIGNATURE = (
+    "ed25519:eMDC1ykj+6H1xzBK3FDJ1fV5GvMpIzYzLvNgGU3gypAN5seMiUonjuov4hXsHIgchtnYj5sPdTO2fqbByGE0AQ=="
+    + ":"
+    + PUBLIC_KEY_FINGERPRINT
+)
 
 
 def sample_receipt():
@@ -117,12 +129,10 @@ def sample_receipt():
             "decision": "CLEAN",
             "complete": True,
             "report_path": "reviews/P0-01.md",
-            "report_sha256": "2" * 64,
-            "signature": "ed25519:"
-            + base64.b64encode(bytes(range(64))).decode("ascii")
-            + ":sha256:"
-            + hashlib.sha256(bytes(range(64))).hexdigest(),
-            "public_key": base64.b64encode(bytes(range(32))).decode("ascii"),
+            "report_sha256": REPORT_SHA256,
+            "signature": VALID_SIGNATURE,
+            "public_key": PUBLIC_KEY_B64,
+            "public_key_fingerprint": PUBLIC_KEY_FINGERPRINT,
             "signed_at": "2026-12-19T12:05:00+08:00",
         },
         "conclusion": {
@@ -153,6 +163,20 @@ def run_cli(arguments):
     return status, stdout.getvalue(), stderr.getvalue()
 
 
+def run_cli_subprocess(arguments):
+    command = [sys.executable, "-B", str(Path(checker.__file__).resolve()), *arguments]
+    completed = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout=30,
+    )
+    return completed.returncode, completed.stdout, completed.stderr
+
+
 def create_evidence_files(directory, data):
     root = Path(directory)
     log_path = root / data["commands"][0]["raw_log_path"]
@@ -167,7 +191,7 @@ def create_evidence_files(directory, data):
     data["artifacts"][0]["sha256"] = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
     report_path = root / data["independent_review"]["report_path"]
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text("# Independent review\n\nDecision: CLEAN\n", encoding="utf-8")
+    report_path.write_bytes(REPORT_CONTENT.encode("utf-8"))
     data["independent_review"]["report_sha256"] = hashlib.sha256(report_path.read_bytes()).hexdigest()
 
 
@@ -523,6 +547,232 @@ class ReceiptCheckerTest(unittest.TestCase):
                 errors = checker.validate_receipt(data)
                 self.assertTrue(any("suppression" in error or "shell" in error for error in errors), errors)
 
+    def test_sensitive_key_plural_case_and_separator_variants_are_rejected(self):
+        sensitive_keys = (
+            "accessTokens",
+            "apiKeys",
+            "passwords",
+            "secrets",
+            "deviceSerials",
+            "credentials",
+            "cookies",
+            "API__KEYS",
+            "device-serials",
+            "Authorization-Header",
+            "ACCESS_TOKENS",
+        )
+        for key in sensitive_keys:
+            with self.subTest(key=key):
+                data = sample_receipt()
+                data["requirement"][key] = "redacted-value-123"
+                errors = checker.validate_receipt(data)
+                self.assertTrue(any("sensitive field" in error for error in errors), errors)
+        for key in ("model", "pico_os", "abi", "device_alias", "reviewer"):
+            with self.subTest(non_sensitive_key=key):
+                self.assertFalse(checker.is_sensitive_key(checker.normalize_key(key)))
+        data = sample_receipt()
+        data["requirement"]["reviewerNotes"] = "plain summary without secrets"
+        self.assertEqual(checker.validate_receipt(data), [])
+
+    def test_wrapped_shell_launchers_and_env_split_string_are_rejected(self):
+        unsafe_argv = (
+            ["env", "bash", "-lc", "pytest"],
+            ["env", "bash", "-c", "pytest; true"],
+            ["env", "sh", "-c", "pytest; exit 0"],
+            ["xargs", "bash", "-c", "pytest"],
+            ["command", "bash", "-lc", "pytest"],
+            ["env", "-S", "bash -c pytest"],
+            ["env", "-Sbash -c pytest"],
+            ["env", "-s", "bash -c pytest"],
+        )
+        for argv in unsafe_argv:
+            with self.subTest(argv=argv):
+                data = sample_receipt()
+                data["commands"][0]["argv"] = argv
+                errors = checker.validate_receipt(data)
+                self.assertTrue(
+                    any("shell string" in error or "split-string" in error for error in errors),
+                    errors,
+                )
+        for argv in (["env", "VAR=1", "python", "-B", "tools/check_docs.py"], ["command", "python", "-B", "tools/check_docs.py"]):
+            with self.subTest(safe_argv=argv):
+                data = sample_receipt()
+                data["commands"][0]["argv"] = argv
+                self.assertEqual(checker.validate_receipt(data), [])
+
+    def test_gradle_and_pytest_test_filters_are_rejected(self):
+        unsafe_argv = (
+            ["gradle", "-x", "test", "build"],
+            ["gradle", "--exclude-task", "test", "build"],
+            ["gradle", "--exclude-task=test", "build"],
+            ["gradle", "--tests", "com.example.SomeTest"],
+            ["gradle", "--tests=com.example.SomeTest"],
+            ["env", "gradle", "-x", "test", "build"],
+            ["pytest", "--ignore=tests/test_a.py"],
+            ["pytest", "--ignore", "tests/test_a.py"],
+            ["pytest", "--ignore-glob", "*slow*"],
+            ["pytest", "-k", "not slow"],
+            ["pytest", "-knot_slow"],
+            ["pytest", "-m", "fast"],
+            ["pytest", "--deselect", "tests/test_a.py"],
+            ["pytest", "--collect-only"],
+            ["python", "-m", "pytest", "-k", "foo"],
+        )
+        for argv in unsafe_argv:
+            with self.subTest(argv=argv):
+                data = sample_receipt()
+                data["commands"][0]["argv"] = argv
+                errors = checker.validate_receipt(data)
+                self.assertTrue(
+                    any("Gradle" in error or "pytest" in error for error in errors),
+                    errors,
+                )
+        for argv in (["gradle", "test"], ["pytest", "tests"], ["pytest", "-x"]):
+            with self.subTest(safe_argv=argv):
+                data = sample_receipt()
+                data["commands"][0]["argv"] = argv
+                self.assertEqual(checker.validate_receipt(data), [])
+
+    def test_ed25519_requires_real_public_key_and_verifies_signature(self):
+        data = sample_receipt()
+        self.assertEqual(checker.validate_receipt(data), [])
+        missing_key = sample_receipt()
+        missing_key["independent_review"].pop("public_key")
+        self.assertTrue(
+            any("public_key" in error for error in checker.validate_receipt(missing_key))
+        )
+        forged = sample_receipt()
+        forged["independent_review"]["signature"] = (
+            "ed25519:" + base64.b64encode(bytes(range(64))).decode("ascii") + ":" + PUBLIC_KEY_FINGERPRINT
+        )
+        errors = checker.validate_receipt(forged)
+        self.assertTrue(any("verification failed" in error for error in errors), errors)
+        missing_fingerprint = sample_receipt()
+        missing_fingerprint["independent_review"].pop("public_key_fingerprint")
+        missing_fingerprint_errors = checker.validate_receipt(missing_fingerprint)
+        self.assertNotEqual(missing_fingerprint_errors, [])
+        self.assertTrue(any("fingerprint" in error or "public_key_fingerprint" in error for error in missing_fingerprint_errors), missing_fingerprint_errors)
+        wrong_fingerprint = sample_receipt()
+        wrong_fingerprint["independent_review"]["public_key_fingerprint"] = "sha256:" + "a" * 64
+        errors = checker.validate_receipt(wrong_fingerprint)
+        self.assertTrue(any("fingerprint" in error for error in errors), errors)
+        wrong_embedded = sample_receipt()
+        wrong_embedded["independent_review"]["signature"] = (
+            "ed25519:" + VALID_SIGNATURE.split(":")[1] + ":sha256:" + "b" * 64
+        )
+        errors = checker.validate_receipt(wrong_embedded)
+        self.assertTrue(any("fingerprint" in error for error in errors), errors)
+        tampered_reviewer = sample_receipt()
+        tampered_reviewer["independent_review"]["reviewer"] = "other-reviewer"
+        errors = checker.validate_receipt(tampered_reviewer)
+        self.assertTrue(any("verification failed" in error for error in errors), errors)
+        tampered_report = sample_receipt()
+        tampered_report["independent_review"]["report_sha256"] = "8" * 64
+        errors = checker.validate_receipt(tampered_report)
+        self.assertTrue(any("verification failed" in error for error in errors), errors)
+        other_key = sample_receipt()
+        other_key["independent_review"]["public_key"] = (
+            "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
+        )
+        errors = checker.validate_receipt(other_key)
+        self.assertTrue(any("fingerprint" in error or "verification" in error for error in errors), errors)
+        non_ed25519 = sample_receipt()
+        non_ed25519["independent_review"]["signature"] = "rsa:" + VALID_SIGNATURE.split(":")[1] + ":" + PUBLIC_KEY_FINGERPRINT
+        errors = checker.validate_receipt(non_ed25519)
+        self.assertTrue(any("not supported" in error for error in errors), errors)
+
+    def test_isolated_surrogate_returns_json_input_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            receipt_path = Path(directory, "surrogate.json")
+            receipt_path.write_text(
+                json.dumps(sample_receipt(), ensure_ascii=True)[:-1]
+                + ', "note": "\\ud800token"}\n',
+                encoding="utf-8",
+            )
+            for extra_args in ([], ["-X", "utf8"]):
+                with self.subTest(extra_args=extra_args):
+                    status, stdout, stderr = run_cli_subprocess(
+                        [*extra_args, str(receipt_path), "--json"]
+                    )
+                    self.assertEqual(status, 2)
+                    self.assertEqual(stderr, "")
+                    self.assertNotIn("Traceback", stdout)
+                    payload = json.loads(stdout)
+                    self.assertFalse(payload["valid"])
+
+    def test_optional_size_fields_require_non_negative_integers(self):
+        for field in ("raw_log_size_bytes", "stdout_size_bytes", "stderr_size_bytes"):
+            for value in ("not-an-int", True, 1.5, -1):
+                with self.subTest(field=field, value=value):
+                    with tempfile.TemporaryDirectory() as directory:
+                        data = sample_receipt()
+                        data["commands"][0][field] = value
+                        path = write_receipt(directory, data)
+                        status, stdout, stderr = run_cli(
+                            [str(path), "--check-files", "--json"]
+                        )
+                        self.assertEqual(status, 2)
+                        self.assertEqual(stderr, "")
+                        payload = json.loads(stdout)
+                        self.assertFalse(payload["valid"])
+                        self.assertTrue(any(field in error for error in payload["errors"]))
+        for field in ("raw_log_size_bytes", "stdout_size_bytes", "stderr_size_bytes"):
+            with self.subTest(valid_field=field):
+                with tempfile.TemporaryDirectory() as directory:
+                    data = sample_receipt()
+                    create_evidence_files(directory, data)
+                    data["commands"][0].pop("stderr_size_bytes", None)
+                    saboteur = Path(directory, data["commands"][0]["raw_log_path"])
+                    saboteur.write_bytes(b"")
+                    data["commands"][0]["stdout_sha256"] = hashlib.sha256(b"").hexdigest()
+                    data["commands"][0]["raw_log_size_bytes"] = 0
+                    data["commands"][0][field] = 0
+                    path = write_receipt(directory, data)
+                    self.assertEqual(run_cli([str(path), "--check-files", "--json"])[0], 0)
+
+    def test_placeholder_all_zero_shas_are_rejected(self):
+        mutations = (
+            lambda data: data["candidate"].__setitem__("head_sha", "0" * 40),
+            lambda data: data["candidate"].__setitem__("base_sha", "0" * 40),
+            lambda data: data["candidate"].__setitem__("tree_sha", "0" * 40),
+            lambda data: data["independent_review"].__setitem__("reviewed_head_sha", "0" * 40),
+            lambda data: data["independent_review"].__setitem__("report_sha256", "0" * 64),
+            lambda data: data["artifacts"][0].__setitem__("sha256", "0" * 64),
+            lambda data: data["commands"][0].__setitem__("stdout_sha256", "0" * 64),
+            lambda data: data["models"]["runtime"].__setitem__("evidence_sha256", "0" * 64),
+            lambda data: data["integrity"].__setitem__("receipt_sha256", "0" * 64),
+            lambda data: data["integrity"].__setitem__("raw_inputs_sha256", ["0" * 64]),
+            lambda data: data.__setitem__(
+                "device_runs",
+                [
+                    {
+                        "device_alias": "headset-a",
+                        "model": "PICO B3110",
+                        "pico_os": "6",
+                        "android_api": 36,
+                        "abi": "arm64-v8a",
+                        "build_fingerprint": "pico/swan/swan:16/API36",
+                        "app_version_code": "1",
+                        "install_result": "passed",
+                        "launch_result": "passed",
+                        "test_case": "connect-first-frame",
+                        "result": "passed",
+                        "evidence_paths": ["device/logcat.txt"],
+                        "evidence_hashes": ["0" * 64],
+                    }
+                ],
+            ),
+        )
+        for mutate in mutations:
+            with self.subTest(mutate=mutate):
+                data = sample_receipt()
+                mutate(data)
+                errors = checker.validate_receipt(data)
+                self.assertTrue(
+                    any("all-zero SHA" in error or "non-placeholder SHA" in error for error in errors),
+                    errors,
+                )
+
     def test_provenance_type_and_deep_json_return_json_input_errors(self):
         with tempfile.TemporaryDirectory() as directory:
             for provenance in ({"manual": "pass"}, ["manual-pass"]):
@@ -585,7 +835,7 @@ class ReceiptCheckerTest(unittest.TestCase):
             path = write_receipt(directory, data)
             self.assertEqual(run_cli([str(path), "--check-files", "--json"])[0], 0)
             tampered = deepcopy(data)
-            tampered["commands"][0]["stdout_sha256"] = "0" * 64
+            tampered["commands"][0]["stdout_sha256"] = "8" * 64
             tampered_path = write_receipt(directory, tampered)
             status, stdout, stderr = run_cli([str(tampered_path), "--check-files", "--json"])
             self.assertEqual(status, 1)
@@ -613,7 +863,7 @@ class ReceiptCheckerTest(unittest.TestCase):
             stderr_path = write_receipt(directory, with_stderr)
             self.assertEqual(run_cli([str(stderr_path), "--check-files", "--json"])[0], 0)
             stderr_bad = deepcopy(with_stderr)
-            stderr_bad["commands"][0]["stderr_sha256"] = "0" * 64
+            stderr_bad["commands"][0]["stderr_sha256"] = "8" * 64
             stderr_bad_path = write_receipt(directory, stderr_bad)
             status, stdout, _ = run_cli([str(stderr_bad_path), "--check-files", "--json"])
             self.assertEqual(status, 1)
@@ -641,7 +891,7 @@ class ReceiptCheckerTest(unittest.TestCase):
             bad_artifact_path = write_receipt(directory, bad_artifact)
             self.assertEqual(run_cli([str(bad_artifact_path), "--check-files", "--json"])[0], 1)
             bad_report = deepcopy(data)
-            bad_report["independent_review"]["report_sha256"] = "0" * 64
+            bad_report["independent_review"]["report_sha256"] = "8" * 64
             bad_report_path = write_receipt(directory, bad_report)
             self.assertEqual(run_cli([str(bad_report_path), "--check-files", "--json"])[0], 1)
             device_dir = Path(directory, "device")

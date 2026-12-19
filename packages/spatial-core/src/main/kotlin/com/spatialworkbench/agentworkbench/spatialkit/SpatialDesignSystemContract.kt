@@ -5,6 +5,12 @@ import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
 /**
  * Platform-agnostic Spatial UI skin identifiers aligned with PICO OS 6 Vibrant ergonomics
  * and interchangeable with external design systems (e.g. OpenDesign / Figma Design Tokens).
+ *
+ * Migration-period contract (KR1.1 WP-00/WP-01): these six identifiers are compatibility aliases
+ * only and must not receive new token values. The canonical v2 design system has exactly two
+ * modes, resolved by [SpatialDesignSystemRegistry.resolveV2Theme]:
+ * - [ALPINE_GLASS], [MIDNIGHT_COCKPIT], [CYBER_HUD], [MR_ADAPTIVE] -> Spatial Dark
+ * - [WARM_ATELIER], [ZEN_PAPER] -> Porcelain Light
  */
 enum class SpatialUiThemeId {
     ALPINE_GLASS,
@@ -238,6 +244,26 @@ object SpatialDesignSystemRegistry {
         SpatialUiThemeId.CYBER_HUD -> cyberHud
         SpatialUiThemeId.ZEN_PAPER -> zenPaper
     }
+
+    /**
+     * Migration-period compatibility adapter from the legacy six-theme identifier to the
+     * canonical v2 dual-mode palette. Existing persisted identifiers and old token lookups stay
+     * valid; new consumers should use [SpatialDesignTokensV2] directly.
+     */
+    fun resolveV2Theme(themeId: SpatialUiThemeId): SpatialDesignThemeV2 = when (themeId) {
+        SpatialUiThemeId.ALPINE_GLASS,
+        SpatialUiThemeId.MIDNIGHT_COCKPIT,
+        SpatialUiThemeId.CYBER_HUD,
+        SpatialUiThemeId.MR_ADAPTIVE,
+        -> SpatialDesignThemeV2.SPATIAL_DARK
+
+        SpatialUiThemeId.WARM_ATELIER,
+        SpatialUiThemeId.ZEN_PAPER,
+        -> SpatialDesignThemeV2.PORCELAIN_LIGHT
+    }
+
+    fun resolveV2Tokens(themeId: SpatialUiThemeId): SpatialThemeTokensV2 =
+        SpatialDesignTokensV2.themeFor(resolveV2Theme(themeId))
 
     fun nextTheme(current: SpatialUiThemeId): SpatialUiThemeId {
         val list = SpatialUiThemeId.entries

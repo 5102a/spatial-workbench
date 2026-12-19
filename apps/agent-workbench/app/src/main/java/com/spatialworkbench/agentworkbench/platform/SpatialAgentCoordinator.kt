@@ -43,6 +43,7 @@ import com.spatialworkbench.agentworkbench.workspace.AgentSession
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
+import com.spatialworkbench.agentworkbench.streaming.AetherTargetValidator
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -55,6 +56,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
@@ -107,6 +109,14 @@ data class AgentCoordinatorUiState(
     val llmTunnelStatus: String = "",
     val remoteAgents: List<AcpRemoteAgentSummary> = emptyList(),
     val discoveringRemote: Boolean = false,
+    val remoteDiscoveryCompleted: Boolean = false,
+    val remoteDiscoveryError: String? = null,
+    val selectedRemoteAgentId: String? = null,
+    val selectedRemotePeerId: String? = null,
+    val remoteTaskRunning: Boolean = false,
+    val remoteTaskReply: String? = null,
+    val remoteTaskError: String? = null,
+    val remoteTaskAgentId: String? = null,
     val lastTestStatus: String? = null,
 )
 
@@ -132,6 +142,8 @@ object SpatialAgentCoordinator {
     private val llmTunnelMutex = Mutex()
     private val a2aHostGen = AtomicLong(0L)
     private val wakeGreetingIndex = AtomicLong(0L)
+    private val remoteDiscoveryGen = DiscoveryGenerationGuard()
+    private val remoteTaskGate = RemoteTaskGate()
     private data class PendingSupersededPrompt(
         val text: String,
         val fromVoice: Boolean,
@@ -312,7 +324,7 @@ object SpatialAgentCoordinator {
                 connecting = slotState?.connectionState == AetherConnectionState.CONNECTING || hostSummary.connecting,
                 fps = slotState?.telemetry?.fps ?: 0f,
                 rttMs = slotState?.telemetry?.rttMs ?: 0f,
-                qualityPreset = slotState?.qualityPreset ?: "coding_sharp",
+                qualityPreset = AetherTargetValidator.normalizeQualityPreset(slotState?.qualityPreset),
             )
         }
 
@@ -331,7 +343,7 @@ object SpatialAgentCoordinator {
                                 hostId = saved.hostId,
                                 directAddr = saved.directAddr,
                                 relayUrl = saved.relayUrl,
-                                qualityPreset = qualityPreset ?: "coding_sharp",
+                                qualityPreset = AetherTargetValidator.normalizeQualityPreset(qualityPreset),
                             ),
                         )
                         AcpActionOutcome(ok = true, summary = "Connecting to PC stream (${saved.hostName.ifBlank { saved.hostId.take(8) }})")
@@ -342,7 +354,7 @@ object SpatialAgentCoordinator {
                     AcpActionOutcome(ok = true, summary = "Disconnected PC stream")
                 }
                 "set_quality" -> {
-                    val preset = qualityPreset?.trim()?.ifEmpty { "coding_sharp" } ?: "coding_sharp"
+                    val preset = AetherTargetValidator.normalizeQualityPreset(qualityPreset)
                     slot.updateQuality(preset, 60)
                     AcpActionOutcome(ok = true, summary = "Updated stream quality preset to $preset")
                 }
@@ -369,21 +381,45 @@ object SpatialAgentCoordinator {
                     fixHint = "Call stream.control with command='connect' first.",
                 )
             }
+            if (slot.state.value.viewOnly) {
+                return AcpActionOutcome(
+                    ok = false,
+                    summary = "PC stream is view-only; remote input is disabled",
+                    error = "STREAM_VIEW_ONLY",
+                    fixHint = "Turn off view-only mode before sending stream input.",
+                )
+            }
             return when (action) {
                 "click", "right_click" -> {
                     val nx = (x ?: slot.state.value.cursorNormX).coerceIn(0f, 1f)
                     val ny = (y ?: slot.state.value.cursorNormY).coerceIn(0f, 1f)
                     val btn = if (action == "right_click" || button == "right") AetherMouseButton.RIGHT else AetherMouseButton.LEFT
-                    slot.sendMouseClick(nx, ny, btn)
-                    AcpActionOutcome(ok = true, summary = "Sent ${btn.name.lowercase()} click at (${"%.2f".format(nx)}, ${"%.2f".format(ny)})")
+                    val sent = slot.sendMouseClick(nx, ny, btn)
+                    AcpActionOutcome(
+                        ok = sent,
+                        summary = if (sent) {
+                            "Sent ${btn.name.lowercase()} click at (${"%.2f".format(nx)}, ${"%.2f".format(ny)})"
+                        } else {
+                            "PC stream rejected the click input"
+                        },
+                        error = if (sent) null else "STREAM_INPUT_REJECTED",
+                    )
                 }
                 "type_text" -> {
                     val payload = text.orEmpty()
                     if (payload.isEmpty()) {
                         AcpActionOutcome(ok = false, summary = "Missing text", error = "EMPTY_TEXT")
                     } else {
-                        slot.sendText(payload)
-                        AcpActionOutcome(ok = true, summary = "Typed ${payload.length} characters into PC stream")
+                        val sent = slot.sendText(payload)
+                        AcpActionOutcome(
+                            ok = sent,
+                            summary = if (sent) {
+                                "Typed ${payload.length} characters into PC stream"
+                            } else {
+                                "PC stream rejected the text input"
+                            },
+                            error = if (sent) null else "STREAM_INPUT_REJECTED",
+                        )
                     }
                 }
                 "shortcut" -> {
@@ -391,8 +427,16 @@ object SpatialAgentCoordinator {
                     if (sc.isEmpty()) {
                         AcpActionOutcome(ok = false, summary = "Missing shortcut name", error = "EMPTY_SHORTCUT")
                     } else {
-                        slot.sendVirtualShortcut(sc)
-                        AcpActionOutcome(ok = true, summary = "Sent shortcut '$sc' to PC stream")
+                        val sent = slot.sendVirtualShortcut(sc)
+                        AcpActionOutcome(
+                            ok = sent,
+                            summary = if (sent) {
+                                "Sent shortcut '$sc' to PC stream"
+                            } else {
+                                "PC stream rejected shortcut '$sc'"
+                            },
+                            error = if (sent) null else "STREAM_INPUT_REJECTED",
+                        )
                     }
                 }
                 else -> AcpActionOutcome(ok = false, summary = "Unsupported stream input '$action'", error = "INVALID_INPUT")
@@ -400,7 +444,7 @@ object SpatialAgentCoordinator {
         }
 
         override fun discoverRemoteAgents(skillFilter: String?): List<AcpRemoteAgentSummary> =
-            discoverRemoteAgentsBlocking(skillFilter)
+            discoverRemoteAgentsBlocking(skillFilter).agents
 
         override fun sendRemoteA2aTask(agentId: String, prompt: String, peerRef: String?): AcpA2aTaskResult =
             sendRemoteA2aTaskBlocking(agentId, prompt, peerRef)
@@ -1203,12 +1247,174 @@ object SpatialAgentCoordinator {
         }.getOrDefault(false)
 
     fun triggerRemoteDiscovery() {
-        scope.launch {
-            _state.update { it.copy(discoveringRemote = true) }
-            val agents = discoverRemoteAgentsBlocking(null)
-            _state.update { it.copy(discoveringRemote = false, remoteAgents = agents) }
-            syncRemoteAgentsIntoWorkspace(agents)
+        val token = remoteDiscoveryGen.issue()
+        if (!remoteDiscoveryGen.isCurrent(token)) return
+        _state.update {
+            if (!remoteDiscoveryGen.isCurrent(token)) return@update it
+            it.copy(
+                discoveringRemote = true,
+                remoteDiscoveryCompleted = false,
+                remoteDiscoveryError = null,
+            )
         }
+        scope.launch {
+            val outcome = discoverRemoteAgentsBlocking(null)
+            if (!remoteDiscoveryGen.isCurrent(token)) return@launch
+            _state.update { cur ->
+                if (!remoteDiscoveryGen.isCurrent(token)) return@update cur
+                val hasError = outcome.error != null
+                val nextAgents = if (hasError) cur.remoteAgents else outcome.agents
+                val selectedStillPresent = hasError ||
+                    cur.selectedRemoteAgentId == null ||
+                    nextAgents.any { it.agentId == cur.selectedRemoteAgentId && it.peerId == cur.selectedRemotePeerId }
+                cur.copy(
+                    discoveringRemote = false,
+                    remoteAgents = nextAgents,
+                    remoteDiscoveryCompleted = true,
+                    remoteDiscoveryError = outcome.error,
+                    selectedRemoteAgentId = if (selectedStillPresent) cur.selectedRemoteAgentId else null,
+                    selectedRemotePeerId = if (selectedStillPresent) cur.selectedRemotePeerId else null,
+                )
+            }
+            if (!remoteDiscoveryGen.isCurrent(token)) return@launch
+            if (outcome.error == null) {
+                syncRemoteAgentsIntoWorkspace(outcome.agents)
+            } else {
+                Log.w(TAG, "A2A remote discovery error: ${outcome.error}")
+            }
+        }
+    }
+
+    fun selectRemoteAgent(agentId: String, peerRef: String?) {
+        _state.update {
+            it.copy(
+                selectedRemoteAgentId = agentId.takeIf { id -> id.isNotBlank() },
+                selectedRemotePeerId = peerRef?.trim()?.ifEmpty { null },
+                remoteTaskReply = null,
+                remoteTaskError = null,
+                remoteTaskAgentId = null,
+            )
+        }
+    }
+
+    fun sendRemoteTaskFromHub(agentId: String, peerRef: String?, prompt: String): Boolean {
+        val cleanPrompt = prompt.trim()
+        val cleanAgentId = agentId.trim()
+        val cleanPeerRef = peerRef?.trim()?.ifEmpty { null }
+        if (cleanPrompt.isEmpty() || cleanAgentId.isEmpty()) return false
+        // Reserve the single-flight slot before touching UI state. A concurrent second send is
+        // rejected without overwriting the in-flight task's error/result fields.
+        val lease = remoteTaskGate.tryStart(cleanAgentId, cleanPeerRef) ?: return false
+        if (!_state.value.settings.allowRemoteControl) {
+            val error = "REMOTE_CONTROL_DISABLED"
+            remoteTaskGate.finish(lease) {
+                _state.update {
+                    it.copy(
+                        remoteTaskReply = null,
+                        remoteTaskError = error,
+                        remoteTaskAgentId = cleanAgentId,
+                    )
+                }
+            }
+            return false
+        }
+        val isZh = SpatialWorkspaceStore.state.value.language.resolve() == ResolvedLanguage.ZH_CN
+        appendChat(
+            AgentChatEntry(
+                role = AgentMessageRole.USER,
+                text = cleanPrompt,
+                meta = if (isZh) "A2A → $cleanAgentId" else "A2A -> $cleanAgentId",
+            ),
+        )
+        _state.update {
+            it.copy(
+                remoteTaskRunning = true,
+                remoteTaskReply = null,
+                remoteTaskError = null,
+                remoteTaskAgentId = cleanAgentId,
+                selectedRemoteAgentId = cleanAgentId,
+                selectedRemotePeerId = cleanPeerRef ?: it.selectedRemotePeerId,
+            )
+        }
+        val expectedPeerId = _state.value.selectedRemotePeerId
+        scope.launch {
+            var result: AcpA2aTaskResult? = null
+            var cancelled = false
+            try {
+                result = sendRemoteA2aTaskBlocking(cleanAgentId, cleanPrompt, cleanPeerRef)
+            } catch (c: CancellationException) {
+                cancelled = true
+                throw c
+            } catch (t: Throwable) {
+                result = AcpA2aTaskResult(
+                    ok = false,
+                    state = "failed",
+                    error = t.message?.trim()?.takeIf { it.isNotEmpty() } ?: t.javaClass.simpleName,
+                )
+            } finally {
+                val finalResult = when {
+                    result != null -> result
+                    cancelled -> AcpA2aTaskResult(
+                        ok = false,
+                        state = "cancelled",
+                        error = "Remote A2A task cancelled",
+                    )
+                    else -> AcpA2aTaskResult(
+                        ok = false,
+                        state = "failed",
+                        error = "Remote A2A task failed",
+                    )
+                }
+                val reply = finalResult.replyText?.trim()?.takeIf { it.isNotEmpty() }
+                val error = finalResult.error?.trim()?.takeIf { it.isNotEmpty() }
+                val owned = remoteTaskGate.finish(lease) {
+                    _state.update { cur ->
+                        val selectionMatches =
+                            cur.selectedRemoteAgentId == cleanAgentId &&
+                                cur.selectedRemotePeerId == expectedPeerId
+                        cur.copy(
+                            remoteTaskRunning = false,
+                            remoteTaskReply = if (selectionMatches) {
+                                if (finalResult.ok) reply else null
+                            } else {
+                                cur.remoteTaskReply
+                            },
+                            remoteTaskError = if (selectionMatches) {
+                                if (finalResult.ok) null else (error ?: "Remote A2A task failed")
+                            } else {
+                                cur.remoteTaskError
+                            },
+                            remoteTaskAgentId = if (selectionMatches) cleanAgentId else cur.remoteTaskAgentId,
+                        )
+                    }
+                }
+                if (owned) {
+                    if (finalResult.ok) {
+                        appendChat(
+                            AgentChatEntry(
+                                role = AgentMessageRole.A2A_REMOTE,
+                                text = reply ?: if (isZh) "远端 Agent 已完成任务。" else "Remote agent completed the task.",
+                                meta = "A2A · $cleanAgentId",
+                            ),
+                        )
+                    } else {
+                        appendChat(
+                            AgentChatEntry(
+                                role = AgentMessageRole.A2A_REMOTE,
+                                text = if (error == "REMOTE_CONTROL_DISABLED") {
+                                    if (isZh) "本机已关闭远端控制策略，未发送任务。" else "Local remote-control policy is disabled; task was not sent."
+                                } else {
+                                    (error ?: "Remote A2A task failed")
+                                },
+                                meta = "A2A · $cleanAgentId",
+                                isError = true,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        return true
     }
 
     fun restartA2aHost() {
@@ -1315,11 +1521,17 @@ object SpatialAgentCoordinator {
         _state.update { it.copy(a2aHostRunning = false, a2aHostStatus = "A2A 节点已关闭") }
     }
 
-    private fun discoverRemoteAgentsBlocking(skillFilter: String?): List<AcpRemoteAgentSummary> {
-        val ctx = appContext ?: return emptyList()
-        val client = AetherStreamBridge.client(ctx) ?: return emptyList()
+    private data class RemoteDiscoveryOutcome(
+        val agents: List<AcpRemoteAgentSummary>,
+        val error: String? = null,
+    )
+
+    private fun discoverRemoteAgentsBlocking(skillFilter: String?): RemoteDiscoveryOutcome {
+        val ctx = appContext ?: return RemoteDiscoveryOutcome(emptyList(), "NO_CONTEXT")
+        val client = AetherStreamBridge.client(ctx)
+            ?: return RemoteDiscoveryOutcome(emptyList(), "SDK_UNAVAILABLE")
         val paired = WorkspacePrefsStore.loadAetherTarget(ctx)
-        if (paired.hostId.isBlank()) return emptyList()
+        if (paired.hostId.isBlank()) return RemoteDiscoveryOutcome(emptyList(), "NO_PAIRED_HOST")
         val target = AetherConnectTarget(
             hostId = paired.hostId,
             directAddr = paired.directAddr,
@@ -1330,22 +1542,34 @@ object SpatialAgentCoordinator {
             val catalog = runBlocking {
                 AetherAgentHubClient(client.core).discoverRemoteAgents(target, skillFilter)
             }
-            if (!catalog.ok) return@runCatching emptyList()
-            catalog.agents.map { a ->
-                AcpRemoteAgentSummary(
-                    peerId = catalog.endpointId.ifBlank { paired.hostId },
-                    peerName = catalog.deviceName.ifBlank { paired.hostName.ifBlank { "PC" } },
-                    agentId = a.id,
-                    name = a.name,
-                    description = a.description,
-                    adapter = a.adapter,
-                    available = a.available,
-                    skills = a.skills,
+            if (!catalog.ok) {
+                return@runCatching RemoteDiscoveryOutcome(
+                    agents = emptyList(),
+                    error = catalog.error?.trim()?.takeIf { it.isNotEmpty() } ?: "A2A_DISCOVERY_FAILED",
                 )
             }
+            RemoteDiscoveryOutcome(
+                agents = catalog.agents.map { a ->
+                    AcpRemoteAgentSummary(
+                        peerId = catalog.endpointId.ifBlank { paired.hostId },
+                        peerName = catalog.deviceName.ifBlank { paired.hostName.ifBlank { "PC" } },
+                        agentId = a.id,
+                        name = a.name,
+                        description = a.description,
+                        adapter = a.adapter,
+                        available = a.available,
+                        skills = a.skills,
+                    )
+                },
+            )
         }.onFailure { err ->
             Log.w(TAG, "A2A remote discovery failed: ${err.message}")
-        }.getOrDefault(emptyList())
+        }.getOrElse { err ->
+            RemoteDiscoveryOutcome(
+                agents = emptyList(),
+                error = err.message?.trim()?.takeIf { it.isNotEmpty() } ?: err.javaClass.simpleName,
+            )
+        }
     }
 
     private fun sendRemoteA2aTaskBlocking(
@@ -1353,6 +1577,9 @@ object SpatialAgentCoordinator {
         prompt: String,
         peerRef: String?,
     ): AcpA2aTaskResult {
+        if (!_state.value.settings.allowRemoteControl) {
+            return AcpA2aTaskResult(ok = false, state = "blocked", error = "REMOTE_CONTROL_DISABLED")
+        }
         val ctx = appContext ?: return AcpA2aTaskResult(ok = false, error = "NO_CONTEXT")
         val client = AetherStreamBridge.client(ctx) ?: return AcpA2aTaskResult(ok = false, error = "SDK_UNAVAILABLE")
         val paired = WorkspacePrefsStore.loadAetherTarget(ctx)
@@ -1469,7 +1696,6 @@ object SpatialAgentCoordinator {
     }
 
     private fun syncRemoteAgentsIntoWorkspace(remoteAgents: List<AcpRemoteAgentSummary>) {
-        if (remoteAgents.isEmpty()) return
         val existing = SpatialWorkspaceStore.state.value.agents.filterNot { it.id.startsWith("a2a:") }
         val remoteSessions = remoteAgents.map { ra ->
             AgentSession(
@@ -1480,10 +1706,16 @@ object SpatialAgentCoordinator {
                 summary = ra.description.ifBlank { "Remote A2A agent (${ra.skills.joinToString(", ")})" },
             )
         }
+        val peerNames = remoteAgents.map { it.peerName }.filter { it.isNotBlank() }.distinct().joinToString(", ")
+        val logMessage = if (remoteAgents.isEmpty()) {
+            "[A2A Hub] Cleared remote agents"
+        } else {
+            "[A2A Hub] Discovered ${remoteAgents.size} remote agents on ${peerNames.ifBlank { "remote peer" }}"
+        }
         SpatialWorkspaceStore.dispatch(
             WorkspaceAction.SyncLiveAgents(
                 agents = existing + remoteSessions,
-                logAppend = "[A2A Hub] Discovered ${remoteAgents.size} remote agents on ${remoteAgents.first().peerName}",
+                logAppend = logMessage,
             ),
         )
     }

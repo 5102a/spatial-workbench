@@ -90,6 +90,7 @@ SENSITIVE_KEY_EXACT = {
     "wifimac", "btmac", "ethmac", "clientip", "hostip", "publicip", "privateip",
     "hwaddr", "bssid", "wpa_psk", "device_pw", "jwt", "bearer", "session_id",
     "sessionid", "hmac_key", "passw0rd", "puk", "android_id", "androidid", "udid",
+    "imsi", "oaid", "vaid", "aaid", "ssid", "geo", "latitude", "longitude",
 }
 SENSITIVE_KEY_SEGMENTS = {
     "token", "cookie", "cookies", "password", "passwd", "pwd", "authorization",
@@ -99,6 +100,7 @@ SENSITIVE_KEY_SEGMENTS = {
     "passcode", "passcodes", "pin", "pins", "pincode", "pincodes", "privkey",
     "privatekey", "signingkey", "sessionkey", "otp", "mfa", "totp",
     "jwt", "bearer", "bssid", "hwaddr", "udid", "puk", "psk",
+    "imsi", "oaid", "vaid", "aaid", "ssid", "geo", "latitude", "longitude",
 }
 SENSITIVE_KEY_PHRASES = (
     "private_key", "priv_key", "api_key", "access_key", "secret_key", "signing_key",
@@ -110,7 +112,7 @@ SENSITIVE_KEY_PHRASES = (
     "auth_code", "mfa_code", "session_key", "license_key", "recovery_key",
     "backup_key", "wpa_psk", "hmac_key", "session_id", "android_id", "device_pw",
     "wifi_mac", "bt_mac", "eth_mac", "client_ip", "host_ip", "public_ip",
-    "private_ip", "passw0rd",
+    "private_ip", "passw0rd", "geo_location", "geo_lat", "geo_lng",
 )
 SENSITIVE_FIELD_FRAGMENTS = (
     "token", "password", "passwd", "secret", "apikey", "privatekey", "privkey",
@@ -122,6 +124,19 @@ SENSITIVE_FIELD_FRAGMENTS = (
     "wifimac", "btmac", "ethmac", "clientip", "hostip", "publicip", "privateip",
     "hwaddr", "bssid", "wpapsk", "devicepw", "hmackey", "sessionid", "androidid",
     "passw0rd", "bearer", "jwt",
+    "imsi", "oaid", "vaid", "aaid", "ssid", "geo", "latitude", "longitude",
+)
+# A field that records a derived/descriptive form (digest, count, scheme, ...)
+# of an identifier instead of the raw value stays auditable under the runbook's
+# redaction rule. Only these identifier stems with a derived suffix are exempt;
+# the raw field names and every other sensitive key stay rejected.
+DERIVED_KEY_STEMS = (
+    "hwaddr", "bssid", "jwt", "bearer", "sessionid", "hmac", "puk",
+    "androidid", "udid", "devicepw", "passw0rd",
+)
+DERIVED_KEY_SUFFIXES = (
+    "hash", "digest", "fingerprint", "count", "algorithm", "scheme",
+    "policy", "reference", "keyid",
 )
 FORBIDDEN_MARKER_KEYS = {
     "manual", "manual_pass", "manual_passed", "manual_pass_marker", "hand_filled",
@@ -277,8 +292,35 @@ UNITTEST_FILTER_PREFIXES = (
     "-k", "-p", "-s", "-t", "--pattern=", "--start-directory=",
     "--top-level-directory=",
 )
-GRADLE_TEST_PROPERTY = re.compile(r"(?i)^-(?:d|p)(?:test|tests)[._][a-z0-9_.-]*")
+GRADLE_TEST_PROPERTY = re.compile(r"(?i)^-(?:d|p)test[a-z0-9_.-]*")
 TEST_LAUNCHERS = {"pdm", "hatch", "conda", "tox", "nox"}
+UNINSPECTABLE_FILTER_TOKENS = {
+    "-k", "--ignore", "--ignore-glob", "--deselect", "--lf", "--last-failed",
+    "--ff", "--failed-first", "--sw", "--stepwise", "--xfail", "--runxfail",
+    "--suppress-no-test-exit-code", "--collect-only", "--co", "-x",
+    "--override-ini", "--plugin", "--config-file", "--pyargs", "--confcutdir",
+    "--rootdir", "--basetemp", "--import-mode", "--continue-on-collection-errors",
+    "--pattern", "--start-directory", "--top-level-directory",
+    "--tests", "--test", "--exclude-task", "--exclude-tests", "--exclude-task-from",
+}
+UNINSPECTABLE_FILTER_PREFIXES = (
+    "-k", "--ignore=", "--ignore-glob=", "--deselect=", "--override-ini=",
+    "--plugin=", "--config-file=", "--pyargs", "--confcutdir=", "--rootdir=",
+    "--basetemp=", "--import-mode=", "--collect-only=",
+    "--tests=", "--test=", "--exclude-task=", "--exclude-tests=",
+    "--exclude-task-from=", "--pattern=", "--start-directory=",
+    "--top-level-directory=",
+)
+UNINSPECTABLE_FILTER_EMBEDDED = re.compile(
+    r"(?i)(?:^|[\s=])(?:-k|--ignore|--deselect|--tests|--exclude-task"
+    r"|--exclude-tests|--collect-only|-x)(?:$|[\s=])"
+)
+SCRIPT_RUNNER_NAME = re.compile(r"(?i)(?:pytest|py\.test|gradlew?|unittest)")
+SCRIPT_UNINSPECTABLE = "--uninspectable-script"
+WRAPPED_LAUNCHERS = {
+    "uv", "uvx", "poetry", "pipx", "pipenv", "pnpm", "npm", "yarn", "npx", "bunx",
+    "find", "xargs", "command", "exec", "env",
+}
 TEST_LAUNCHER_SWITCHES = {
     "pdm": {
         "-q", "--quiet", "-v", "--verbose", "-h", "--help", "-V", "--version",
@@ -376,7 +418,13 @@ GITHUB_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-
 OPENAI_KEY = re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b")
 AWS_KEY = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
 SLACK_TOKEN = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")
-JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+JWT = re.compile(
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}(?![A-Za-z0-9_-])"
+)
+# A bare three-segment token without an eyJ header cannot be proven safe.
+OPAQUE_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_.-])"
+)
 AUTH_HEADER = re.compile(
     r"(?i)\b(?:authorization|proxy-authorization|cookie|set-cookie)\s*:\s*\S+"
 )
@@ -623,7 +671,18 @@ def normalize_key(key):
     return re.sub(r"[^a-z0-9]+", "_", separated.lower()).strip("_")
 
 
+def is_derived_field_key(normalized):
+    compact = normalized.replace("_", "")
+    for suffix in DERIVED_KEY_SUFFIXES:
+        if compact.endswith(suffix) and len(compact) > len(suffix):
+            if compact[: -len(suffix)] in DERIVED_KEY_STEMS:
+                return True
+    return False
+
+
 def is_sensitive_key(normalized):
+    if is_derived_field_key(normalized):
+        return False
     variants = {normalized}
     for candidate in list(variants):
         if candidate.endswith("ies") and len(candidate) > 3:
@@ -706,6 +765,7 @@ def check_string_value(value, field, errors):
         or AWS_KEY.search(normalized_value)
         or SLACK_TOKEN.search(normalized_value)
         or JWT.search(normalized_value)
+        or OPAQUE_TOKEN.search(normalized_value)
         or AUTH_HEADER.search(normalized_value)
         or BEARER.search(normalized_value)
         or ASSIGNMENT.search(normalized_value)
@@ -1760,6 +1820,10 @@ def command_invocations(argv):
                 elif module == "unittest":
                     queue.append(([module] + items[index + 1:], depth + 1))
                 continue
+            if python_script_uninspectable(items[index:]):
+                invocations.append(
+                    ([LAUNCHER_UNPARSED] + items[1:], SCRIPT_UNINSPECTABLE, depth)
+                )
             continue
     return invocations
 
@@ -1975,7 +2039,10 @@ def test_launcher_command(items, executable):
     if index is None or index >= len(items):
         return None
     if items[index].strip().lower() not in {"run", "exec", "x"}:
-        # A non-wrapping subcommand exposes no inspectable test command.
+        # A non-wrapping subcommand exposes no inspectable test command; fail
+        # closed when it still carries operands that may forward a test runner.
+        if index + 1 < len(items):
+            return None
         return []
     run_switches = TEST_LAUNCHER_RUN_SWITCHES.get(executable, switches)
     run_value_options = TEST_LAUNCHER_RUN_VALUE_OPTIONS.get(executable, value_options)
@@ -2048,6 +2115,53 @@ def env_test_gating_assignments(items, depth=0):
     return assignments
 
 
+def has_uninspectable_filter_token(token):
+    lowered = token.strip().lower()
+    if lowered in UNINSPECTABLE_FILTER_TOKENS:
+        return True
+    if lowered.startswith(UNINSPECTABLE_FILTER_PREFIXES):
+        return True
+    return bool(UNINSPECTABLE_FILTER_EMBEDDED.search(token))
+
+
+def is_test_runner_operand(token):
+    name = executable_name(token)
+    return (
+        name in {"pytest", "py.test", "unittest"}
+        or name in GRADLE_EXECUTABLES
+        or is_pytest_executable(name)
+    )
+
+
+def python_script_uninspectable(items):
+    """Fail closed when a Python script operand may hide test selection."""
+    script = executable_name(items[0])
+    if SCRIPT_RUNNER_NAME.search(script):
+        return True
+    return any(
+        isinstance(item, str) and has_uninspectable_filter_token(item)
+        for item in items[1:]
+    )
+
+
+def uninspectable_wrapper_errors(items, executable):
+    """Fail closed on unknown wrappers that may forward a test filter or runner."""
+    if executable in SHELLS or executable in GRADLE_EXECUTABLES or executable == "unittest":
+        return False
+    if executable in TEST_LAUNCHERS or executable in WRAPPED_LAUNCHERS:
+        return False
+    if is_pytest_executable(executable) or is_python_executable(executable):
+        return False
+    for token in items[1:]:
+        if not isinstance(token, str):
+            continue
+        if has_uninspectable_filter_token(token):
+            return True
+        if is_test_runner_operand(token):
+            return True
+    return False
+
+
 def shell_string_risk(executable, args):
     if executable not in SHELLS:
         return False
@@ -2093,7 +2207,10 @@ def shell_string_risk(executable, args):
 
 def command_suppression_errors(argv, field, errors):
     for items, node_executable, _depth in command_invocations(argv):
-        if node_executable in {LAUNCHER_UNPARSED, "--split-string"}:
+        if node_executable in {LAUNCHER_UNPARSED, "--split-string", SCRIPT_UNINSPECTABLE}:
+            continue
+        if uninspectable_wrapper_errors(items, node_executable):
+            errors.append(f"{field}: uninspectable command wrapper is not allowed")
             continue
         if node_executable in GRADLE_EXECUTABLES:
             for index, item in enumerate(items[1:], start=1):
@@ -2163,6 +2280,9 @@ def validate_argv(argv, field, errors):
             continue
         if node_executable == "python-inline-risk":
             add_error(errors, field, "inline Python execution of test runners or shells is not allowed")
+            continue
+        if node_executable == SCRIPT_UNINSPECTABLE:
+            add_error(errors, field, "uninspectable script argument is not allowed")
             continue
         if shell_string_risk(node_executable, items[1:] if len(items) > 1 else []):
             add_error(errors, field, "shell string concatenation is not allowed; pass argv directly")

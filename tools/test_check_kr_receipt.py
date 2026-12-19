@@ -1343,6 +1343,158 @@ class ReceiptCheckerTest(unittest.TestCase):
                             payload,
                         )
 
+    def test_round5_derived_fields_are_allowed_and_raw_fields_rejected(self):
+        derived_values = {
+            "hwaddrCount": 2,
+            "bssidCount": 1,
+            "jwtAlgorithm": "HS256",
+            "bearerScheme": "Bearer",
+            "sessionIdHash": "a" * 64,
+            "hmacKeyId": "key-1",
+            "pukReference": "docs/puk.md",
+            "androidIdHash": "b" * 64,
+            "udidHash": "c" * 64,
+            "devicePwPolicy": "min_length=12",
+            "passw0rdPolicy": "rotation=90d",
+        }
+        for key, value in derived_values.items():
+            with self.subTest(derived_key=key):
+                data = sample_receipt()
+                data["requirement"][key] = value
+                self.assertEqual(checker.validate_receipt(data), [])
+        for key in (
+            "sessionId", "androidId", "udid", "hwaddr", "bssid", "jwt",
+            "bearer", "hmac_key", "puk", "device_pw", "passw0rd", "passwordHash",
+        ):
+            with self.subTest(raw_key=key):
+                data = sample_receipt()
+                data["requirement"][key] = "redacted-value"
+                errors = checker.validate_receipt(data)
+                self.assertTrue(
+                    any("sensitive field name" in error for error in errors), errors
+                )
+        data = sample_receipt()
+        data["requirement"]["hwaddrHash"] = "aa-bb-cc-dd-ee-ff"
+        errors = checker.validate_receipt(data)
+        self.assertTrue(
+            any("device serial or hardware identifier" in error for error in errors), errors
+        )
+        data = sample_receipt()
+        data["requirement"]["sessionIdHash"] = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123"
+        errors = checker.validate_receipt(data)
+        self.assertTrue(
+            any("plaintext credentials or sensitive data" in error for error in errors), errors
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            data = sample_receipt()
+            data["requirement"]["sessionIdHash"] = "a" * 64
+            path = write_receipt(directory, data)
+            status, stdout, stderr = run_cli_subprocess([str(path), "--json"])
+            self.assertEqual(stderr, "")
+            self.assertEqual(status, 0, stdout)
+            self.assertEqual(json.loads(stdout), {"valid": True, "errors": []})
+            bad = sample_receipt()
+            bad["requirement"]["sessionId"] = "redacted-value"
+            bad_path = write_receipt(directory, bad)
+            status, stdout, stderr = run_cli_subprocess([str(bad_path), "--json"])
+            self.assertEqual(stderr, "")
+            self.assertEqual(status, 1, stdout)
+            self.assertTrue(
+                any("sensitive field name" in error for error in json.loads(stdout)["errors"])
+            )
+
+    def test_round5_residual_launchers_gradle_properties_and_scripts_are_rejected(self):
+        for argv in (
+            ["rye", "run", "pytest", "-k", "foo"],
+            ["pixi", "run", "pytest", "-k", "foo"],
+            ["micromamba", "run", "pytest", "-k", "foo"],
+            ["npm", "run", "test", "--", "-k", "foo"],
+            ["make", "test", "ARGS=-k foo"],
+            ["just", "test", "-k", "foo"],
+            ["rye", "run", "pytest", "tests"],
+        ):
+            with self.subTest(argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertTrue(
+                    any("uninspectable command wrapper" in error for error in errors), errors
+                )
+        for argv in (
+            ["hatch", "shell", "pytest", "-k", "foo"],
+        ):
+            with self.subTest(unparsed_argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertTrue(
+                    any("unparsed command wrapper option" in error for error in errors), errors
+                )
+        for argv in (
+            ["python", "run_pytest.py", "-k", "foo"],
+            ["python", "-B", "tools/run_gradlew.py", "-x", "test"],
+            ["python", "tools/check_docs.py", "-k", "foo"],
+        ):
+            with self.subTest(script_argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertTrue(
+                    any("uninspectable script argument" in error for error in errors), errors
+                )
+        for argv in (
+            ["./gradlew", "-PtestFilter=foo", "test"],
+            ["./gradlew", "-DtestFilter=foo", "test"],
+            ["gradle", "-PtestInclude=**/*Foo*", "test"],
+        ):
+            with self.subTest(property_argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertTrue(
+                    any("Gradle test filtering" in error for error in errors), errors
+                )
+        for argv in (
+            ["make", "test"],
+            ["just", "test"],
+            ["hatch", "shell"],
+            ["python", "-B", "tools/check_docs.py"],
+            ["python", "-B", "tools/test_check_kr_receipt.py"],
+        ):
+            with self.subTest(safe_argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertEqual(errors, [], f"unexpected rejection for {argv}: {errors}")
+
+    def test_round5_sensitive_keys_and_bare_jwt_values_are_rejected(self):
+        for key in (
+            "imsi", "oaid", "vaid", "aaid", "ssid", "SSID", "geo",
+            "geo_location", "latitude", "longitude", "imsiHash",
+        ):
+            with self.subTest(sensitive_key=key):
+                data = sample_receipt()
+                data["requirement"][key] = "redacted-value"
+                errors = checker.validate_receipt(data)
+                self.assertTrue(
+                    any("sensitive field name" in error for error in errors), errors
+                )
+        for value in (
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-",
+            "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef",
+        ):
+            with self.subTest(jwt_value=value[:24]):
+                data = sample_receipt()
+                data["requirement"]["title"] = value
+                errors = checker.validate_receipt(data)
+                self.assertTrue(
+                    any("plaintext credentials or sensitive data" in error for error in errors),
+                    errors,
+                )
+        for key in ("pinned_version", "package_name", "reviewerNotes", "session_count"):
+            with self.subTest(non_sensitive_key=key):
+                errors = []
+                checker.scan_sensitive_and_markers(
+                    {"requirement": {key: "plain text"}}, [], errors
+                )
+                self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

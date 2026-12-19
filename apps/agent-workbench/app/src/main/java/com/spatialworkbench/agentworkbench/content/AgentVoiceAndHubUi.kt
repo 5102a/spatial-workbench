@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -66,6 +67,7 @@ import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialThemeTokens
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGhostIconButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassCard
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialLoadingPill
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSectionHeader
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSegmentedControl
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSpinner
@@ -551,6 +553,7 @@ fun AgentAndA2aSettingsSection(
     var sttModelDraft by remember(settings.sttModel) { mutableStateOf(settings.sttModel) }
     var wakeWordsDraft by remember(settings.wakeWords) { mutableStateOf(settings.wakeWords) }
     var mcpServersDraft by remember(settings.mcpServersSpec) { mutableStateOf(settings.mcpServersSpec) }
+    var remoteTaskPrompt by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -906,11 +909,24 @@ fun AgentAndA2aSettingsSection(
             )
             SpatialToggleRow(
                 title = if (isZh) "允许智能体操控串流、MCP 与远端 Agent" else "Allow Remote Stream, MCP & A2A Control",
-                subtitle = if (isZh) "开启后允许调用 stream.send_input、mcp.call_tool 与 a2a.send_task" else "Enables REMOTE_CONTROL tools (PC input, MCP calls, and remote A2A delegation)",
+                subtitle = if (isZh) {
+                    "开启后允许调用 stream.send_input、mcp.call_tool 与 a2a.send_task。此开关仅为本机 UI/工具入口策略，不是服务端安全边界。"
+                } else {
+                    "Enables REMOTE_CONTROL tools (PC input, MCP calls, and remote A2A delegation). This is a local UI/tool ingress policy, not a server-side security boundary."
+                },
                 checked = settings.allowRemoteControl,
                 onToggle = {
                     SpatialAgentCoordinator.updateSettings { it.copy(allowRemoteControl = !it.allowRemoteControl) }
                 },
+            )
+            Text(
+                text = if (isZh) {
+                    "HITL 审批提示：ToolApprovalRequest / pendingApprovals 目前仅存在于前端 TS 合约，Rust Gateway 尚未强制拦截，不能视为服务端安全边界。"
+                } else {
+                    "HITL note: ToolApprovalRequest / pendingApprovals currently exist only in the frontend TS contract; the Rust Gateway does not enforce them, so they are not a server-side security boundary."
+                },
+                color = Color(0xFFF5A629),
+                style = SpatialTypography.badge,
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -940,6 +956,35 @@ fun AgentAndA2aSettingsSection(
                 )
             }
 
+            if (agentState.discoveringRemote) {
+                SpatialLoadingPill(
+                    label = if (isZh) "正在发现远端 Agent…" else "Discovering remote agents…",
+                )
+            }
+            if (agentState.remoteDiscoveryError != null) {
+                val discoveryMessage = when (agentState.remoteDiscoveryError) {
+                    "NO_CONTEXT" -> if (isZh) "发现失败：应用上下文尚未就绪。" else "Discovery failed: app context is not ready."
+                    "SDK_UNAVAILABLE" -> if (isZh) "发现失败：AetherDesk SDK 不可用。" else "Discovery failed: AetherDesk SDK is unavailable."
+                    "NO_PAIRED_HOST" -> if (isZh) "发现失败：尚未配对 AetherDesk 主机，请先完成配对。" else "Discovery failed: no paired AetherDesk host. Pair a host first."
+                    "A2A_DISCOVERY_FAILED" -> if (isZh) "发现失败：远端 Agent 目录不可用。" else "Discovery failed: remote agent catalog is unavailable."
+                    else -> if (isZh) {
+                        "发现失败：${agentState.remoteDiscoveryError}"
+                    } else {
+                        "Discovery failed: ${agentState.remoteDiscoveryError}"
+                    }
+                }
+                Text(
+                    text = discoveryMessage,
+                    color = Color(0xFFEB4752),
+                    style = SpatialTypography.meta,
+                )
+            } else if (agentState.remoteDiscoveryCompleted && agentState.remoteAgents.isEmpty() && !agentState.discoveringRemote) {
+                Text(
+                    text = if (isZh) "未发现可用远端 Agent。" else "No remote agents were found.",
+                    color = tokens.secondaryText.toComposeColor(),
+                    style = SpatialTypography.meta,
+                )
+            }
             if (agentState.remoteAgents.isNotEmpty()) {
                 Text(
                     text = if (isZh) "已发现的远端 Agent（${agentState.remoteAgents.size}）" else "Discovered Remote Agents (${agentState.remoteAgents.size})",
@@ -947,28 +992,166 @@ fun AgentAndA2aSettingsSection(
                     style = SpatialTypography.meta,
                 )
                 agentState.remoteAgents.forEach { ra ->
-                    Row(
+                    val selected = agentState.selectedRemoteAgentId == ra.agentId &&
+                        agentState.selectedRemotePeerId == ra.peerId
+                    val agentDescription = ra.description.trim().takeIf { it.isNotEmpty() }
+                    SpatialGlassCard(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                        accentOverride = if (selected) tokens.accent.toComposeColor() else null,
+                        contentPaddingDp = 10.dp,
+                        onClick = { SpatialAgentCoordinator.selectRemoteAgent(ra.agentId, ra.peerId) },
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "${ra.peerName}:${ra.agentId} (${ra.name})",
-                                color = tokens.primaryText.toComposeColor(),
-                                style = SpatialTypography.buttonCompact,
-                                maxLines = 1,
-                            )
-                            Text(
-                                text = "${ra.adapter} · ${ra.skills.joinToString(", ")}",
-                                color = tokens.secondaryText.toComposeColor(),
-                                style = SpatialTypography.badge,
-                                maxLines = 1,
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${ra.peerName}:${ra.agentId} (${ra.name})",
+                                    color = tokens.primaryText.toComposeColor(),
+                                    style = SpatialTypography.buttonCompact,
+                                    maxLines = 1,
+                                )
+                                Text(
+                                    text = "${ra.adapter} · ${ra.skills.joinToString(", ")}",
+                                    color = tokens.secondaryText.toComposeColor(),
+                                    style = SpatialTypography.badge,
+                                    maxLines = 1,
+                                )
+                                if (agentDescription != null) {
+                                    Text(
+                                        text = agentDescription,
+                                        color = tokens.secondaryText.toComposeColor(),
+                                        style = SpatialTypography.meta,
+                                        maxLines = 2,
+                                    )
+                                }
+                            }
+                            SpatialStatusTag(
+                                text = if (ra.available) "Ready" else "Offline",
+                                accent = if (ra.available) Color(0xFF23D19E) else Color(0xFFF5A629),
                             )
                         }
-                        SpatialStatusTag(
-                            text = if (ra.available) "Ready" else "Offline",
-                            accent = if (ra.available) Color(0xFF23D19E) else Color(0xFFF5A629),
+                    }
+                }
+            }
+            val selectedRemote = agentState.remoteAgents.firstOrNull {
+                it.agentId == agentState.selectedRemoteAgentId && it.peerId == agentState.selectedRemotePeerId
+            }
+            if (selectedRemote != null) {
+                Text(
+                    text = if (isZh) {
+                        "向 ${selectedRemote.peerName}:${selectedRemote.agentId} 发送任务"
+                    } else {
+                        "Send task to ${selectedRemote.peerName}:${selectedRemote.agentId}"
+                    },
+                    color = tokens.primaryText.toComposeColor(),
+                    style = SpatialTypography.meta,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextField(
+                        value = remoteTaskPrompt,
+                        onValueChange = { remoteTaskPrompt = it },
+                        placeholder = {
+                            Text(
+                                if (isZh) "输入要交给远端 Agent 的任务…" else "Describe the task for the remote agent…",
+                                color = tokens.secondaryText.toComposeColor(),
+                            )
+                        },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    SpatialGlassButton(
+                        text = if (isZh) "发送任务" else "Send Task",
+                        variant = GlassButtonVariant.PRIMARY,
+                        compact = true,
+                        enabled = settings.allowRemoteControl && remoteTaskPrompt.isNotBlank() && !agentState.remoteTaskRunning,
+                        loading = agentState.remoteTaskRunning,
+                        tooltipText = if (!settings.allowRemoteControl) {
+                            if (isZh) "本机远端控制入口策略已关闭" else "Local remote-control ingress policy is off"
+                        } else {
+                            null
+                        },
+                        onClick = {
+                            val prompt = remoteTaskPrompt.trim()
+                            if (prompt.isNotEmpty()) {
+                                val sent = SpatialAgentCoordinator.sendRemoteTaskFromHub(
+                                    agentId = selectedRemote.agentId,
+                                    peerRef = selectedRemote.peerId,
+                                    prompt = prompt,
+                                )
+                                if (sent) {
+                                    remoteTaskPrompt = ""
+                                }
+                            }
+                        },
+                    )
+                }
+                if (!settings.allowRemoteControl) {
+                    Text(
+                        text = if (isZh) {
+                            "远端任务已禁用：请先开启上方的“允许智能体操控串流、MCP 与远端 Agent”。该开关只是本机 UI/工具入口策略，不是服务端安全边界。"
+                        } else {
+                            "Remote tasks are disabled: enable 'Allow Remote Stream, MCP & A2A Control' above. This switch is only a local UI/tool ingress policy, not a server-side security boundary."
+                        },
+                        color = Color(0xFFF5A629),
+                        style = SpatialTypography.meta,
+                    )
+                }
+                if (agentState.remoteTaskRunning) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SpatialSpinner(sizeDp = 14.dp)
+                        Text(
+                            text = if (isZh) "远端 Agent 正在执行任务…" else "Remote agent is running the task…",
+                            color = tokens.secondaryText.toComposeColor(),
+                            style = SpatialTypography.meta,
+                        )
+                    }
+                }
+                agentState.remoteTaskError?.let { rawError ->
+                    val errorText = when (rawError) {
+                        "REMOTE_CONTROL_DISABLED" -> if (isZh) {
+                            "本机远端控制入口策略已关闭，任务未发送。"
+                        } else {
+                            "Local remote-control ingress policy is disabled; the task was not sent."
+                        }
+                        "NO_CONTEXT" -> if (isZh) "任务失败：应用上下文尚未就绪。" else "Task failed: app context is not ready."
+                        "SDK_UNAVAILABLE" -> if (isZh) "任务失败：AetherDesk SDK 不可用。" else "Task failed: AetherDesk SDK is unavailable."
+                        else -> if (isZh) "任务失败：$rawError" else "Task failed: $rawError"
+                    }
+                    Text(
+                        text = errorText,
+                        color = Color(0xFFEB4752),
+                        style = SpatialTypography.meta,
+                    )
+                }
+                agentState.remoteTaskReply?.let { reply ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(tokens.accentSoft.toComposeColor(alphaScale = 0.38f))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "A2A · ${agentState.remoteTaskAgentId ?: selectedRemote.agentId}",
+                            color = Color(0xFF23D19E),
+                            style = SpatialTypography.badge,
+                        )
+                        Text(
+                            text = reply,
+                            color = tokens.primaryText.toComposeColor(alphaScale = 0.95f),
+                            style = SpatialTypography.body,
                         )
                     }
                 }

@@ -61,7 +61,7 @@ jobs:
     if: always() && github.event_name == 'pull_request'
     needs: [docs, conventions]
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 50
     permissions:
       checks: read
       actions: read
@@ -70,6 +70,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_MERGE_SHA: ${{ github.sha }}
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           python3 -I -B - <<'PY'
@@ -95,14 +96,78 @@ jobs:
           summary = "Agent Review Complete"
 
           def metadata(route):
-              import subprocess
               try:
-                  reply = subprocess.run(["gh", "api", f"repos/{repo}/{route}"], capture_output=True, timeout=10)
-              except subprocess.TimeoutExpired:
-                  raise SystemExit("Review metadata timed out.") from None
-              if reply.returncode:
-                  raise SystemExit("Cannot verify review metadata.")
-              return json.loads(reply.stdout)
+                  with closing(HTTPSConnection("api.github.com", timeout=10)) as api:
+                      api.request(
+                          "GET",
+                          f"/repos/{repo}/{route}",
+                          headers={
+                              "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
+                              "Accept": "application/vnd.github+json",
+                              "User-Agent": "ci-complete",
+                          },
+                      )
+                      with api.getresponse() as response:
+                          if response.status != 200:
+                              raise SystemExit(
+                                  f"Cannot verify review metadata (HTTP {response.status})."
+                              )
+                          payload = response.read()
+              except (OSError, HTTPException):
+                  raise SystemExit("Review metadata request failed or timed out.") from None
+              try:
+                  return json.loads(payload)
+              except (TypeError, ValueError):
+                  raise SystemExit("Cannot parse review metadata.") from None
+
+          def normalize_workflow_path(value):
+              if not isinstance(value, str):
+                  return None
+              raw = value.split("@", 1)[0].strip()
+              marker = ".github/workflows/"
+              index = raw.find(marker)
+              if index < 0:
+                  return None
+              normalized = raw[index:]
+              name = normalized[len(marker):]
+              if not name or "/" in name or "\\" in name:
+                  return None
+              return normalized
+
+          def is_sha40(value):
+              return (
+                  isinstance(value, str)
+                  and len(value) == 40
+                  and all(char in "0123456789abcdef" for char in value)
+              )
+
+          def pull_request_matches(run, number, base, head):
+              pull_requests = run.get("pull_requests")
+              if pull_requests is None or pull_requests == []:
+                  return True
+              if not isinstance(pull_requests, list):
+                  return False
+              matched = False
+              for item in pull_requests:
+                  if not isinstance(item, dict):
+                      return False
+                  item_base, item_head = item.get("base"), item.get("head")
+                  if (
+                      type(item.get("number")) is not int
+                      or item["number"] <= 0
+                      or not isinstance(item_base, dict)
+                      or not isinstance(item_head, dict)
+                      or not is_sha40(item_base.get("sha"))
+                      or not is_sha40(item_head.get("sha"))
+                  ):
+                      return False
+                  if (
+                      item["number"],
+                      item_base["sha"],
+                      item_head["sha"],
+                  ) == (number, base, head):
+                      matched = True
+              return matched
 
           def valid_summary(job):
               # GitHub may attach a standalone check to this run. It cannot stand in for a CI job.
@@ -155,11 +220,122 @@ jobs:
               if cloud:
                   return (origin["event"] == "pull_request_target" and origin["head_sha"] == head
                           and origin["head_branch"] == pr["head"]["ref"]
-                          and origin["path"] == ".github/workflows/pr-agent-review.yml"
+                          and normalize_workflow_path(origin["path"]) == ".github/workflows/pr-agent-review.yml"
                           and origin["display_title"] == f"pr-review-v1-{number}-{head}")
               return (origin["event"] == "workflow_dispatch" and origin["head_sha"] == base and revision == 1
-                      and origin["head_branch"] == "main" and origin["path"] == ".github/workflows/independent-review.yml"
+                      and origin["head_branch"] == "main"
+                      and normalize_workflow_path(origin["path"]) == ".github/workflows/independent-review.yml"
                       and origin["display_title"] == f"local-review-v1-{number}-{head}-{base}")
+
+          def valid_android():
+              """Wait for the latest Android CI run for this PR head/merge and verify both jobs."""
+              with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event:
+                  pr = json.load(event)["pull_request"]
+              head, base, number = pr["head"]["sha"], pr["base"]["sha"], pr["number"]
+              branch = pr["head"]["ref"]
+              merge = os.environ.get("PR_MERGE_SHA") or ""
+              allowed_heads = {head}
+              if merge:
+                  allowed_heads.add(merge)
+              query_shas = list(dict.fromkeys([head] + ([merge] if merge and merge != head else [])))
+              expected_android = {
+                  "Contract matrix",
+                  "Android unit tests, lint and debug APK",
+              }
+              deadline = time.monotonic() + 45 * 60
+              last_state = "no Android CI run found"
+              while time.monotonic() < deadline:
+                  candidates = {}
+                  for sha in query_shas:
+                      runs = metadata(
+                          f"actions/runs?head_sha={sha}&event=pull_request&per_page=100"
+                      )
+                      if not isinstance(runs, dict) or not isinstance(
+                          runs.get("workflow_runs"), list
+                      ):
+                          raise SystemExit("Cannot read Android CI runs.")
+                      for row in runs["workflow_runs"]:
+                          if not isinstance(row, dict):
+                              continue
+                          if normalize_workflow_path(row.get("path")) != ".github/workflows/android.yml":
+                              continue
+                          if type(row.get("id")) is not int or row["id"] <= 0:
+                              raise SystemExit("Android CI run has an invalid id.")
+                          candidates[row["id"]] = row
+                  if candidates:
+                      current = candidates[max(candidates)]
+                      if not (
+                          type(current.get("run_attempt")) is int
+                          and current["run_attempt"] > 0
+                          and is_sha40(current.get("head_sha"))
+                          and current["head_sha"] in allowed_heads
+                          and current.get("head_branch") == branch
+                          and isinstance(current.get("repository"), dict)
+                          and current["repository"].get("full_name") == repo
+                          and current.get("event") == "pull_request"
+                          and normalize_workflow_path(current.get("path")) == ".github/workflows/android.yml"
+                          and pull_request_matches(current, number, base, head)
+                      ):
+                          raise SystemExit(
+                              "Latest Android CI run does not match this pull request."
+                          )
+                      status = current.get("status")
+                      conclusion = current.get("conclusion")
+                      last_state = f"Android CI is {status}/{conclusion}"
+                      if status in ("queued", "in_progress", "waiting", "requested", "pending"):
+                          time.sleep(15)
+                          continue
+                      if status != "completed" or conclusion != "success":
+                          raise SystemExit(
+                              f"Android CI must succeed before CI Complete (got {status}/{conclusion})."
+                          )
+                      page = metadata(
+                          f"actions/runs/{current['id']}/attempts/{current['run_attempt']}/jobs?per_page=100"
+                      )
+                      if not isinstance(page, dict) or not isinstance(
+                          page.get("jobs"), list
+                      ):
+                          raise SystemExit("Cannot read Android CI jobs.")
+                      jobs = page["jobs"]
+                      names = {
+                          job.get("name")
+                          for job in jobs
+                          if isinstance(job, dict)
+                      }
+                      if not (
+                          type(page.get("total_count")) is int
+                          and page["total_count"] == len(jobs)
+                          and all(isinstance(job, dict) for job in jobs)
+                          and len(names) == len(jobs)
+                          and all(
+                              type(job.get("id")) is int and job["id"] > 0
+                              for job in jobs
+                          )
+                          and len({job["id"] for job in jobs}) == len(jobs)
+                          and names == expected_android
+                      ):
+                          raise SystemExit(
+                              "Android CI attempt does not contain exactly the expected jobs."
+                          )
+                      run_head = current["head_sha"]
+                      for job in jobs:
+                          if not (
+                              job.get("status") == "completed"
+                              and job.get("conclusion") == "success"
+                              and type(job.get("run_id")) is int
+                              and job.get("run_id") == current["id"]
+                              and type(job.get("run_attempt")) is int
+                              and job.get("run_attempt") == current["run_attempt"]
+                              and job.get("head_sha") == run_head
+                          ):
+                              raise SystemExit(
+                                  f"Android CI job {job.get('name')!r} did not succeed on this PR head."
+                              )
+                      return
+                  time.sleep(15)
+              raise SystemExit(
+                  f"Timed out waiting for Android CI: {last_state}. Use Re-run all jobs."
+              )
 
           def complete():
               with closing(HTTPSConnection("api.github.com", timeout=10)) as api:
@@ -174,6 +350,10 @@ jobs:
 
               jobs = data["jobs"]
               names = {job["name"] for job in jobs}
+              allowed_heads = {os.environ["PR_HEAD"]}
+              merge = os.environ.get("PR_MERGE_SHA")
+              if merge:
+                  allowed_heads.add(merge)
               if (type(data["total_count"]) is not int or data["total_count"] != len(jobs)
                       or len(names) != len(jobs)
                       or len({j["id"] for j in jobs}) != len(jobs) or not names <= expected | {summary}):
@@ -183,7 +363,7 @@ jobs:
                   if (type(job["id"]) is not int or job["id"] <= 0
                           or type(job["run_id"]) is not int or job["run_id"] != run
                           or type(job["run_attempt"]) is not int or job["run_attempt"] != attempt
-                          or job["head_sha"] != os.environ["PR_HEAD"]):
+                          or job["head_sha"] not in allowed_heads):
                       raise SystemExit("Job identity does not match this PR attempt.")
                   if job["name"] == summary:
                       if not valid_summary(job):
@@ -195,6 +375,9 @@ jobs:
                           ready = False
                       else:
                           raise SystemExit("Every business job must finish successfully.")
+              if not ready:
+                  return False
+              valid_android()
               return ready
 
           try:

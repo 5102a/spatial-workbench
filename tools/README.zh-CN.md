@@ -31,7 +31,13 @@
 ```sh
 python tools/check_docs.py
 python -B tools/test_check_docs.py
+python -I -B tools/check_contract_matrix.py --json
+python -B tools/test_check_contract_matrix.py
 ```
+
+`check_contract_matrix.py` 为只读离线检查（不联网、不启动 Gradle）。它通过 `tomllib` 解析 `apps/agent-workbench/gradle/libs.versions.toml`，并对 Kotlin 源码做词法解析，核对 `com.aetherdesk:aether-client-sdk` 版本锁、`spatial-acp/1.0` 自描述协议与 31 项命令注册、A2A JSON-RPC 处理分支、MCP 客户端声明、Aether Agent Hub SDK 实引用（排除未使用 `import`）、Android 构建入口与 `.github/workflows/android.yml`，以及上游冻结基线常量（`0.3.0`、`aether-tunnel/1`、`127.0.0.1:17860`）。缺失或漂移均以退出码 `1` 如实报告，不会记为通过。
+
+[Android CI 工作流](../.github/workflows/android.yml)在针对 `main` 的 PR 及手动触发时并行运行独立的 `contract-matrix` 与 `android` 作业，不改变 `docs.yml` 中 `CI Complete` 的约定。`android` 作业安装 JDK 17 与 Android SDK 35，以 `--no-daemon --console=plain` 执行 `:spatial-core:test`、`:spatial-agent-core:test`、`:spatial-acp:test`、`:app:testDebugUnitTest`、`:app:lintDebug` 与 `:app:assembleDebug`，在摘要中记录提交 SHA、退出码、APK 字节大小及 SHA-256 哈希，并上传 APK 与测试/Lint 报告。注意：`apps/agent-workbench` 当前从 `mavenLocal()` 解析 `com.aetherdesk:aether-client-sdk:0.6.1`，托管 runner 需配置可访问的 Maven 源或预置依赖制品后方可完成 Gradle 构建。
 
 检查器确认根目录的 README.md、LICENSE、[贡献指南](../CONTRIBUTING.md) 和三个目录的 README.md 存在。它按磁盘上的实际拼写检查 Markdown 链接和图片的相对路径，包括尚未提交的文件。以源文档所在目录为起点，用 `/` 分隔，不要越出仓库或使用本机盘符、`file:` 链接。提交前确认新增的目标文件也已纳入版本控制。
 

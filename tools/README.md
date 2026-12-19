@@ -31,7 +31,13 @@ Run these commands from the [repository root](../README.md) with Python 3.12 or 
 ```sh
 python tools/check_docs.py
 python -B tools/test_check_docs.py
+python -I -B tools/check_contract_matrix.py --json
+python -B tools/test_check_contract_matrix.py
 ```
+
+`check_contract_matrix.py` is read-only and offline (no network, no Gradle). It parses `apps/agent-workbench/gradle/libs.versions.toml` via `tomllib` and lexes Kotlin sources to check the pinned `com.aetherdesk:aether-client-sdk` version, the 31-command `spatial-acp/1.0` registry and self-description, A2A JSON-RPC handlers, MCP client declarations, Aether Agent Hub SDK references (excluding dead imports), Android build entrypoints and `.github/workflows/android.yml`, plus frozen upstream baseline constants (`0.3.0`, `aether-tunnel/1`, `127.0.0.1:17860`). Missing or drifted items exit `1` rather than being reported as passed.
+
+The [Android CI workflow](../.github/workflows/android.yml) runs `contract-matrix` and `android` as independent jobs on pull requests to `main` and manual dispatch, leaving `docs.yml`'s `CI Complete` untouched. The `android` job sets up JDK 17 and Android SDK 35, runs `:spatial-core:test`, `:spatial-agent-core:test`, `:spatial-acp:test`, `:app:testDebugUnitTest`, `:app:lintDebug`, and `:app:assembleDebug` with `--no-daemon --console=plain`, records the commit SHA, exit code, APK byte size, and SHA-256 hash in the step summary, and uploads the APK and test/lint reports. Note: `apps/agent-workbench` currently resolves `com.aetherdesk:aether-client-sdk:0.6.1` from `mavenLocal()`, so hosted runners require a published Maven coordinate or pre-seeded repository artifact to complete the Gradle build.
 
 The checker requires the root README.md, LICENSE, [contributing guide (Chinese)](../CONTRIBUTING.md), and a README.md in each of the three directories. It checks relative links and images in Markdown files against the exact names on disk, including uncommitted files. Use `/` and start from the document's directory. Stay inside the repository and avoid drive letters and `file:` URLs. Include new targets in your commit.
 

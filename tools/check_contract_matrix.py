@@ -355,41 +355,175 @@ def function_tokens(tokens, name):
     return []
 
 
-def _is_private_const(tokens, const_index):
-    """Return True if a `const val` declaration carries the `private` modifier."""
-    scan = const_index - 1
+_MODIFIER_SYMBOLS = {
+    "abstract",
+    "actual",
+    "annotation",
+    "companion",
+    "const",
+    "crossinline",
+    "data",
+    "enum",
+    "expect",
+    "external",
+    "final",
+    "infix",
+    "inline",
+    "inner",
+    "internal",
+    "lateinit",
+    "noinline",
+    "open",
+    "operator",
+    "override",
+    "private",
+    "protected",
+    "public",
+    "sealed",
+    "suspend",
+    "tailrec",
+    "value",
+    "vararg",
+}
+
+
+def _preceding_modifiers(tokens, index):
+    """Return the modifier keywords written immediately before the token at ``index``."""
+    modifiers = set()
+    scan = index - 1
     while scan >= 0:
         token = tokens[scan]
-        if token.value in {"{", "}", ";", ")"}:
+        if token.kind != "symbol" or token.value not in _MODIFIER_SYMBOLS:
             break
-        if token.kind == "symbol":
-            if token.value == "private":
-                return True
-            if token.value in {
-                "public",
-                "internal",
-                "protected",
-                "override",
-                "open",
-                "final",
-                "inline",
-                "external",
-                "expect",
-                "actual",
-                "lateinit",
-                "jvmField",
-            }:
-                scan -= 1
+        modifiers.add(token.value)
+        scan -= 1
+    return modifiers
+
+
+def _expression_end(tokens, start):
+    """Return the last token index of an expression body that starts at ``start``."""
+    if start >= len(tokens):
+        return start
+    depth = 0
+    end = start
+    body_line = tokens[start].line
+    for index in range(start, len(tokens)):
+        token = tokens[index]
+        if token.value in "([{":
+            depth += 1
+        elif token.value in ")]}":
+            if depth == 0:
+                return end
+            depth -= 1
+        elif (
+            depth == 0
+            and index > start
+            and token.line > body_line
+            and token.value not in {".", "?.", ":"}
+        ):
+            return index - 1
+        end = index
+    return end
+
+
+def _function_ranges(tokens):
+    """Return the declaration span of every `fun` declaration in ``tokens``."""
+    functions = []
+    for index in range(len(tokens) - 1):
+        if tokens[index].kind != "symbol" or tokens[index].value != "fun":
+            continue
+        name_index = index + 1
+        while (
+            name_index + 2 < len(tokens)
+            and tokens[name_index].kind == "symbol"
+            and tokens[name_index + 1].value == "."
+            and tokens[name_index + 2].kind == "symbol"
+        ):
+            name_index += 2
+        if tokens[name_index].kind != "symbol":
+            continue
+        name = tokens[name_index].value
+        scan = name_index + 1
+        if scan < len(tokens) and tokens[scan].value == "(":
+            close = _matching_delimiter(tokens, scan)
+            scan = close + 1 if close is not None else len(tokens)
+        while scan < len(tokens) and tokens[scan].value not in {"{", "="}:
+            scan += 1
+        if scan >= len(tokens):
+            continue
+        if tokens[scan].value == "{":
+            end = _matching_delimiter(tokens, scan, "{", "}")
+            if end is None:
                 continue
-            break
-        break
-    return False
+        else:
+            end = _expression_end(tokens, scan + 1)
+        functions.append(
+            {
+                "name": name,
+                "name_index": name_index,
+                "start": index,
+                "end": end,
+                "private": "private" in _preceding_modifiers(tokens, index),
+            }
+        )
+    return functions
 
 
-def _is_const_referenced(tokens, name, declaration_name_index):
-    """Return True if a private constant is referenced in active production code."""
+def _dead_function_spans(tokens):
+    """Return declaration spans of private functions that nothing in the file can reach.
+
+    A function is a root when it is not `private` (other files may call it) or when
+    its name appears outside every function declaration.  Reachability then spreads
+    through the symbols each function mentions, so a `private` helper that is only
+    called by other unreachable `private` helpers stays dead.
+    """
+    functions = _function_ranges(tokens)
+    if not functions:
+        return []
+    declaration_indices = {function["name_index"] for function in functions}
+    outside = set()
+    inside = [[] for _ in functions]
+    for index, token in enumerate(tokens):
+        if token.kind != "symbol" or index in declaration_indices:
+            continue
+        enclosing = [
+            position
+            for position, function in enumerate(functions)
+            if function["start"] <= index <= function["end"]
+        ]
+        if not enclosing:
+            outside.add(token.value)
+            continue
+        for position in enclosing:
+            inside[position].append(token.value)
+    roots = {
+        position
+        for position, function in enumerate(functions)
+        if not function["private"] or function["name"] in outside
+    }
+    by_name = {}
+    for position, function in enumerate(functions):
+        by_name.setdefault(function["name"], []).append(position)
+    reachable = set(roots)
+    queue = list(roots)
+    while queue:
+        position = queue.pop()
+        for name in inside[position]:
+            for target in by_name.get(name, ()):
+                if target not in reachable:
+                    reachable.add(target)
+                    queue.append(target)
+    return [
+        (function["start"], function["end"])
+        for position, function in enumerate(functions)
+        if position not in reachable
+    ]
+
+
+def _is_const_referenced(tokens, name):
+    """Return True when ``name`` is referenced from reachable production code."""
     active = strip_dead_branches(strip_imports(tokens))
-    decl_line = tokens[declaration_name_index].line
+    dead = _dead_function_spans(active)
     for index, token in enumerate(active):
         if token.kind != "symbol" or token.value != name:
             continue
@@ -399,8 +533,9 @@ def _is_const_referenced(tokens, name, declaration_name_index):
             and active[index - 2].value == "const"
             and active[index - 1].kind == "symbol"
             and active[index - 1].value == "val"
-            and token.line == decl_line
         ):
+            continue
+        if any(start <= index <= end for start, end in dead):
             continue
         return True
     return False
@@ -412,7 +547,9 @@ def const_string(tokens, name, allowed_objects=(), allow_top_level=True):
     Top-level declarations are accepted only when ``allow_top_level`` is true.
     Object declarations are accepted only for the explicitly allowed named
     production objects; companion objects are accepted inside explicitly allowed
-    named classes. Unreferenced ``private const val`` declarations are rejected.
+    named classes. Every declaration must be referenced from reachable production
+    code regardless of its visibility: a constant that nothing references, or one
+    referenced only from an unreachable ``private`` function, is rejected.
     """
     scopes = []
     for index in range(len(tokens) - 3):
@@ -448,9 +585,7 @@ def const_string(tokens, name, allowed_objects=(), allow_top_level=True):
                 )
             if not valid_scope:
                 continue
-            if _is_private_const(tokens, index) and not _is_const_referenced(
-                tokens, name, index + 2
-            ):
+            if not _is_const_referenced(tokens, name):
                 continue
             scan = index + 3
             if scan < len(tokens) and tokens[scan].value == ":":
@@ -624,6 +759,67 @@ def _step_condition_problem(step, label):
     return f"{label} step must not be conditional: if: {value!r}"
 
 
+def _is_dependency_test(condition, sdk_variables):
+    """Return True when a shell condition tests the pinned mavenLocal dependency."""
+    references = MAVEN_LOCAL_SDK_PATH in condition or any(
+        re.search(rf"\$\{{?{re.escape(name)}\b", condition) for name in sdk_variables
+    )
+    if not references:
+        return False
+    return bool(
+        re.search(r"(?:^|\s)-(?:d|e|f|s)\b", condition)
+        or re.search(r"\bcompgen\b", condition)
+        or re.search(r"\btest\b", condition)
+    )
+
+
+def _preflight_guards_dependency(run):
+    """Return True when `exit 1` fails inside a real dependency existence test.
+
+    Structure is read from the unquoted text so a quoted decoy cannot pose as a
+    branch, while the condition itself is read with quotes intact so the pinned
+    coordinate and the variable holding it stay visible.
+    """
+    lines = _shell_lines(run)
+    sdk_variables = set()
+    for stripped, _ in lines:
+        assignment = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", stripped)
+        if assignment and MAVEN_LOCAL_SDK_PATH in assignment.group(2):
+            sdk_variables.add(assignment.group(1))
+    branch_pattern = r"^(if|elif|while|until)\s+(.+?)(?:;\s*)?then\s*$"
+    frames = []
+    guarded = False
+    for stripped, unquoted in lines:
+        structure = re.match(branch_pattern, unquoted)
+        if structure:
+            content = re.match(branch_pattern, stripped)
+            condition = (content or structure).group(2)
+            frame = {
+                "dependency": _is_dependency_test(condition, sdk_variables),
+                "negated": bool(re.search(r"(?:^|[\s\[\(])!\s", condition)),
+                "branch": "then",
+            }
+            if structure.group(1) == "elif" and frames:
+                frames[-1] = frame
+            else:
+                frames.append(frame)
+            continue
+        text = unquoted.strip()
+        if text == "else" and frames:
+            frames[-1]["branch"] = "else"
+            continue
+        if re.match(r"^fi\b", text):
+            if frames:
+                frames.pop()
+            continue
+        if re.match(r"^exit\s+1\b", text):
+            for frame in frames:
+                failure_branch = "then" if frame["negated"] else "else"
+                if frame["dependency"] and frame["branch"] == failure_branch:
+                    guarded = True
+    return guarded
+
+
 def exit_capture_problems(run):
     """Validate the explicit `set +e` -> `$?` capture -> `set -e` -> `exit` pattern."""
     problems = []
@@ -795,13 +991,188 @@ def _matching_delimiter(tokens, opening, open_value="(", close_value=")"):
     return None
 
 
+_PAIR_OPERATORS = {"&&", "||", "==", "!=", "<=", ">="}
+_COMPARISON_OPERATORS = {"==", "!=", "<", ">", "<=", ">="}
+_LITERAL_KINDS = {"number", "string", "char"}
+_UNKNOWN = object()
+
+
+def _number_literal(tokens, index):
+    """Return (text, next_index) for a numeric literal starting at ``index``."""
+    position = index
+    sign = ""
+    if (
+        position < len(tokens)
+        and tokens[position].kind == "other"
+        and tokens[position].value in {"-", "+"}
+        and position + 1 < len(tokens)
+        and tokens[position + 1].kind == "other"
+        and tokens[position + 1].value.isdigit()
+    ):
+        sign = tokens[position].value
+        position += 1
+    digits = ""
+    seen_dot = False
+    while position < len(tokens):
+        token = tokens[position]
+        if token.kind == "other" and token.value.isdigit():
+            digits += token.value
+            position += 1
+            continue
+        if (
+            token.kind in {"other", "punct"}
+            and token.value == "."
+            and not seen_dot
+            and position + 1 < len(tokens)
+            and tokens[position + 1].kind == "other"
+            and tokens[position + 1].value.isdigit()
+        ):
+            seen_dot = True
+            digits += "."
+            position += 1
+            continue
+        break
+    if not digits.strip("."):
+        return None, index
+    return sign + digits, position
+
+
+def _condition_atoms(tokens):
+    """Flatten condition tokens, merging two-character operators and numeric literals."""
+    atoms = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        following = tokens[index + 1] if index + 1 < len(tokens) else None
+        if (
+            token.kind in {"punct", "other"}
+            and following is not None
+            and following.kind in {"punct", "other"}
+            and token.value + following.value in _PAIR_OPERATORS
+        ):
+            atoms.append(("op", token.value + following.value))
+            index += 2
+            continue
+        number, next_index = _number_literal(tokens, index)
+        if number is not None:
+            atoms.append(("number", number))
+            index = next_index
+            continue
+        if token.kind in {"string", "char", "symbol"}:
+            atoms.append((token.kind, token.value))
+        else:
+            atoms.append(("op", token.value))
+        index += 1
+    return atoms
+
+
+def _literal_value(kind, value):
+    if kind == "number":
+        try:
+            return float(value) if "." in value else int(value)
+        except ValueError:
+            return _UNKNOWN
+    if kind in {"string", "char"}:
+        return value
+    return _UNKNOWN
+
+
+def _compare_literals(left, right, operator):
+    """Compare two folded literals; return None when the comparison is unknown."""
+    if left is _UNKNOWN or right is _UNKNOWN:
+        return None
+    if isinstance(left, bool) != isinstance(right, bool):
+        return None
+    if isinstance(left, str) != isinstance(right, str):
+        return None
+    if operator == "==":
+        return left == right
+    if operator == "!=":
+        return left != right
+    if not isinstance(left, str):
+        if operator == "<":
+            return left < right
+        if operator == ">":
+            return left > right
+        if operator == "<=":
+            return left <= right
+        if operator == ">=":
+            return left >= right
+    return None
+
+
+def _parse_primary(atoms, index):
+    if index >= len(atoms):
+        return None, index
+    kind, value = atoms[index]
+    if kind == "op" and value == "(":
+        inner, index = _parse_or(atoms, index + 1)
+        if index >= len(atoms) or atoms[index] != ("op", ")"):
+            return None, index
+        return inner, index + 1
+    if kind == "symbol" and value in {"true", "false"}:
+        return value == "true", index + 1
+    if (
+        kind in _LITERAL_KINDS
+        and index + 2 < len(atoms)
+        and atoms[index + 1][0] == "op"
+        and atoms[index + 1][1] in _COMPARISON_OPERATORS
+        and atoms[index + 2][0] in _LITERAL_KINDS
+    ):
+        left = _literal_value(kind, value)
+        right = _literal_value(atoms[index + 2][0], atoms[index + 2][1])
+        return _compare_literals(left, right, atoms[index + 1][1]), index + 3
+    return None, index + 1
+
+
+def _parse_unary(atoms, index):
+    if index < len(atoms) and atoms[index] == ("op", "!"):
+        value, index = _parse_unary(atoms, index + 1)
+        return (None if value is None else not value), index
+    return _parse_primary(atoms, index)
+
+
+def _parse_and(atoms, index):
+    value, index = _parse_unary(atoms, index)
+    while index < len(atoms) and atoms[index] == ("op", "&&"):
+        right, index = _parse_unary(atoms, index + 1)
+        if value is False or right is False:
+            value = False
+        elif value is True and right is True:
+            value = True
+        else:
+            value = None
+    return value, index
+
+
+def _parse_or(atoms, index):
+    value, index = _parse_and(atoms, index)
+    while index < len(atoms) and atoms[index] == ("op", "||"):
+        right, index = _parse_and(atoms, index + 1)
+        if value is True or right is True:
+            value = True
+        elif value is False and right is False:
+            value = False
+        else:
+            value = None
+    return value, index
+
+
+def _fold_condition(tokens):
+    """Constant-fold a condition; return True, False or None when it is unknown."""
+    atoms = _condition_atoms(tokens)
+    if not atoms:
+        return None
+    value, index = _parse_or(atoms, 0)
+    return value if index == len(atoms) else None
+
+
 def _constant_false_condition(tokens, open_index):
     """Return True when the parenthesised condition at ``open_index`` is always false."""
-    arguments = call_arguments(tokens, open_index)
-    if not arguments or len(arguments) != 1:
+    close = _matching_delimiter(tokens, open_index)
+    if close is None:
         return False
-    values = [token.value for token in arguments[0]]
-    return values in (["false"], ["!", "true"])
+    return _fold_condition(tokens[open_index + 1:close]) is False
 
 
 def strip_dead_branches(tokens):
@@ -1800,6 +2171,11 @@ def check_android_build(report, root):
                     )
             if "continue-on-error" in step and step.get("continue-on-error") is not False:
                 problems.append(f"job {job_id} continue-on-error must be false or absent")
+            shell = step.get("shell")
+            if shell is not None and str(shell).strip() != "bash":
+                problems.append(
+                    f"job {job_id} step shell override must keep errexit: {shell!r}"
+                )
             if "if" in step and _is_disabled_condition(step.get("if")):
                 problems.append(
                     f"job {job_id} step must not be disabled with if: {step.get('if')!r}"
@@ -1921,6 +2297,10 @@ def check_android_build(report, root):
             problems.append(problem)
         if not gradle_positions or preflight_index >= min(gradle_positions):
             problems.append("H1 dependency preflight must run before Gradle")
+        if not _preflight_guards_dependency(all_runs[preflight_index][1]):
+            problems.append(
+                "H1 dependency preflight must exit 1 on a failed dependency existence test"
+            )
 
     combined_runs = "\n".join(combined_lines)
 

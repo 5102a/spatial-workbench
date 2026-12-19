@@ -355,13 +355,64 @@ def function_tokens(tokens, name):
     return []
 
 
+def _is_private_const(tokens, const_index):
+    """Return True if a `const val` declaration carries the `private` modifier."""
+    scan = const_index - 1
+    while scan >= 0:
+        token = tokens[scan]
+        if token.value in {"{", "}", ";", ")"}:
+            break
+        if token.kind == "symbol":
+            if token.value == "private":
+                return True
+            if token.value in {
+                "public",
+                "internal",
+                "protected",
+                "override",
+                "open",
+                "final",
+                "inline",
+                "external",
+                "expect",
+                "actual",
+                "lateinit",
+                "jvmField",
+            }:
+                scan -= 1
+                continue
+            break
+        break
+    return False
+
+
+def _is_const_referenced(tokens, name, declaration_name_index):
+    """Return True if a private constant is referenced in active production code."""
+    active = strip_dead_branches(strip_imports(tokens))
+    decl_line = tokens[declaration_name_index].line
+    for index, token in enumerate(active):
+        if token.kind != "symbol" or token.value != name:
+            continue
+        if (
+            index >= 2
+            and active[index - 2].kind == "symbol"
+            and active[index - 2].value == "const"
+            and active[index - 1].kind == "symbol"
+            and active[index - 1].value == "val"
+            and token.line == decl_line
+        ):
+            continue
+        return True
+    return False
+
+
 def const_string(tokens, name, allowed_objects=(), allow_top_level=True):
     """Find `const val NAME [: String] = "..."` in a production scope.
 
     Top-level declarations are accepted only when ``allow_top_level`` is true.
     Object declarations are accepted only for the explicitly allowed named
-    production objects; anonymous objects, classes, functions and companion
-    objects inside unrelated classes are rejected.
+    production objects; companion objects are accepted inside explicitly allowed
+    named classes. Unreferenced ``private const val`` declarations are rejected.
     """
     scopes = []
     for index in range(len(tokens) - 3):
@@ -385,14 +436,35 @@ def const_string(tokens, name, allowed_objects=(), allow_top_level=True):
             if not scopes:
                 valid_scope = allow_top_level
             elif len(scopes) == 1:
-                scope = scopes[0]
-                kind, owner = scope
+                kind, owner = scopes[0]
                 valid_scope = kind == "object" and owner in allowed_objects
+            elif len(scopes) == 2:
+                outer_kind, outer_owner = scopes[0]
+                inner_kind, _ = scopes[1]
+                valid_scope = (
+                    outer_kind == "class"
+                    and outer_owner in allowed_objects
+                    and inner_kind == "companion object"
+                )
             if not valid_scope:
+                continue
+            if _is_private_const(tokens, index) and not _is_const_referenced(
+                tokens, name, index + 2
+            ):
                 continue
             scan = index + 3
             if scan < len(tokens) and tokens[scan].value == ":":
-                scan += 2
+                scan += 1
+                type_parts = []
+                while scan < len(tokens) and tokens[scan].value != "=":
+                    if tokens[scan].kind == "symbol" or tokens[scan].value == ".":
+                        type_parts.append(tokens[scan].value)
+                        scan += 1
+                    else:
+                        break
+                type_name = "".join(type_parts)
+                if type_name not in {"String", "kotlin.String"}:
+                    return ""
             if (
                 scan + 1 < len(tokens)
                 and tokens[scan].kind == "punct"
@@ -404,16 +476,168 @@ def const_string(tokens, name, allowed_objects=(), allow_top_level=True):
     return None
 
 
+def strip_shell_comment(line):
+    """Strip an unquoted shell comment from a single line."""
+    quote = None
+    escaped = False
+    for index, char in enumerate(line):
+        if quote == "'":
+            if char == "'":
+                quote = None
+            continue
+        if quote == '"':
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quote = None
+            continue
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            continue
+        if char == "#" and (index == 0 or line[index - 1] in " \t;&|()"):
+            return line[:index].rstrip()
+    return line.rstrip()
+
+
+def _unquoted_shell_text(line):
+    """Return a comment-stripped line with quoted string contents blanked out."""
+    stripped = strip_shell_comment(line)
+    chars = []
+    quote = None
+    escaped = False
+    for char in stripped:
+        if quote == "'":
+            if char == "'":
+                quote = None
+                chars.append(char)
+            else:
+                chars.append(" ")
+            continue
+        if quote == '"':
+            if escaped:
+                escaped = False
+                chars.append(" ")
+            elif char == "\\":
+                escaped = True
+                chars.append(" ")
+            elif char == '"':
+                quote = None
+                chars.append(char)
+            else:
+                chars.append(" ")
+            continue
+        if escaped:
+            escaped = False
+            chars.append(" ")
+            continue
+        if char == "\\":
+            escaped = True
+            chars.append(" ")
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            chars.append(char)
+            continue
+        chars.append(char)
+    return "".join(chars)
+
+
+SET_PLUS_E_PATTERN = re.compile(
+    r"(?:^|[;&|()]\s*)set\s+(?:-[A-Za-z]*\s+)*(?:\+[A-Za-z]*e[A-Za-z]*|\+o\s+errexit)\b"
+)
+SHELL_CHAINING_PATTERN = re.compile(r"\|\||&&|;")
+DIRECT_CONTRACT_COMMAND = re.compile(
+    r"^python3?\s+(?:-[A-Za-z]+\s+)*tools/check_contract_matrix\.py(?:\s|$)"
+)
+DIRECT_GRADLE_COMMAND = re.compile(r"^bash\s+\./gradlew(?:\s|$)")
+FAILURE_SWALLOW_PATTERNS = (
+    ("|| :", re.compile(r"\|\|\s*:(?:\s|$|;|\)|})")),
+    (
+        "|| true",
+        re.compile(r"\|\|\s*(?:(?:command|builtin)\s+)?(?:/[A-Za-z0-9_./-]*/)?true\b"),
+    ),
+    (
+        "; true",
+        re.compile(r";\s*(?:(?:command|builtin)\s+)?(?:/[A-Za-z0-9_./-]*/)?true\b"),
+    ),
+    ("; :", re.compile(r";\s*:(?:\s|$|;|\)|})")),
+    ("|| exit 0", re.compile(r"\|\|\s*\(?\s*exit\s+0\b")),
+    ("; exit 0", re.compile(r";\s*\(?\s*exit\s+0\b")),
+    ("|| echo/printf", re.compile(r"\|\|\s*(?:echo|printf)\b")),
+    ("|| return 0", re.compile(r"\|\|\s*return\s+0\b")),
+    ("|| { true/:/exit 0 }", re.compile(r"\|\|\s*\{\s*(?:true|:|exit\s+0)\b")),
+)
+SHELL_ASSERTION_PATTERN = re.compile(r"^(?:test\s+-s|\[\[\s+-s)\s+")
+CRITICAL_CHAINING_PATTERN = re.compile(r"\|\||&&|;|\|")
+DEAD_SHELL_BRANCH_PATTERN = re.compile(
+    r"(?:^|[;&|({]\s*)(?:if|elif|while|until)\s+(?:!\s*)?"
+    r"(?:false\b|\[\[\s*false\s*\]\]|\[\s*false\s*\]|\$\{\{\s*false\s*\}\})"
+)
+UNCONDITIONAL_EXIT_PATTERN = re.compile(r"^exit\s+0\s*$")
+MAVEN_LOCAL_SDK_PATH = ".m2/repository/com/aetherdesk/aether-client-sdk/0.6.1"
+REQUIRED_ARTIFACTS = (
+    "app-debug.apk",
+    "testDebugUnitTest/index.html",
+    "lint-results-debug.html",
+    "lint-results-debug.txt",
+    "lint-results-debug.xml",
+    "packages/spatial-core/build/reports/tests/test/index.html",
+    "packages/spatial-agent-core/build/reports/tests/test/index.html",
+    "packages/spatial-acp/build/reports/tests/test/index.html",
+)
+
+
+def _shell_lines(run):
+    """Return (comment-stripped, unquoted) line pairs for a shell script."""
+    lines = []
+    for raw in run.splitlines():
+        stripped = strip_shell_comment(raw).strip()
+        if stripped:
+            lines.append((stripped, _unquoted_shell_text(stripped)))
+    return lines
+
+
+def _is_disabled_condition(value):
+    """Return True when a workflow `if:` expression can never be satisfied."""
+    if not isinstance(value, str):
+        return True
+    normalized = value.strip()
+    if normalized.startswith("${{") and normalized.endswith("}}"):
+        normalized = normalized[3:-2].strip()
+    normalized = re.sub(r"\s+", "", normalized)
+    return normalized in {"false", "!true"}
+
+
+def _step_condition_problem(step, label):
+    """Return a problem when an evidence step may be skipped by its `if:`."""
+    value = step.get("if")
+    if value is None or str(value).strip() == "always()":
+        return None
+    return f"{label} step must not be conditional: if: {value!r}"
+
+
 def exit_capture_problems(run):
     """Validate the explicit `set +e` -> `$?` capture -> `set -e` -> `exit` pattern."""
     problems = []
     lines = [
-        line.strip()
-        for line in run.splitlines()
-        if line.strip() and not line.strip().startswith("#")
+        stripped
+        for raw in run.splitlines()
+        if (stripped := strip_shell_comment(raw).strip())
     ]
     for index, line in enumerate(lines):
-        if not re.match(r"^set\s+\+e(?:\s|$)", line):
+        unquoted = _unquoted_shell_text(line)
+        if not SET_PLUS_E_PATTERN.search(unquoted):
+            continue
+        if not re.fullmatch(r"set\s+\+e", line):
+            problems.append(f"disallowed errexit disable: {line}")
             continue
         if index + 3 >= len(lines):
             problems.append("set +e must be followed by a command, $? capture, and set -e")
@@ -425,12 +649,18 @@ def exit_capture_problems(run):
         if not capture:
             problems.append("set +e must capture the immediately preceding command's $?")
             continue
-        if not re.match(r"^set\s+-e(?:\s|$)", lines[index + 3]):
+        if not re.fullmatch(r"set\s+-e", lines[index + 3]):
             problems.append("set +e must restore set -e immediately after capturing $?")
             continue
+        command_unquoted = _unquoted_shell_text(command)
+        if SHELL_CHAINING_PATTERN.search(command_unquoted):
+            problems.append(
+                f"command under set +e must not chain or swallow errors: {command}"
+            )
+            continue
         if (
-            "check_contract_matrix.py" not in command
-            and not re.match(r"^bash\s+\./gradlew(?:\s|$)", command)
+            not DIRECT_CONTRACT_COMMAND.match(command)
+            and not DIRECT_GRADLE_COMMAND.match(command)
         ):
             problems.append(
                 "set +e must wrap the contract checker or the direct bash ./gradlew command"
@@ -483,8 +713,16 @@ def _brace_scope(tokens, opening):
         scan -= 1
     head = tokens[scan + 1:opening]
     symbols = [item.value for item in head if item.kind == "symbol"]
-    if "class" in symbols or "interface" in symbols:
-        return ("class", None)
+    if "class" in symbols:
+        class_position = next(
+            position for position, item in enumerate(head) if item.value == "class"
+        )
+        class_name = None
+        if class_position + 1 < len(head) and head[class_position + 1].kind == "symbol":
+            class_name = head[class_position + 1].value
+        return ("class", class_name)
+    if "interface" in symbols:
+        return ("interface", None)
     if "fun" in symbols:
         return ("function", None)
     if "companion" in symbols and "object" in symbols:
@@ -541,6 +779,65 @@ def read_text(report, root, relative):
     except (OSError, UnicodeDecodeError) as error:
         report.add(relative, "unreadable", str(error))
         return None
+
+
+def _matching_delimiter(tokens, opening, open_value="(", close_value=")"):
+    """Return the index of the delimiter closing the one at ``opening``."""
+    depth = 0
+    for index in range(opening, len(tokens)):
+        value = tokens[index].value
+        if value == open_value:
+            depth += 1
+        elif value == close_value:
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def _constant_false_condition(tokens, open_index):
+    """Return True when the parenthesised condition at ``open_index`` is always false."""
+    arguments = call_arguments(tokens, open_index)
+    if not arguments or len(arguments) != 1:
+        return False
+    values = [token.value for token in arguments[0]]
+    return values in (["false"], ["!", "true"])
+
+
+def strip_dead_branches(tokens):
+    """Drop `if (false) { ... }` / `while (false) { ... }` branches from a token list.
+
+    Constant-false branches never execute, so evidence placed inside them must
+    not satisfy a contract.  An unbraced dead branch is dropped to the end of
+    its source line.
+    """
+    result = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if (
+            token.kind == "symbol"
+            and token.value in {"if", "while"}
+            and index + 1 < len(tokens)
+            and tokens[index + 1].value == "("
+        ):
+            close = _matching_delimiter(tokens, index + 1)
+            if close is not None and _constant_false_condition(tokens, index + 1):
+                body = close + 1
+                if body < len(tokens) and tokens[body].value == "{":
+                    end = _matching_delimiter(tokens, body, "{", "}")
+                    if end is None:
+                        return result
+                    index = end + 1
+                    continue
+                line = tokens[close].line
+                index = close + 1
+                while index < len(tokens) and tokens[index].line == line:
+                    index += 1
+                continue
+        result.append(token)
+        index += 1
+    return result
 
 
 def strip_imports(tokens):
@@ -676,7 +973,10 @@ def _parse_yaml_scalar(value):
             if pair is None:
                 return _unquote_yaml(value)
             key, entry = pair
-            result[_unquote_yaml(key)] = _parse_yaml_scalar(entry)
+            unquoted_key = _unquote_yaml(key)
+            if unquoted_key in result:
+                raise ValueError(f"duplicate YAML key {unquoted_key!r}")
+            result[unquoted_key] = _parse_yaml_scalar(entry)
         return result
     unquoted = _unquote_yaml(value)
     if unquoted != value:
@@ -723,16 +1023,22 @@ def parse_yaml(text):
         stripped_lines = [
             line[base_indent:] if line.strip() else "" for line in collected
         ]
+        if indicator.endswith("+"):
+            trimmed = stripped_lines
+        else:
+            trimmed = list(stripped_lines)
+            while trimmed and trimmed[-1] == "":
+                trimmed.pop()
         if indicator.startswith(">"):
             parts = []
-            for line in stripped_lines:
+            for line in trimmed:
                 if line:
                     parts.append(line + " ")
                 else:
                     parts.append("\n")
             value = "".join(parts).rstrip()
         else:
-            value = "\n".join(stripped_lines)
+            value = "\n".join(trimmed)
         if not indicator.endswith("-"):
             value += "\n"
         return value, index
@@ -781,6 +1087,7 @@ def parse_yaml(text):
                 index += 1
                 continue
             key, value = pair
+            key = _unquote_yaml(key)
             item = {}
             if value in {"|", "|-", "|+", ">", ">-", ">+"}:
                 item[key], index = read_block_scalar(index + 1, indent + 2, value)
@@ -799,7 +1106,12 @@ def parse_yaml(text):
             tail_index = next_significant(index)
             if tail_index < len(raw_lines) and indent_of(raw_lines[tail_index]) == indent + 2:
                 tail, index = parse_mapping(tail_index, indent + 2)
-                item.update(tail)
+                for tail_key, tail_value in tail.items():
+                    if tail_key in item:
+                        raise ValueError(
+                            f"duplicate YAML key {tail_key!r} at line {tail_index + 1}"
+                        )
+                    item[tail_key] = tail_value
             result.append(item)
         return result, index
 
@@ -820,6 +1132,8 @@ def parse_yaml(text):
                 raise ValueError(f"expected mapping entry at line {index + 1}")
             key, value = pair
             key = _unquote_yaml(key)
+            if key in result:
+                raise ValueError(f"duplicate YAML key {key!r} at line {index + 1}")
             if value in {"|", "|-", "|+", ">", ">-", ">+"}:
                 result[key], index = read_block_scalar(index + 1, indent, value)
                 continue
@@ -1233,7 +1547,7 @@ def check_agent_hub(report, root, acp_commands=None, acp_tokens=None):
     text = read_text(report, root, AGENT_HUB)
     if text is None:
         return
-    tokens = strip_imports(kotlin_tokens(text))
+    tokens = strip_dead_branches(strip_imports(kotlin_tokens(text)))
     symbols = {token.value for token in tokens if token.kind == "symbol"}
     missing_decls = [name for name in AGENT_HUB_DECLARATIONS if name not in symbols]
     if missing_decls:
@@ -1331,7 +1645,7 @@ def check_agent_hub(report, root, acp_commands=None, acp_tokens=None):
 
     acp_missing = []
     if acp_tokens:
-        acp_blocks = registered_acp_lambdas(acp_tokens)
+        acp_blocks = registered_acp_lambdas(strip_dead_branches(acp_tokens))
         for command, function_name in (
             ("a2a.discover_agents", "discoverRemoteAgents"),
             ("a2a.send_task", "sendRemoteA2aTask"),
@@ -1466,6 +1780,8 @@ def check_android_build(report, root):
             problems.append(f"job {job_id} action must be pinned to a 40-character SHA: {uses!r}")
         if "continue-on-error" in job and job.get("continue-on-error") is not False:
             problems.append(f"job {job_id} continue-on-error must be false or absent")
+        if "if" in job and _is_disabled_condition(job.get("if")):
+            problems.append(f"job {job_id} must not be disabled with if: {job.get('if')!r}")
         job_steps = job.get("steps")
         if job_steps is None:
             continue
@@ -1484,6 +1800,29 @@ def check_android_build(report, root):
                     )
             if "continue-on-error" in step and step.get("continue-on-error") is not False:
                 problems.append(f"job {job_id} continue-on-error must be false or absent")
+            if "if" in step and _is_disabled_condition(step.get("if")):
+                problems.append(
+                    f"job {job_id} step must not be disabled with if: {step.get('if')!r}"
+                )
+            run = step.get("run")
+            if not isinstance(run, str):
+                continue
+            # Every job is scanned: an extra job must not swallow failures either.
+            for stripped, unquoted in _shell_lines(run):
+                for label, pattern in FAILURE_SWALLOW_PATTERNS:
+                    if pattern.search(unquoted):
+                        problems.append(f"failure swallowing is forbidden: {label}")
+                if DEAD_SHELL_BRANCH_PATTERN.search(unquoted):
+                    problems.append(f"dead shell branch is forbidden: {stripped}")
+                if UNCONDITIONAL_EXIT_PATTERN.match(unquoted):
+                    problems.append(f"unconditional exit 0 is forbidden: {stripped}")
+                if "gradlew" in stripped and not DIRECT_GRADLE_COMMAND.match(unquoted):
+                    if not re.match(r"^(?:echo|printf|cat)\b", unquoted):
+                        problems.append(
+                            f"Gradle must be invoked directly as bash ./gradlew: {stripped}"
+                        )
+            if any(SET_PLUS_E_PATTERN.search(unquoted) for _, unquoted in _shell_lines(run)):
+                problems.extend(exit_capture_problems(run))
 
     steps = []
     for job_id in expected_jobs:
@@ -1491,50 +1830,55 @@ def check_android_build(report, root):
         if isinstance(job, dict) and isinstance(job.get("steps"), list):
             steps.extend(job["steps"])
 
-    for step in steps:
-        if not isinstance(step, dict):
-            continue
-        run = step.get("run")
-        if not isinstance(run, str):
-            continue
-        for label, pattern in (
-            ("|| :", re.compile(r"\|\|\s*:(?:\s|$|;)")),
-            ("|| true", re.compile(r"\|\|\s*true\b")),
-            ("; true", re.compile(r";\s*true\b")),
-            ("; :", re.compile(r";\s*:(?:\s|$|;)")),
-            ("|| exit 0", re.compile(r"\|\|\s*exit\s+0\b")),
-            ("; exit 0", re.compile(r";\s*exit\s+0\b")),
-        ):
-            if pattern.search(run):
-                problems.append(f"failure swallowing is forbidden: {label}")
-        if re.search(r"^\s*set\s+\+e(?:\s|$)", run, re.MULTILINE):
-            problems.extend(exit_capture_problems(run))
+    all_runs = [
+        (step, step["run"])
+        for step in steps
+        if isinstance(step, dict) and isinstance(step.get("run"), str)
+    ]
 
-    gradle_steps = []
-    gradle_executed = False
-    for step in steps:
-        if not isinstance(step, dict):
-            continue
-        run = step.get("run")
-        if isinstance(run, str) and re.search(r"(?:^|\s)(?:bash\s+)?\./gradlew(?:\s|$)", run):
-            gradle_steps.append(step)
-            for line in run.splitlines():
-                stripped = line.strip()
-                if stripped.startswith("#") or "gradlew" not in stripped:
-                    continue
-                if stripped.startswith(("echo ", "printf ")):
-                    continue
-                if re.match(r"^bash\s+\./gradlew(?:\s|$)", stripped):
-                    gradle_executed = True
-                    if step.get("working-directory") != "apps/agent-workbench":
-                        problems.append("Gradle step must set working-directory: apps/agent-workbench")
-                else:
-                    problems.append(f"Gradle must be invoked directly as bash ./gradlew: {stripped}")
-    if not gradle_steps:
+    gradle_lines = []
+    gradle_positions = []
+    contract_positions = []
+    contract_assertion_positions = []
+    assertion_positions = {}
+    combined_lines = []
+
+    for index, (step, run) in enumerate(all_runs):
+        lines = _shell_lines(run)
+        combined_lines.extend(stripped for stripped, _ in lines)
+        for stripped, unquoted in lines:
+            if DIRECT_GRADLE_COMMAND.match(unquoted):
+                gradle_positions.append(index)
+                gradle_lines.append(stripped)
+                problem = _step_condition_problem(step, "Gradle")
+                if problem:
+                    problems.append(problem)
+                if CRITICAL_CHAINING_PATTERN.search(unquoted):
+                    problems.append(f"Gradle command must not chain or pipe: {stripped}")
+                if step.get("working-directory") != "apps/agent-workbench":
+                    problems.append("Gradle step must set working-directory: apps/agent-workbench")
+            elif DIRECT_CONTRACT_COMMAND.match(unquoted):
+                contract_positions.append(index)
+                problem = _step_condition_problem(step, "contract matrix")
+                if problem:
+                    problems.append(problem)
+                if CRITICAL_CHAINING_PATTERN.search(unquoted):
+                    problems.append(f"contract checker command must not chain or pipe: {stripped}")
+            elif SHELL_ASSERTION_PATTERN.match(unquoted):
+                problem = _step_condition_problem(step, "artifact assertion")
+                if problem:
+                    problems.append(problem)
+                if CRITICAL_CHAINING_PATTERN.search(unquoted):
+                    problems.append(f"artifact assertion must not chain or pipe: {stripped}")
+                for artifact in REQUIRED_ARTIFACTS:
+                    if artifact in stripped:
+                        assertion_positions[artifact] = index
+                if "artifacts/contract-matrix.json" in stripped:
+                    contract_assertion_positions.append(index)
+
+    if not gradle_positions:
         problems.append("missing Gradle execution step")
-    elif not gradle_executed:
-        problems.append("Gradle must be executed as bash ./gradlew, not echoed or embedded in another command")
-    gradle_text = "\n".join(step.get("run", "") for step in gradle_steps)
+    gradle_text = "\n".join(gradle_lines)
     for task in (
         ":spatial-core:test",
         ":spatial-agent-core:test",
@@ -1548,66 +1892,37 @@ def check_android_build(report, root):
         if task not in gradle_text:
             problems.append(f"missing Gradle task/flag: {task}")
 
-    all_runs = [
-        step.get("run")
-        for step in steps
-        if isinstance(step, dict) and isinstance(step.get("run"), str)
-    ]
-    combined_runs = "\n".join(all_runs)
-    # Every expected artifact must be asserted by a shell test and after Gradle.
-    gradle_position = next(
-        (index for index, run in enumerate(all_runs) if "bash ./gradlew" in run),
-        None,
-    )
-    assertion_positions = {}
-    for index, run in enumerate(all_runs):
-        for line in run.splitlines():
-            stripped = line.strip()
-            if re.match(r"^(?:test\s+-s|\[\[\s+-s)\s+", stripped):
-                for artifact in (
-                    "app-debug.apk",
-                    "testDebugUnitTest/index.html",
-                    "lint-results-debug.html",
-                    "lint-results-debug.txt",
-                    "lint-results-debug.xml",
-                    "packages/spatial-core/build/reports/tests/test/index.html",
-                    "packages/spatial-agent-core/build/reports/tests/test/index.html",
-                    "packages/spatial-acp/build/reports/tests/test/index.html",
-                ):
-                    if artifact in stripped:
-                        assertion_positions[artifact] = index
-    for artifact in (
-        "app-debug.apk",
-        "testDebugUnitTest/index.html",
-        "lint-results-debug.html",
-        "lint-results-debug.txt",
-        "lint-results-debug.xml",
-        "packages/spatial-core/build/reports/tests/test/index.html",
-        "packages/spatial-agent-core/build/reports/tests/test/index.html",
-        "packages/spatial-acp/build/reports/tests/test/index.html",
-    ):
+    if not contract_positions:
+        problems.append("missing contract matrix checker command")
+
+    # Every expected artifact must be asserted by a real shell test after Gradle.
+    gradle_position = max(gradle_positions) if gradle_positions else None
+    for artifact in REQUIRED_ARTIFACTS:
         position = assertion_positions.get(artifact)
         if position is None:
             problems.append(f"missing test -s assertion for {artifact}")
         elif gradle_position is None or position <= gradle_position:
             problems.append(f"artifact assertion must run after Gradle: {artifact}")
+
     preflight_index = next(
         (
             index
-            for index, run in enumerate(all_runs)
-            if ".m2/repository/com/aetherdesk/aether-client-sdk/0.6.1" in run
-            and "exit 1" in run
+            for index, (step, run) in enumerate(all_runs)
+            if any(MAVEN_LOCAL_SDK_PATH in stripped for stripped, _ in _shell_lines(run))
+            and any(re.match(r"^exit\s+1\b", unquoted) for _, unquoted in _shell_lines(run))
         ),
-        None,
-    )
-    gradle_index = next(
-        (index for index, run in enumerate(all_runs) if "bash ./gradlew" in run),
         None,
     )
     if preflight_index is None:
         problems.append("missing H1 mavenLocal dependency preflight")
-    elif gradle_index is None or preflight_index >= gradle_index:
-        problems.append("H1 dependency preflight must run before Gradle")
+    else:
+        problem = _step_condition_problem(all_runs[preflight_index][0], "H1 dependency preflight")
+        if problem:
+            problems.append(problem)
+        if not gradle_positions or preflight_index >= min(gradle_positions):
+            problems.append("H1 dependency preflight must run before Gradle")
+
+    combined_runs = "\n".join(combined_lines)
 
     if not any(
         isinstance(step, dict)
@@ -1640,7 +1955,7 @@ def check_android_build(report, root):
         for step in upload_steps
     ):
         problems.append("APK upload must include app-debug.apk")
-    if "test -s artifacts/contract-matrix.json" not in combined_runs:
+    if not contract_assertion_positions:
         problems.append("contract matrix report must be asserted non-empty before upload")
 
     for marker in ("HEAD_SHA", "MERGE_SHA", "BASE_SHA", "head_sha", "merge_sha", "base_sha"):
@@ -1685,7 +2000,7 @@ def check_frozen_constants(report, root):
             )
             continue
         try:
-            tokens = kotlin_tokens(path.read_text(encoding="utf-8"))
+            tokens = strip_dead_branches(kotlin_tokens(path.read_text(encoding="utf-8")))
         except (OSError, UnicodeDecodeError) as error:
             report.add(item_id, "unreadable", f"{relative}: {error}")
             continue

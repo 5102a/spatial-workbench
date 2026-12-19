@@ -218,6 +218,42 @@ def agent_hub_source(
         discover_body = '        val decoy = "AetherStreamBridge.client(ctx) AetherConnectTarget() discoverRemoteAgents()"\n'
         send_body = '        val decoy = "callRemoteAgentRpc() message/send"\n'
         query_body = '        val decoy = "put(method, tasks/cancel, tasks/get)"\n'
+    elif bridge and bridge_style == "dead":
+        discover_body = """\
+        if (false) {
+            val ctx = appContext ?: return emptyList()
+            val client = AetherStreamBridge.client(ctx) ?: return emptyList()
+            val target = AetherConnectTarget(hostId = paired.hostId)
+            return runBlocking {
+                AetherAgentHubClient(client.core).discoverRemoteAgents(target, skillFilter)
+            }
+        }
+        return emptyList()
+"""
+        send_body = """\
+        if (false) {
+            val ctx = appContext ?: return AcpA2aTaskResult(ok = false)
+            val client = AetherStreamBridge.client(ctx) ?: return AcpA2aTaskResult(ok = false)
+            val target = AetherConnectTarget(hostId = targetHostId)
+            val body = jsonObject { put("method", "message/send") }.stringify()
+            return runBlocking {
+                AetherAgentHubClient(client.core).callRemoteAgentRpc(target, agentId, body)
+            }
+        }
+        return AcpA2aTaskResult(ok = false)
+"""
+        query_body = """\
+        if (false) {
+            val ctx = appContext ?: return AcpA2aTaskResult(ok = false)
+            val client = AetherStreamBridge.client(ctx) ?: return AcpA2aTaskResult(ok = false)
+            val target = AetherConnectTarget(hostId = targetHostId)
+            val body = jsonObject { put("method", if (cancel) "tasks/cancel" else "tasks/get") }.stringify()
+            return runBlocking {
+                AetherAgentHubClient(client.core).callRemoteAgentRpc(target, agentId, body)
+            }
+        }
+        return AcpA2aTaskResult(ok = false)
+"""
     else:
         discover_body = "        return emptyList()\n"
         send_body = "        return AcpA2aTaskResult(ok = false)\n"
@@ -888,6 +924,227 @@ class SpatialAgentCoordinator {}
                     "drift",
                     name,
                 )
+
+    def test_workflow_bypass_variants_are_rejected_with_specific_errors(self):
+        gradle_line = (
+            "          bash ./gradlew :spatial-core:test :spatial-agent-core:test "
+            ":spatial-acp:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug "
+            "--no-daemon --console=plain\n"
+        )
+        preflight_body = (
+            "          set -euo pipefail\n"
+            '          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.6.1"\n'
+            '          if [[ ! -d "$sdk_dir" ]]; then\n'
+            '            echo "::error::com.aetherdesk:aether-client-sdk:0.6.1 is not available in mavenLocal."\n'
+            "            exit 1\n"
+            "          fi\n"
+        )
+        variants = (
+            (
+                "gradle_or_echo",
+                workflow_source().replace(
+                    gradle_line,
+                    gradle_line.rstrip("\n") + " || echo ignored\n",
+                    1,
+                ),
+                "failure swallowing is forbidden: || echo/printf",
+            ),
+            (
+                "gradle_or_bin_true",
+                workflow_source().replace(
+                    gradle_line,
+                    gradle_line.rstrip("\n") + " || /bin/true\n",
+                    1,
+                ),
+                "failure swallowing is forbidden: || true",
+            ),
+            (
+                "contract_or_subshell_exit",
+                workflow_source().replace(
+                    "          python3 -I -B tools/check_contract_matrix.py --json > contract-matrix.json\n",
+                    "          python3 -I -B tools/check_contract_matrix.py --json > contract-matrix.json || (exit 0)\n",
+                    1,
+                ),
+                "failure swallowing is forbidden: || exit 0",
+            ),
+            (
+                "assertion_or_echo",
+                workflow_source().replace(
+                    "          test -s apps/agent-workbench/app/build/outputs/apk/debug/app-debug.apk\n",
+                    "          test -s apps/agent-workbench/app/build/outputs/apk/debug/app-debug.apk || echo missing\n",
+                    1,
+                ),
+                "failure swallowing is forbidden: || echo/printf",
+            ),
+            (
+                "command_before_set_plus_e",
+                workflow_source().replace(
+                    "          set +e\n          bash ./gradlew",
+                    "          true; set +e\n          bash ./gradlew",
+                    1,
+                ),
+                "disallowed errexit disable",
+            ),
+            (
+                "set_plus_euo_pipefail",
+                workflow_source().replace(
+                    "          set +e\n          bash ./gradlew",
+                    "          set +euo pipefail\n          bash ./gradlew",
+                    1,
+                ),
+                "disallowed errexit disable",
+            ),
+            (
+                "gradle_step_if_false",
+                workflow_source().replace(
+                    "      - name: Run Gradle unit tests, lint and assembleDebug\n        id: gradle\n",
+                    "      - name: Run Gradle unit tests, lint and assembleDebug\n"
+                    "        if: false\n        id: gradle\n",
+                    1,
+                ),
+                "must not be disabled with if",
+            ),
+            (
+                "commented_contract_assertion",
+                workflow_source().replace(
+                    "          test -s artifacts/contract-matrix.json\n",
+                    "          # test -s artifacts/contract-matrix.json\n",
+                    1,
+                ),
+                "contract matrix report must be asserted non-empty before upload",
+            ),
+            (
+                "gradle_tasks_only_in_comment",
+                workflow_source().replace(
+                    gradle_line,
+                    "          bash ./gradlew help # :spatial-core:test :spatial-agent-core:test "
+                    ":spatial-acp:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug "
+                    "--no-daemon --console=plain\n",
+                    1,
+                ),
+                "missing Gradle task/flag: :spatial-core:test",
+            ),
+            (
+                "dead_preflight_branch",
+                workflow_source().replace(
+                    preflight_body,
+                    "          if false; then exit 1; fi "
+                    "# .m2/repository/com/aetherdesk/aether-client-sdk/0.6.1\n",
+                    1,
+                ),
+                "dead shell branch is forbidden",
+            ),
+            (
+                "extra_job_swallows_failure",
+                workflow_source().replace(
+                    "\n  android:\n",
+                    "\n  extra:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                    "      - name: Extra\n        run: |\n          false || true\n\n  android:\n",
+                    1,
+                ),
+                "failure swallowing is forbidden: || true",
+            ),
+        )
+        for name, text, expected in variants:
+            with self.subTest(case=name):
+                self.assertNotEqual(text, workflow_source(), name)
+                self.write(".github/workflows/android.yml", text)
+                report = build_report(self.root)
+                item = self.status(report, "contract.android.workflow")
+                self.assertEqual(item["status"], "drift", name)
+                self.assertTrue(
+                    any(expected in problem for problem in item["problems"]),
+                    f"{name}: expected {expected!r} in {item['problems']!r}",
+                )
+                self.assertFalse(report.ok, name)
+
+    def test_unreferenced_private_constants_are_rejected(self):
+        self.write(
+            "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
+            "agentcore/loop/PiAgentLoop.kt",
+            a2a_source(baseline=None) + f'\nprivate const val A2A_BASELINE = "{A2A_BASELINE}"\n',
+        )
+        hub = agent_hub_source(alpn=None, gateway=None).replace(
+            "object SpatialAgentCoordinator {\n",
+            "object SpatialAgentCoordinator {\n"
+            f'    private const val TUNNEL_ALPN = "{TUNNEL_ALPN}"\n'
+            f'    private const val GATEWAY_ADDRESS = "{GATEWAY_ADDRESS}"\n',
+            1,
+        )
+        self.assertIn("private const val TUNNEL_ALPN", hub)
+        self.write(
+            "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/"
+            "platform/SpatialAgentCoordinator.kt",
+            hub,
+        )
+        report = build_report(self.root)
+        self.assertFalse(report.ok)
+        for item_id in (
+            "contract.a2a.baselineVersion",
+            "contract.tunnel.alpn",
+            "contract.gateway.loopback",
+        ):
+            with self.subTest(item=item_id):
+                self.assertEqual(self.status(report, item_id)["status"], "missing")
+
+    def test_companion_object_and_qualified_type_constants_are_accepted(self):
+        self.write(
+            "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
+            "agentcore/loop/PiAgentLoop.kt",
+            a2a_source(baseline=None)
+            + "\nclass PiAgentConfig {\n"
+            "    companion object {\n"
+            f'        const val A2A_BASELINE: kotlin.String = "{A2A_BASELINE}"\n'
+            "    }\n"
+            "}\n",
+        )
+        self.write(
+            "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/"
+            "platform/SpatialAgentCoordinator.kt",
+            agent_hub_source(alpn=None, gateway=None).replace(
+                "object SpatialAgentCoordinator {\n",
+                "object SpatialAgentCoordinator {\n"
+                f'    private const val TUNNEL_ALPN: kotlin.String = "{TUNNEL_ALPN}"\n'
+                f'    private const val GATEWAY_ADDRESS = "{GATEWAY_ADDRESS}"\n'
+                "    private val advertisedAlpn = TUNNEL_ALPN\n"
+                "    private val advertisedGateway = GATEWAY_ADDRESS\n",
+                1,
+            ),
+        )
+        report = build_report(self.root)
+        for item_id, expected in (
+            ("contract.a2a.baselineVersion", A2A_BASELINE),
+            ("contract.tunnel.alpn", TUNNEL_ALPN),
+            ("contract.gateway.loopback", GATEWAY_ADDRESS),
+        ):
+            with self.subTest(item=item_id):
+                item = self.status(report, item_id)
+                self.assertEqual(item["status"], "ok", item["detail"])
+                self.assertEqual(item["value"], expected)
+        self.assertTrue(report.ok, report.errors())
+
+    def test_dead_branch_bridge_evidence_is_rejected(self):
+        self.write(
+            "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/"
+            "platform/SpatialAgentCoordinator.kt",
+            agent_hub_source(bridge_style="dead"),
+        )
+        report = build_report(self.root)
+        item = self.status(report, "contract.agentHub.acpBridge")
+        self.assertEqual(item["status"], "missing")
+        self.assertIn(
+            "discoverRemoteAgentsBlocking:AetherStreamBridge.client(",
+            item["missing"],
+        )
+        self.assertIn(
+            "sendRemoteA2aTaskBlocking:callRemoteAgentRpc(",
+            item["missing"],
+        )
+        self.assertIn(
+            "queryOrCancelRemoteTaskBlocking:put(method, tasks/get/tasks/cancel)",
+            item["missing"],
+        )
+        self.assertFalse(report.ok)
 
     def test_missing_files_and_android_workflow_are_reported(self):
         (self.root / "apps/agent-workbench/gradlew").unlink()

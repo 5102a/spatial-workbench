@@ -222,6 +222,32 @@ class WorkflowStaticTest(unittest.TestCase):
                             self.assertRegex(uses, sha_pin)
                         self.assertNotIn("continue-on-error", step)
 
+    def test_docs_workflow_targets_main_and_runs_gate_tests(self):
+        document = parse_yaml(DOCS_WORKFLOW.read_text(encoding="utf-8"))
+        triggers = document["on"]
+        self.assertEqual(triggers["pull_request"]["branches"], ["main"])
+        for path in (DOCS_WORKFLOW, ANDROID_WORKFLOW):
+            with self.subTest(path=path.name):
+                runs = [
+                    step.get("run", "")
+                    for job in parse_yaml(path.read_text(encoding="utf-8"))["jobs"].values()
+                    for step in job.get("steps", [])
+                ]
+                self.assertTrue(
+                    any("tools/test_check_ci_workflows.py" in run for run in runs),
+                    f"{path.name} must run tools/test_check_ci_workflows.py",
+                )
+
+    def test_jobs_do_not_use_unpinned_reusable_workflows_or_continue_on_error(self):
+        sha_pin = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+        for path in (DOCS_WORKFLOW, ANDROID_WORKFLOW):
+            with self.subTest(path=path.name):
+                for name, job in parse_yaml(path.read_text(encoding="utf-8"))["jobs"].items():
+                    uses = job.get("uses")
+                    if uses is not None:
+                        self.assertRegex(uses, sha_pin, name)
+                    self.assertNotIn("continue-on-error", job, name)
+
     def test_embedded_python_scripts_compile(self):
         scripts = embedded_scripts(DOCS_WORKFLOW.read_text(encoding="utf-8"))
         self.assertEqual(len(scripts), 2)

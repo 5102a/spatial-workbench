@@ -1110,5 +1110,239 @@ class ReceiptCheckerTest(unittest.TestCase):
                 self.assertNotEqual(checker.validate_receipt(data), [])
 
 
+    def test_round4_python_quiet_option_and_interpreter_variants_are_rejected(self):
+        for argv in (
+            ["python", "-q", "-m", "pytest", "-k", "foo"],
+            ["python3.12", "-q", "-m", "pytest", "-k", "not slow"],
+            ["python", "-q", "-m", "pytest", "--ignore=tests/a.py"],
+            ["python", "-I", "-q", "-m", "pytest", "-k", "foo"],
+            ["uv", "run", "python", "-q", "-m", "pytest", "-k", "foo"],
+            ["poetry", "run", "python", "-q", "-m", "pytest", "-k", "foo"],
+            ["python", "-x", "-m", "pytest", "-k", "foo"],
+            ["python", "-m", "pytest.__main__", "-k", "foo"],
+            ["pythonw", "-m", "pytest", "-k", "foo"],
+            ["pypy3", "-m", "pytest", "-k", "foo"],
+            ["python3.13t", "-m", "pytest", "-k", "foo"],
+        ):
+            with self.subTest(argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertTrue(
+                    any("pytest test filtering" in error for error in errors), errors
+                )
+        for argv in (
+            ["python", "-q", "-c", "import pytest; pytest.main(['-k', 'foo'])"],
+            ["python", "-q", "-c", "import subprocess; subprocess.run(['pytest'])"],
+            ["python", "-c", "import sys; getattr(__builtins__,'eval')('1')"],
+        ):
+            with self.subTest(inline_argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertTrue(
+                    any("inline Python execution" in error for error in errors), errors
+                )
+        errors = []
+        checker.validate_argv(
+            ["python", "--unknown-python-option", "-m", "pytest", "-k", "foo"],
+            "commands[0].argv",
+            errors,
+        )
+        self.assertTrue(
+            any("unparsed command wrapper option" in error for error in errors), errors
+        )
+        for argv in (
+            ["python", "-q", "-m", "pytest", "tests"],
+            ["python", "-X", "utf8", "-B", "tools/check_docs.py"],
+            ["python", "-B", "-c", "print(1)"],
+        ):
+            with self.subTest(safe_argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertEqual(errors, [], f"unexpected rejection for {argv}: {errors}")
+
+    def test_round4_posix_shell_long_options_fail_closed(self):
+        for argv in (
+            ["bash", "--noediting", "./gradlew", "-x", "test", "build"],
+            ["sh", "--noediting", "gradlew", "-x", "test", "build"],
+            ["bash", "--posix", "--noediting", "./gradlew", "-x", "test", "build"],
+            ["env", "bash", "--noediting", "./gradlew", "--exclude-task", "test", "build"],
+        ):
+            with self.subTest(argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertTrue(
+                    any("Gradle task exclusion" in error for error in errors), errors
+                )
+        for argv in (
+            ["bash", "--unknown-shell-option", "./gradlew", "-x", "test", "build"],
+            ["sh", "--unknown-shell-option", "./gradlew", "-x", "test", "build"],
+        ):
+            with self.subTest(unparsed_argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertTrue(
+                    any("unparsed command wrapper option" in error for error in errors),
+                    errors,
+                )
+        for argv in (
+            ["bash", "--noediting", "./gradlew", "test"],
+            ["bash", "--version"],
+            ["bash", "./gradlew", "test", "--no-daemon"],
+        ):
+            with self.subTest(safe_argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertEqual(errors, [], f"unexpected rejection for {argv}: {errors}")
+
+    def test_round4_windows_shell_wrappers_are_rejected(self):
+        for argv in (
+            ["cmd", "/cpytest"],
+            ["cmd.exe", "/cpytest"],
+            ["cmd", "/s", "/cpytest"],
+            ["cmd", "/s/c", "pytest"],
+            ["cmd", "/kpytest"],
+            ["powershell", "-Com", "pytest; exit 0"],
+            ["pwsh", "-c", "pytest; exit 0"],
+            ["powershell", "-EncodedCommand", "cHl0ZXN0"],
+        ):
+            with self.subTest(argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertTrue(
+                    any("shell string concatenation" in error for error in errors), errors
+                )
+        for argv in (
+            ["powershell", "-NoProfile", "-File", "./gradlew.bat", "-x", "test", "build"],
+            ["pwsh", "-f", "./gradlew.ps1", "-x", "test", "build"],
+        ):
+            with self.subTest(file_argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertTrue(
+                    any("Gradle task exclusion" in error for error in errors), errors
+                )
+        for argv in (
+            ["pwsh", "-File", "./run_tests.ps1", "-k", "foo"],
+            ["powershell", "-UnknownParameter", "./gradlew.bat", "-x", "test"],
+        ):
+            with self.subTest(unparsed_argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertTrue(
+                    any("unparsed command wrapper option" in error for error in errors),
+                    errors,
+                )
+        for argv in (["cmd", "/?"], ["pwsh", "-NoProfile", "-NonInteractive"]):
+            with self.subTest(safe_argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertEqual(errors, [], f"unexpected rejection for {argv}: {errors}")
+
+    def test_round4_other_test_launchers_and_unittest_filters_are_rejected(self):
+        for argv in (
+            ["pdm", "run", "pytest", "-k", "foo"],
+            ["hatch", "run", "pytest", "-k", "foo"],
+            ["hatch", "run", "test:pytest", "-k", "foo"],
+            ["conda", "run", "-n", "env", "pytest", "-k", "foo"],
+        ):
+            with self.subTest(argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertTrue(
+                    any("pytest test filtering" in error for error in errors), errors
+                )
+        for argv in (
+            ["tox", "-e", "py", "--", "-k", "foo"],
+            ["nox", "-s", "tests", "--", "-k", "foo"],
+            ["pdm", "run", "--unknown-option", "pytest", "-k", "foo"],
+        ):
+            with self.subTest(unparsed_argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertTrue(
+                    any("unparsed command wrapper option" in error for error in errors),
+                    errors,
+                )
+        errors = []
+        checker.validate_argv(
+            ["./gradlew", "-Dtest.single=FooTest", "test"], "commands[0].argv", errors
+        )
+        self.assertTrue(
+            any("Gradle test filtering" in error for error in errors), errors
+        )
+        for argv, expected in (
+            (["python", "-m", "unittest", "-k", "foo"], "unittest test filtering"),
+            (["python", "-m", "unittest", "tests.test_a.TestX"], "unittest test selection"),
+        ):
+            with self.subTest(unittest_argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertTrue(any(expected in error for error in errors), errors)
+        for argv in (
+            ["tox", "-e", "py"],
+            ["nox", "-s", "tests"],
+            ["python", "-m", "unittest", "discover"],
+            ["pdm", "run", "pytest", "tests"],
+        ):
+            with self.subTest(safe_argv=argv):
+                errors = []
+                checker.validate_argv(argv, "commands[0].argv", errors)
+                self.assertEqual(errors, [], f"unexpected rejection for {argv}: {errors}")
+
+    def test_round4_sensitive_key_aliases_and_value_patterns_are_rejected(self):
+        for key in (
+            "wifimac", "btmac", "ethmac", "clientip", "hostip", "publicip", "privateip",
+            "hwaddr", "bssid", "wpa_psk", "device_pw", "jwt", "bearer", "session_id",
+            "hmac_key", "passw0rd", "puk", "android_id", "udid",
+        ):
+            with self.subTest(sensitive_key=key):
+                errors = []
+                checker.scan_sensitive_and_markers({"requirement": {key: "SN123ABC"}}, [], errors)
+                self.assertTrue(
+                    any("sensitive field name" in error for error in errors), errors
+                )
+        for value, expected in (
+            ("aa-bb-cc-dd-ee-ff", "device serial or hardware identifier"),
+            ("device_sn=PICO123456", "sensitive device serial identifier"),
+            ("passphrase=mysecret", "plaintext credentials or sensitive data"),
+            ("pin=123456", "plaintext credentials or sensitive data"),
+        ):
+            with self.subTest(value=value):
+                errors = []
+                checker.check_string_value(value, "requirement.notes", errors)
+                self.assertTrue(any(expected in error for error in errors), errors)
+        for key in ("pinned_version", "package_name", "reviewerNotes", "session_count"):
+            with self.subTest(non_sensitive_key=key):
+                errors = []
+                checker.scan_sensitive_and_markers({"requirement": {key: "plain text"}}, [], errors)
+                self.assertEqual(errors, [])
+
+    def test_round4_real_cli_subprocess_rejects_bypasses_and_accepts_positive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for argv, expected in (
+                (["python", "-q", "-m", "pytest", "-k", "foo"], "pytest test filtering"),
+                (["bash", "--noediting", "./gradlew", "-x", "test", "build"], "Gradle task exclusion"),
+                (["cmd", "/cpytest"], "shell string concatenation"),
+                (["python", "-B", "tools/check_docs.py"], None),
+            ):
+                with self.subTest(argv=argv):
+                    data = sample_receipt()
+                    data["commands"][0]["argv"] = argv
+                    path = write_receipt(directory, data)
+                    status, stdout, stderr = run_cli_subprocess([str(path), "--json"])
+                    payload = json.loads(stdout)
+                    self.assertEqual(stderr, "")
+                    if expected is None:
+                        self.assertEqual(status, 0, payload)
+                        self.assertEqual(payload, {"valid": True, "errors": []})
+                    else:
+                        self.assertEqual(status, 1, payload)
+                        self.assertFalse(payload["valid"])
+                        self.assertTrue(
+                            any(expected in error for error in payload["errors"]),
+                            payload,
+                        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -87,6 +87,9 @@ SENSITIVE_KEY_EXACT = {
     "login_pass", "auth_pass", "db_pass", "user_pass", "admin_pass",
     "wifi_pass", "ssh_pass", "root_pass", "access_code", "auth_code",
     "otp", "mfa", "mfa_code", "totp",
+    "wifimac", "btmac", "ethmac", "clientip", "hostip", "publicip", "privateip",
+    "hwaddr", "bssid", "wpa_psk", "device_pw", "jwt", "bearer", "session_id",
+    "sessionid", "hmac_key", "passw0rd", "puk", "android_id", "androidid", "udid",
 }
 SENSITIVE_KEY_SEGMENTS = {
     "token", "cookie", "cookies", "password", "passwd", "pwd", "authorization",
@@ -95,6 +98,7 @@ SENSITIVE_KEY_SEGMENTS = {
     "ipaddr", "macaddr", "passphrase", "passphrases",
     "passcode", "passcodes", "pin", "pins", "pincode", "pincodes", "privkey",
     "privatekey", "signingkey", "sessionkey", "otp", "mfa", "totp",
+    "jwt", "bearer", "bssid", "hwaddr", "udid", "puk", "psk",
 }
 SENSITIVE_KEY_PHRASES = (
     "private_key", "priv_key", "api_key", "access_key", "secret_key", "signing_key",
@@ -104,7 +108,9 @@ SENSITIVE_KEY_PHRASES = (
     "serial_number", "device_sn", "device_mac", "device_ip", "mac_address",
     "ip_address", "mac_addr", "ip_addr", "login_pass", "access_code",
     "auth_code", "mfa_code", "session_key", "license_key", "recovery_key",
-    "backup_key",
+    "backup_key", "wpa_psk", "hmac_key", "session_id", "android_id", "device_pw",
+    "wifi_mac", "bt_mac", "eth_mac", "client_ip", "host_ip", "public_ip",
+    "private_ip", "passw0rd",
 )
 SENSITIVE_FIELD_FRAGMENTS = (
     "token", "password", "passwd", "secret", "apikey", "privatekey", "privkey",
@@ -113,6 +119,9 @@ SENSITIVE_FIELD_FRAGMENTS = (
     "macaddr", "ipaddr", "devicesn", "devicemac", "deviceip", "manualpass",
     "signingkey", "accesskey", "secretkey", "sessionkey", "loginpass",
     "accesscode", "authcode", "mfacode",
+    "wifimac", "btmac", "ethmac", "clientip", "hostip", "publicip", "privateip",
+    "hwaddr", "bssid", "wpapsk", "devicepw", "hmackey", "sessionid", "androidid",
+    "passw0rd", "bearer", "jwt",
 )
 FORBIDDEN_MARKER_KEYS = {
     "manual", "manual_pass", "manual_passed", "manual_pass_marker", "hand_filled",
@@ -137,8 +146,25 @@ SHELLS = {
 }
 POSIX_SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "csh", "tcsh"}
 POWERSHELL_SHELLS = {"powershell", "pwsh"}
-POWERSHELL_COMMAND_FLAGS = {
-    "-c", "-command", "-encodedcommand", "-enc", "-e", "-ec",
+# powershell.exe and pwsh resolve parameters by unique prefix, so every prefix of
+# a parameter name is a valid spelling. "value" parameters consume one operand.
+POWERSHELL_PARAMETERS = {
+    "command": "value",
+    "encodedcommand": "value",
+    "file": "value",
+    "executionpolicy": "value",
+    "inputformat": "value",
+    "outputformat": "value",
+    "windowstyle": "value",
+    "workingdirectory": "value",
+    "help": "switch",
+    "mta": "switch",
+    "noexit": "switch",
+    "nologo": "switch",
+    "noninteractive": "switch",
+    "noprofile": "switch",
+    "sta": "switch",
+    "version": "switch",
 }
 SUPPRESSION = re.compile(
     r"@(?:Ignore|Disabled|Suppress(?:Warnings)?|unittest\.skip\w*)\b"
@@ -237,11 +263,81 @@ APP_RUNNER_SWITCHES = {
 GRADLE_EXECUTABLES = {"gradle", "gradlew", "gradlew.sh"}
 PYTEST_EXECUTABLES = {"pytest", "py.test"}
 PYTEST_VERSIONED = re.compile(r"^pytest-\d+(?:\.\d+)*$")
-PYTHON_EXECUTABLE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|py)$")
+PYTHON_EXECUTABLE = re.compile(r"^(?:py|pypy3?|pythonw?)(?:\d+(?:\.\d+)*)?t?$")
 PYTHON_INLINE_RISK = re.compile(
     r"(?i)\b(?:pytest|unittest|gradle|gradlew|subprocess|os\.(?:system|popen|exec\w*)"
-    r"|importlib|__import__|exec\s*\(|eval\s*\()"
+    r"|importlib|__import__|runpy|pty|getattr\s*\(|globals\s*\(\s*\)|compile\s*\("
+    r"|__builtins__|exec\s*\(|eval\s*\()"
 )
+UNITTEST_FILTER_FLAGS = {
+    "-k", "-p", "--pattern", "-s", "--start-directory",
+    "-t", "--top-level-directory",
+}
+UNITTEST_FILTER_PREFIXES = (
+    "-k", "-p", "-s", "-t", "--pattern=", "--start-directory=",
+    "--top-level-directory=",
+)
+GRADLE_TEST_PROPERTY = re.compile(r"(?i)^-(?:d|p)(?:test|tests)[._][a-z0-9_.-]*")
+TEST_LAUNCHERS = {"pdm", "hatch", "conda", "tox", "nox"}
+TEST_LAUNCHER_SWITCHES = {
+    "pdm": {
+        "-q", "--quiet", "-v", "--verbose", "-h", "--help", "-V", "--version",
+        "--no-cache", "--no-lock", "--frozen-lockfile", "--use-env", "--no-self",
+        "--no-isolation", "--clean", "--no-editable",
+    },
+    "hatch": {
+        "-q", "--quiet", "-v", "--verbose", "-h", "--help", "-V", "--version",
+        "--no-color", "--color", "--no-cache", "--no-envs", "--force", "--clean",
+    },
+    "conda": {
+        "-V", "--version", "-h", "--help", "--json", "-q", "--quiet", "-v",
+        "--verbose", "-y", "--yes", "--no-plugins", "--no-default-pkgs",
+        "--override-channels", "--show-channel-urls", "--offline",
+    },
+    "tox": {
+        "-v", "--verbose", "-q", "--quiet", "-h", "--help", "--version",
+        "--no-provision", "--skip-pkg-install", "--develop", "--recreate", "-r",
+        "--list-dependencies", "--parallel-no-spinner", "--no-spinner",
+    },
+    "nox": {
+        "-v", "--verbose", "-q", "--quiet", "-h", "--help", "--version",
+        "-r", "--reuse-existing-virtualenvs", "--no-install", "--install-only",
+        "--list", "--list-sessions", "--stop-on-first-error",
+        "--no-error-on-missing-interpreters", "-R", "--no-venv",
+    },
+}
+TEST_LAUNCHER_VALUE_OPTIONS = {
+    "pdm": {"-p", "--project", "--config", "--python", "--lockfile", "--cache-dir"},
+    "hatch": {"--config", "--project", "--cache-dir", "--data-dir", "--dir", "--env"},
+    "conda": {
+        "-n", "--name", "-p", "--prefix", "--config-file", "--cwd", "--envs-path",
+        "--solver", "-c", "--channel",
+    },
+    "tox": {
+        "-e", "--envlist", "-c", "--conf", "--result-json", "-p", "--parallel",
+        "-x", "--override", "--root", "--workdir", "--devenv", "--package",
+    },
+    "nox": {
+        "-s", "--session", "-f", "--force-python", "--noxfile", "-p", "--python",
+        "--default-venv-backend", "--venv-backend", "--envdir",
+    },
+}
+TEST_LAUNCHER_RUN_SWITCHES = {
+    "pdm": {
+        "-s", "--site-packages", "--no-lock", "--frozen-lockfile", "--clean",
+        "-v", "--verbose", "-q", "--quiet", "--no-self", "--no-isolation",
+    },
+    "hatch": {"--force", "--clean", "--no-cache", "-v", "--verbose", "-q", "--quiet"},
+    "conda": {
+        "--no-capture-output", "--live-stream", "--no-rc",
+        "--debug-wrapper-scripts", "--dev",
+    },
+}
+TEST_LAUNCHER_RUN_VALUE_OPTIONS = {
+    "pdm": {"--venv", "-p", "--project", "--config", "--python"},
+    "hatch": {"--env", "-e", "--project", "--config", "--python", "--path"},
+    "conda": {"-n", "--name", "-p", "--prefix", "--cwd", "--executable", "--envs-path"},
+}
 ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 PYTEST_FILTER_FLAGS = {
     "-k", "-m", "--ignore", "--ignore-glob", "--deselect", "--lf",
@@ -263,7 +359,10 @@ POSIX_OPTION_VALUE_FLAGS = {"-o", "+o", "-O", "+O"}
 POSIX_LONG_VALUE_OPTIONS = {"--rcfile", "--init-file"}
 POSIX_LONG_SWITCHES = {
     "--login", "--noprofile", "--norc", "--posix", "--verbose",
-    "--restricted", "--debugger",
+    "--restricted", "--debugger", "--noediting", "--noglob", "--nohup",
+    "--help", "--version", "--interactive", "--noexec", "--no-rcs",
+    "--emacs", "--vi", "--dump-strings", "--dump-po-strings",
+    "--dump-functions", "--pretty-print",
 }
 MANUAL_MARKER = re.compile(
     r"(?i)(?<![a-z0-9])(?:manual[-_ ]?pass(?:ed)?|hand[-_ ]?filled|handwritten|"
@@ -284,19 +383,27 @@ AUTH_HEADER = re.compile(
 BEARER = re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}")
 ASSIGNMENT = re.compile(
     r"(?i)(?<![a-z0-9])(?:[a-z0-9_-]*(?:passwords?|passwd|pwd|tokens?|secrets?|cookies?)"
-    r"|api[_-]?keys?|authorization|credentials?)\s*[:=]\s*[\"']?[^\s\"',;&]{4,}"
+    r"|api[_-]?keys?|authorization|credentials?"
+    r"|passphrases?|passcodes?|pins?|jwt|bearer|session[_-]?id|hmac[_-]?key"
+    r"|wpa[_-]?psk|device[_-]?pw|bssid|hwaddr|udid|android[_-]?id|device[_-]?sn"
+    r"|(?:wifi|bt|eth)[_-]?mac|mac[_-]?addr(?:ess)?"
+    r"|(?:client|host|public|private)[_-]?ip|ip[_-]?addr(?:ess)?)"
+    r"\s*[:=]\s*[\"']?[^\s\"',;&]{4,}"
 )
 URL_CREDENTIALS = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@")
 PERSONAL_PATH = re.compile(
     r"(?i)(?:[A-Za-z]:[\\/]Users[\\/][^\\/\s]+|/(?:Users|home)/[^/\s]+)"
 )
 SERIAL_ASSIGNMENT = re.compile(
-    r"(?i)\b(?:serial(?:[_-]?number)?|device[_-]?serial|sn|imei|meid)"
+    r"(?i)\b(?:serial(?:[_-]?number)?|device[_-]?serial|device[_-]?sn|sn|imei|meid)"
     r"\s*[:=]\s*[\"']?[A-Za-z0-9-]{4,}"
 )
 SERIAL_LABEL = re.compile(r"(?i)\b(?:s/n|sn)\s*[:#]?\s*[A-Z0-9-]{8,}\b")
 IMEI_NUMBER = re.compile(r"(?<!\d)\d{14,15}(?!\d)")
 MAC_ADDRESS = re.compile(r"(?i)\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b")
+MAC_ADDRESS_HYPHEN = re.compile(
+    r"(?i)(?<![0-9a-f:-])(?:[0-9a-f]{2}-){5}[0-9a-f]{2}(?![0-9a-f:-])"
+)
 IPV4_CANDIDATE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 IPV6_CANDIDATE = re.compile(
     r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])"
@@ -615,6 +722,7 @@ def check_string_value(value, field, errors):
         SERIAL_LABEL.search(normalized_value)
         or IMEI_NUMBER.search(normalized_value)
         or MAC_ADDRESS.search(normalized_value)
+        or MAC_ADDRESS_HYPHEN.search(normalized_value)
     ):
         add_error(errors, field, "contains a sensitive device serial or hardware identifier")
 
@@ -783,7 +891,7 @@ def executable_name(value):
     if not is_nonempty_string(value):
         return ""
     executable = value.strip().replace("\\", "/").rsplit("/", 1)[-1].lower()
-    for suffix in (".exe", ".cmd", ".bat", ".com"):
+    for suffix in (".exe", ".cmd", ".bat", ".com", ".ps1"):
         if executable.endswith(suffix):
             executable = executable[: -len(suffix)]
             break
@@ -795,14 +903,20 @@ def is_env_assignment(value):
 
 
 def is_python_executable(value):
-    executable = executable_name(value)
-    if PYTHON_EXECUTABLE.fullmatch(executable):
-        return True
-    return bool(re.fullmatch(r"(?:py|python)\d+(?:\.\d+)?", executable))
+    """Recognize CPython, pythonw, PyPy, free-threaded, and py launcher names."""
+    return bool(PYTHON_EXECUTABLE.fullmatch(executable_name(value)))
 
 
 def is_pytest_executable(name):
     return name in PYTEST_EXECUTABLES or bool(PYTEST_VERSIONED.fullmatch(name))
+
+
+def pytest_module_name(value):
+    """Return the canonical pytest runner name for a module operand, or None."""
+    module = executable_name(value)
+    if module.endswith(".__main__"):
+        module = module[: -len(".__main__")]
+    return module if is_pytest_executable(module) else None
 
 
 def consume_variadic_value_options(items, start, option):
@@ -1158,72 +1272,73 @@ def consume_launcher_options(items, start, switches=(), value_options=()):
 
 
 def consume_python_options(items):
-    """Return the index of Python's script/module/command argument, or None."""
-    value_flags = {"-w", "-x", "-q"}
-    switch_letters = set("bBdEhiIOPqRsSuvV?")
+    """Return (operand_index, unparsed_option) for a Python interpreter argv.
+
+    Option handling is case-sensitive: only ``-X``, ``-W`` and the legacy
+    ``-Q`` take a value, while ``-q``, ``-x`` and ``-w`` are plain switches, so
+    ``python -q -m pytest`` keeps ``-m`` visible. Unknown options return
+    ``unparsed_option`` so callers fail closed instead of silently skipping the
+    interpreter's module or command operand.
+    """
+    value_flags = {"-W", "-X", "-Q"}
+    switch_letters = set("bBdEhiIOPqRsSuvVxw?")
     switches = {
         "-b", "-B", "-d", "-E", "-h", "--help", "-i", "-I", "-O", "-OO",
         "-P", "-q", "-R", "-s", "-S", "-u", "-v", "-V", "--version",
-        "-?", "--",
+        "-?", "-x", "-w",
     }
-    lowered_switches = {item.lower() for item in switches}
     is_py_launcher = executable_name(items[0]) == "py" if items else False
     index = 1
     while index < len(items):
         candidate = items[index]
         if not isinstance(candidate, str):
-            return None
+            return None, "<non-string argument>"
         token = candidate.strip()
-        lowered = token.lower()
-        if lowered in {"-c", "-m", "--command"}:
-            return index
-        if lowered.startswith("-m") and len(token) > 2:
-            return index
-        if lowered.startswith("-c") and len(token) > 2:
-            return index
-        if is_py_launcher and re.fullmatch(r"-(?:\d+(?:\.\d+)*(?:-\d+)?|v:\S+)", lowered):
+        if token == "--":
+            return (index + 1 if index + 1 < len(items) else None), None
+        if token in {"-c", "-m", "--command"}:
+            return index, None
+        if token.startswith(("-m", "-c")) and len(token) > 2:
+            return index, None
+        if is_py_launcher and re.fullmatch(r"-(?:\d+(?:\.\d+)*(?:-\d+)?|v:\S+)", token):
             index += 1
             continue
-        if lowered in value_flags or lowered == "--check-hash-based-pycs":
+        if token in value_flags or token == "--check-hash-based-pycs":
             if index + 1 >= len(items) or not isinstance(items[index + 1], str):
-                return None
+                return None, token
             index += 2
             continue
-        if lowered.startswith("--check-hash-based-pycs="):
+        if token.startswith("--check-hash-based-pycs="):
             index += 1
             continue
-        if lowered.startswith(("-x", "-w", "-q")) and len(token) > 2:
+        if token in switches:
             index += 1
             continue
-        if lowered in lowered_switches:
-            if lowered == "--":
-                return index + 1 if index + 1 < len(items) else None
-            index += 1
-            continue
+        if token.startswith("--"):
+            return None, token
         if re.fullmatch(r"-[A-Za-z0-9?]+", token) and len(token) > 2:
             letters = token[1:]
             position = 0
             while position < len(letters):
                 ch = letters[position]
-                low_ch = ch.lower()
-                if low_ch in {"m", "c"}:
-                    return index
-                if low_ch in {"x", "w", "q"} and ch != "q":
-                    # Attached value for -X / -W / -Q consumes the rest of this token (or next operand).
+                if ch in {"m", "c"}:
+                    return index, None
+                if ch in {"X", "W", "Q"}:
+                    # Attached value consumes the rest of this token or the next operand.
                     if position + 1 == len(letters):
                         if index + 1 >= len(items) or not isinstance(items[index + 1], str):
-                            return None
+                            return None, token
                         index += 1
                     break
                 if ch not in switch_letters:
-                    return None
+                    return None, token
                 position += 1
             index += 1
             continue
-        if lowered.startswith("-"):
-            return None
-        return index
-    return None
+        if token.startswith("-"):
+            return None, token
+        return index, None
+    return None, None
 
 
 def execute_launcher_command(items, index):
@@ -1514,13 +1629,37 @@ def command_invocations(argv):
         invocations.append((items, executable, depth))
         # Shells that execute a script path still expose the real wrapped argv.
         if executable in POSIX_SHELLS:
-            script_index = posix_shell_script_index(items)
+            script_index, unparsed = posix_shell_script_index(items)
+            if unparsed is not None:
+                invocations.append(([LAUNCHER_UNPARSED] + items[1:], LAUNCHER_UNPARSED, depth))
+                continue
             if script_index is not None and script_index < len(items):
                 script = items[script_index]
                 if isinstance(script, str):
                     script_name = executable_name(script)
                     if script_name in GRADLE_EXECUTABLES or is_pytest_executable(script_name):
                         queue.append(([script_name] + items[script_index + 1:], depth + 1))
+            continue
+        if executable in POWERSHELL_SHELLS:
+            script_index, unparsed = powershell_script_index(items)
+            if unparsed is not None:
+                invocations.append(([LAUNCHER_UNPARSED] + items[1:], LAUNCHER_UNPARSED, depth))
+                continue
+            if script_index is not None and script_index < len(items):
+                script = items[script_index]
+                script_name = executable_name(script) if isinstance(script, str) else ""
+                if script_name in GRADLE_EXECUTABLES or is_pytest_executable(script_name):
+                    queue.append(([script_name] + items[script_index + 1:], depth + 1))
+                else:
+                    # An arbitrary PowerShell script cannot be inspected.
+                    invocations.append(([LAUNCHER_UNPARSED] + items[1:], LAUNCHER_UNPARSED, depth))
+            continue
+        if executable in TEST_LAUNCHERS:
+            command = test_launcher_command(items, executable)
+            if command is None:
+                invocations.append(([LAUNCHER_UNPARSED] + items[1:], LAUNCHER_UNPARSED, depth))
+            elif command:
+                queue.append((command, depth + 1))
             continue
         if executable == "find":
             for command in find_exec_commands(items):
@@ -1581,59 +1720,72 @@ def command_invocations(argv):
                 queue.append((command, depth + 1))
             continue
         if is_python_executable(items[0]):
-            index = consume_python_options(items)
-            if index is not None and index < len(items):
-                token = items[index].strip()
-                lowered = token.lower()
-                if lowered in {"-c", "--command"}:
-                    code = items[index + 1] if index + 1 < len(items) and isinstance(items[index + 1], str) else ""
-                    if PYTHON_INLINE_RISK.search(code):
-                        invocations.append((items[index:], "python-inline-risk", depth))
-                    continue
-                if re.fullmatch(r"-[A-Za-z0-9?]*c", token):
-                    code = items[index + 1] if index + 1 < len(items) and isinstance(items[index + 1], str) else ""
-                    if PYTHON_INLINE_RISK.search(code):
-                        invocations.append((items[index:], "python-inline-risk", depth))
-                    continue
-                if lowered.startswith("-c") and len(token) > 2:
-                    if PYTHON_INLINE_RISK.search(token[2:]):
-                        invocations.append((items[index:], "python-inline-risk", depth))
-                    continue
-                if lowered == "-m" or re.fullmatch(r"-[A-Za-z0-9?]*m", token):
-                    if index + 1 < len(items) and isinstance(items[index + 1], str):
-                        module = executable_name(items[index + 1])
-                        if is_pytest_executable(module):
-                            queue.append(([module] + items[index + 2:], depth + 1))
-                    continue
-                bundled_m = re.fullmatch(r"-[A-Za-z0-9?]*m(.+)", token)
-                if bundled_m:
-                    module = executable_name(bundled_m.group(1))
-                    if is_pytest_executable(module):
-                        queue.append(([module] + items[index + 1:], depth + 1))
-                    continue
+            index, unparsed = consume_python_options(items)
+            if unparsed is not None:
+                invocations.append(([LAUNCHER_UNPARSED] + items[1:], LAUNCHER_UNPARSED, depth))
+                continue
+            if index is None or index >= len(items):
+                continue
+            token = items[index].strip()
+            lowered = token.lower()
+            if lowered in {"-c", "--command"}:
+                code = items[index + 1] if index + 1 < len(items) and isinstance(items[index + 1], str) else ""
+                if PYTHON_INLINE_RISK.search(code):
+                    invocations.append((items[index:], "python-inline-risk", depth))
+                continue
+            if re.fullmatch(r"-[A-Za-z0-9?]*c", token):
+                code = items[index + 1] if index + 1 < len(items) and isinstance(items[index + 1], str) else ""
+                if PYTHON_INLINE_RISK.search(code):
+                    invocations.append((items[index:], "python-inline-risk", depth))
+                continue
+            if lowered.startswith("-c") and len(token) > 2:
+                if PYTHON_INLINE_RISK.search(token[2:]):
+                    invocations.append((items[index:], "python-inline-risk", depth))
+                continue
+            if lowered == "-m" or re.fullmatch(r"-[A-Za-z0-9?]*m", token):
+                if index + 1 < len(items) and isinstance(items[index + 1], str):
+                    module = executable_name(items[index + 1])
+                    runner = pytest_module_name(module)
+                    if runner is not None:
+                        queue.append(([runner] + items[index + 2:], depth + 1))
+                    elif module == "unittest":
+                        queue.append(([module] + items[index + 2:], depth + 1))
+                continue
+            bundled_m = re.fullmatch(r"-[A-Za-z0-9?]*m(.+)", token)
+            if bundled_m:
+                module = executable_name(bundled_m.group(1))
+                runner = pytest_module_name(module)
+                if runner is not None:
+                    queue.append(([runner] + items[index + 1:], depth + 1))
+                elif module == "unittest":
+                    queue.append(([module] + items[index + 1:], depth + 1))
+                continue
             continue
     return invocations
 
 
 def posix_shell_script_index(items):
-    """Return the script operand index, consuming shell options with values.
+    """Return (script_operand_index, unparsed_option) for a POSIX shell argv.
 
     POSIX shells accept bundled switches such as ``-euo pipefail`` and option
     values via separate or attached operands (``-o pipefail``, ``-Oextglob``).
-    Returns None when no unambiguous script operand can be located.
+    ``script_operand_index`` is None when no script operand exists, that is for
+    an interactive shell, a version query, or a ``-c`` command string. An
+    unrecognized or incomplete option returns ``unparsed_option`` so callers
+    fail closed instead of guessing where the wrapped command begins.
     """
     index = 1
     while index < len(items):
         token = items[index]
         if not isinstance(token, str):
-            return None
+            return None, "<non-string argument>"
         text = token.strip()
         lowered = text.lower()
         if lowered == "--":
-            return index + 1 if index + 1 < len(items) else None
+            return (index + 1 if index + 1 < len(items) else None), None
         if lowered in POSIX_OPTION_VALUE_FLAGS:
             if index + 1 >= len(items) or not isinstance(items[index + 1], str):
-                return None
+                return None, text
             index += 2
             continue
         if len(lowered) > 2 and lowered[:2] in POSIX_OPTION_VALUE_FLAGS:
@@ -1641,7 +1793,7 @@ def posix_shell_script_index(items):
             continue
         if lowered in {"--rcfile", "--init-file"}:
             if index + 1 >= len(items) or not isinstance(items[index + 1], str):
-                return None
+                return None, text
             index += 2
             continue
         if lowered.startswith(("--rcfile=", "--init-file=")):
@@ -1649,19 +1801,18 @@ def posix_shell_script_index(items):
             continue
         if text.startswith("--"):
             if "=" in text:
+                # An attached value cannot swallow the next operand.
                 index += 1
                 continue
-            # Long shell switches are safe to skip; unknown ones may consume a
-            # value, so fail closed instead of guessing the script operand.
             if lowered in POSIX_LONG_SWITCHES:
                 index += 1
                 continue
-            return None
+            return None, text
         if re.fullmatch(r"-[A-Za-z]+", text):
             option_letters = text[1:]
             lowered_letters = option_letters.lower()
             if "c" in lowered_letters:
-                return None
+                return None, None
             consumed = False
             for position, letter in enumerate(option_letters):
                 if letter in ("o", "O"):
@@ -1670,7 +1821,7 @@ def posix_shell_script_index(items):
                         index += 1
                     else:
                         if index + 1 >= len(items) or not isinstance(items[index + 1], str):
-                            return None
+                            return None, text
                         index += 2
                     consumed = True
                     break
@@ -1683,13 +1834,172 @@ def posix_shell_script_index(items):
                 if index + 1 < len(items) and isinstance(items[index + 1], str):
                     index += 2
                     continue
-                return None
+                return None, text
             index += 1
             continue
         if text.startswith("-") and text != "-":
+            return None, text
+        return index, None
+    return None, None
+
+
+def powershell_parameter(token):
+    """Classify a powershell.exe/pwsh parameter by unique-prefix resolution.
+
+    Returns ``(kind, token)`` where kind is ``"command"``, ``"file"``,
+    ``"value"``, ``"switch"``, ``"unknown"``, or None for a non-parameter.
+    """
+    if not isinstance(token, str):
+        return "unknown", "<non-string argument>"
+    text = token.strip()
+    if not text.startswith("-") or text.startswith("--") or len(text) < 2:
+        return None, None
+    name = text[1:].lower()
+    if name == "?":
+        return "switch", text
+    if not re.fullmatch(r"[a-z]+", name):
+        return "unknown", text
+    matches = [parameter for parameter in POWERSHELL_PARAMETERS if parameter.startswith(name)]
+    if not matches:
+        return "unknown", text
+    if len({POWERSHELL_PARAMETERS[parameter] for parameter in matches}) > 1:
+        return "unknown", text
+    if "command" in matches or "encodedcommand" in matches:
+        return "command", text
+    if "file" in matches:
+        return "file", text
+    return POWERSHELL_PARAMETERS[matches[0]], text
+
+
+def powershell_script_index(items):
+    """Return (script_operand_index, unparsed_option) for powershell.exe/pwsh."""
+    index = 1
+    while index < len(items):
+        kind, token = powershell_parameter(items[index])
+        if kind == "unknown":
+            return None, token
+        if kind is None:
+            # A bare operand is not a powershell.exe parameter; fail closed.
+            return None, items[index] if isinstance(items[index], str) else "<non-string argument>"
+        if kind == "command":
+            return None, None
+        if kind == "file":
+            if index + 1 >= len(items) or not isinstance(items[index + 1], str):
+                return None, f"{token} (missing script operand)"
+            return index + 1, None
+        if kind == "value":
+            if index + 1 >= len(items) or not isinstance(items[index + 1], str):
+                return None, f"{token} (missing value)"
+            index += 2
+            continue
+        index += 1
+    return None, None
+
+
+def cmd_command_switch(token):
+    """Return True when a cmd.exe operand selects command-string execution."""
+    if not isinstance(token, str):
+        return False
+    text = token.strip().lower()
+    if not text.startswith("/"):
+        return False
+    rest = text[1:]
+    if rest.startswith("s"):
+        # /s /c, /s/c and /sc all select a command string.
+        rest = rest[1:].lstrip("/ ")
+    return rest.startswith("c") or rest.startswith("k")
+
+
+def tox_like_options_consumed(items, switches, value_options):
+    """Return True when a tox/nox argv holds only recognized options."""
+    index = 1
+    while index < len(items):
+        candidate = items[index]
+        if not isinstance(candidate, str):
+            return False
+        lowered = candidate.strip().lower()
+        if not lowered.startswith("-") or lowered == "-":
+            # Environment/session selection cannot be mapped to a command.
+            return False
+        if lowered == "--":
+            # Forwarded arguments reach an uninspectable test command.
+            return False
+        if lowered in value_options:
+            if index + 1 >= len(items) or not isinstance(items[index + 1], str):
+                return False
+            index += 2
+            continue
+        if any(
+            lowered.startswith(option + "=")
+            for option in value_options
+            if option.startswith("--")
+        ):
+            index += 1
+            continue
+        if lowered in switches:
+            index += 1
+            continue
+        if (
+            not lowered.startswith("--")
+            and len(lowered) > 2
+            and any(
+                lowered.startswith(option)
+                for option in value_options
+                if len(option) == 2
+            )
+        ):
+            index += 1
+            continue
+        return False
+    return True
+
+
+def test_launcher_command(items, executable):
+    """Return a wrapped command, an empty list, or None when unparsed."""
+    switches = TEST_LAUNCHER_SWITCHES[executable]
+    value_options = TEST_LAUNCHER_VALUE_OPTIONS[executable]
+    if executable in {"tox", "nox"}:
+        consumed = tox_like_options_consumed(items, switches, value_options)
+        return [] if consumed else None
+    index = consume_option_sequence(
+        items,
+        1,
+        switches=switches,
+        value_options=value_options,
+        equals_prefixes=tuple(
+            option + "=" for option in value_options if option.startswith("--")
+        ),
+        allow_unknown_switches=False,
+        min_positionals=0,
+    )
+    if index is None or index >= len(items):
+        return None
+    if items[index].strip().lower() not in {"run", "exec", "x"}:
+        # A non-wrapping subcommand exposes no inspectable test command.
+        return []
+    run_switches = TEST_LAUNCHER_RUN_SWITCHES.get(executable, switches)
+    run_value_options = TEST_LAUNCHER_RUN_VALUE_OPTIONS.get(executable, value_options)
+    command_index = consume_option_sequence(
+        items,
+        index + 1,
+        switches=run_switches,
+        value_options=run_value_options,
+        equals_prefixes=tuple(
+            option + "=" for option in run_value_options if option.startswith("--")
+        ),
+        allow_unknown_switches=False,
+        min_positionals=0,
+    )
+    if command_index is None or command_index >= len(items):
+        return None
+    command = items[command_index:]
+    if executable == "hatch" and command and ":" in command[0]:
+        # hatch resolves "env:command" operands to the trailing command.
+        _environment, _, tail = command[0].rpartition(":")
+        if not tail.strip():
             return None
-        return index
-    return None
+        command = [tail.strip()] + command[1:]
+    return command
 
 
 def find_exec_command_index(items):
@@ -1771,16 +2081,12 @@ def shell_string_risk(executable, args):
                     return True
     elif executable in POWERSHELL_SHELLS:
         for item in args:
-            if not isinstance(item, str):
-                continue
-            lowered = item.strip().lower()
-            if lowered in POWERSHELL_COMMAND_FLAGS or lowered.startswith(
-                ("-command", "-encodedcommand", "-enc")
-            ):
+            kind, _token = powershell_parameter(item)
+            if kind == "command":
                 return True
     elif executable == "cmd":
         for item in args:
-            if isinstance(item, str) and item.strip().lower() in {"/c", "/k"}:
+            if cmd_command_switch(item):
                 return True
     return False
 
@@ -1804,6 +2110,9 @@ def command_suppression_errors(argv, field, errors):
                         continue
                 if lowered == "-x" or (lowered.startswith("-x") and len(lowered) > 1):
                     errors.append(f"{field}[{index}]: Gradle task exclusion is not allowed")
+                    continue
+                if GRADLE_TEST_PROPERTY.match(lowered):
+                    errors.append(f"{field}[{index}]: Gradle test filtering is not allowed")
         elif is_pytest_executable(node_executable):
             for index, item in enumerate(items[1:], start=1):
                 if not isinstance(item, str):
@@ -1813,6 +2122,18 @@ def command_suppression_errors(argv, field, errors):
                     lowered.startswith(prefix) for prefix in PYTEST_FILTER_PREFIXES
                 ):
                     errors.append(f"{field}: pytest test filtering or suppression is not allowed")
+        elif node_executable == "unittest":
+            for index, item in enumerate(items[1:], start=1):
+                if not isinstance(item, str):
+                    continue
+                lowered = item.strip().lower()
+                if lowered in UNITTEST_FILTER_FLAGS or any(
+                    lowered.startswith(prefix) for prefix in UNITTEST_FILTER_PREFIXES
+                ):
+                    errors.append(f"{field}[{index}]: unittest test filtering is not allowed")
+                    continue
+                if not lowered.startswith("-") and lowered != "discover":
+                    errors.append(f"{field}[{index}]: unittest test selection is not allowed")
 
 
 def validate_argv(argv, field, errors):

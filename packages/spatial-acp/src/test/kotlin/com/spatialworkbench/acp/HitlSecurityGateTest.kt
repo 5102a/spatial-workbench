@@ -1553,6 +1553,37 @@ class HitlSecurityGateTest {
     }
 
     @Test
+    fun m12AcpSensitiveRedactorFacadeCoversTokenJwtSignatureAndSessionKeyKeys() {
+        val secretKeys = listOf("id_token", "bearer_token", "csrftoken", "session_key", "jwt", "sig", "signature")
+        val redacted = SensitiveRedactor.redactJsonString(
+            """{"id_token":"fIdTok","bearer_token":"fBearer","csrftoken":"fCsrf","session_key":"fSessionKey","jwt":"fJwt","sig":"fSig","signature":"fSign","public_key":"fPublicKey"}""",
+        )
+        val parsed = MiniJson.parseObject(redacted)
+        for (key in secretKeys) {
+            assertEquals("key=$key", "[REDACTED]", parsed.str(key))
+        }
+        assertEquals("fPublicKey", parsed.str("public_key"))
+        for (secret in listOf("fIdTok", "fBearer", "fCsrf", "fSessionKey", "fJwt", "fSig", "fSign")) {
+            assertFalse("Leaked $secret in $redacted", redacted.contains(secret))
+        }
+
+        val preview = SensitiveRedactor.redactArgsPreview(
+            "mcp.call_tool",
+            jsonObject {
+                putObject("arguments") {
+                    put("jwt", "fPreviewJwt")
+                    put("public_key", "fPreviewPublic")
+                }
+            },
+            maxChars = 1024,
+        )
+        val args = MiniJson.parseObject(preview).obj("arguments")!!
+        assertEquals("[REDACTED]", args.str("jwt"))
+        assertEquals("string(len=13)", args.str("public_key"))
+        assertFalse(preview.contains("fPreviewJwt"))
+    }
+
+    @Test
     fun m10CrossSessionApproverTokenRejectedAndL1CancelAfterConsumeIsDeterministic() {
         val h1 = newHarness()
         val h2 = newHarness()

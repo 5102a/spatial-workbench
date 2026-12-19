@@ -44,6 +44,8 @@ object SensitiveRedactor {
         "aws_secret_key",
         "passphrase",
         "secret_key",
+        "sig",
+        "signature",
         "relaytoken",
         "relay_token",
         "nonce",
@@ -100,7 +102,9 @@ object SensitiveRedactor {
 
     /**
      * Canonical key suffixes that mark a compound key as secret-bearing (`client_secret`,
-     * `x-api-key`, `db_password`, ...). Exact matching alone would let such keys through.
+     * `x-api-key`, `db_password`, `id_token`, ...). Exact matching alone would let such keys
+     * through. `token` covers the whole `*token` family (`access_token`, `csrftoken`, ...);
+     * bare `key` is intentionally absent so `public_key` stays readable.
      */
     private val SENSITIVE_KEY_SUFFIXES: Set<String> = setOf(
         "apikey",
@@ -109,10 +113,9 @@ object SensitiveRedactor {
         "passwd",
         "privatekey",
         "passphrase",
-        "accesstoken",
-        "refreshtoken",
-        "authtoken",
-        "sessiontoken",
+        "token",
+        "jwt",
+        "sessionkey",
     )
 
     private fun isSensitiveKey(canonical: String): Boolean =
@@ -132,11 +135,11 @@ object SensitiveRedactor {
     private val BEARER_TOKEN = Regex("(?i)Bearer\\s+[A-Za-z0-9._~+/=-]{8,}")
     private val JWT_TOKEN = Regex("eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}")
     private val URL_QUERY_SECRET = Regex(
-        "([?&#])(token|access_token|refresh_token|auth_token|authorization|auth|key|api_key|api-key|apikey|sig|signature|secret|password|passwd|session|sessionid|session_id|cookie|nonce|binding_mac|bindingmac|approver_session_proof|approversessionproof|ui_session_token|uisessiontoken|relay_token|relaytoken|private_key|privatekey|passphrase|client_secret|aws_secret_access_key|aws_secret_key|secret_key|x-api-key|xapikey)=([^&#\\s]*)",
+        "([?&#])(token|access_token|refresh_token|auth_token|authorization|auth|key|api_key|api-key|apikey|sig|signature|secret|password|passwd|session|sessionid|session_id|cookie|nonce|id_token|bearer_token|csrftoken|session_key|sessionkey|jwt|binding_mac|bindingmac|approver_session_proof|approversessionproof|ui_session_token|uisessiontoken|relay_token|relaytoken|private_key|privatekey|passphrase|client_secret|aws_secret_access_key|aws_secret_key|secret_key|x-api-key|xapikey)=([^&#\\s]*)",
         RegexOption.IGNORE_CASE,
     )
     private val INLINE_SECRET_ASSIGN = Regex(
-        "(?i)\\b(password|passwd|secret|api_key|api-key|apikey|access_token|refresh_token|auth_token|authorization|auth|token|relay_token|relaytoken|bearer|cookie|nonce|session_id|sessionid|binding_mac|bindingmac|approver_session_proof|approversessionproof|ui_session_token|uisessiontoken|private_key|privatekey|passphrase|client_secret|aws_secret_access_key|aws_secret_key|secret_key|x-api-key|xapikey)\\b\\s*([:=])\\s*[\"']?([^\\s\"',;&#}]+)[\"']?",
+        "(?i)\\b(password|passwd|secret|api_key|api-key|apikey|access_token|refresh_token|auth_token|authorization|auth|token|id_token|bearer_token|csrftoken|session_key|sessionkey|jwt|signature|sig|relay_token|relaytoken|bearer|cookie|nonce|session_id|sessionid|binding_mac|bindingmac|approver_session_proof|approversessionproof|ui_session_token|uisessiontoken|private_key|privatekey|passphrase|client_secret|aws_secret_access_key|aws_secret_key|secret_key|x-api-key|xapikey)\\b\\s*([:=])\\s*[\"']?([^\\s\"',;&#}]+)[\"']?",
     )
     private val ABSOLUTE_URL = Regex("https?://[^\\s\"'<>]+", RegexOption.IGNORE_CASE)
 
@@ -377,9 +380,13 @@ object SensitiveRedactor {
                 m.value
             }
         }
-        return Regex(
-            "(?i)(\"(?:[^\"]*(?:token|secret|password|passwd|passphrase|cookie|nonce|auth|bearer|api[_-]?key|private[_-]?key|session[_-]?id|binding[_-]?mac|approver[_-]?session[_-]?proof)[^\"]*)\"\\s*:\\s*)\"[^\"]*\"",
+        val withJsonSecrets = Regex(
+            "(?i)(\"(?:[^\"]*(?:token|secret|password|passwd|passphrase|cookie|nonce|auth|bearer|api[_-]?key|private[_-]?key|session[_-]?id|session[_-]?key|binding[_-]?mac|approver[_-]?session[_-]?proof|signature|jwt)[^\"]*)\"\\s*:\\s*)\"[^\"]*\"",
         ).replace(direct) { m -> "${m.groupValues[1]}\"[REDACTED]\"" }
+        // `sig` is anchored to the whole key so benign keys such as `design`/`signal` stay readable.
+        return Regex(
+            "(?i)(\"(?:[^\"]*[_-])?sig\"\\s*:\\s*)\"[^\"]*\"",
+        ).replace(withJsonSecrets) { m -> "${m.groupValues[1]}\"[REDACTED]\"" }
     }
 
     private fun redactTextValue(value: String): String {

@@ -769,6 +769,83 @@ class PiAgentCoreTest {
     }
 
     @Test
+    fun m12SensitiveRedactorCoversTokenJwtSignatureAndSessionKeyKeys() {
+        val secretKeys = listOf("id_token", "bearer_token", "csrftoken", "session_key", "jwt", "sig", "signature")
+        val secrets = listOf("idTokVal1", "bearerVal1", "csrfVal1", "sessionKeyVal1", "jwtVal1", "sigVal1", "signVal1")
+
+        val redacted = SensitiveRedactor.redactJsonString(
+            """{"id_token":"idTokVal1","bearer_token":"bearerVal1","csrftoken":"csrfVal1","session_key":"sessionKeyVal1","jwt":"jwtVal1","sig":"sigVal1","signature":"signVal1","public_key":"pubKeyKeep","secretary":"keepSecretary","token_count":7,"keyboard_layout":"us","label":"keepMe"}""",
+        )
+        val parsed = MiniJson.parseObject(redacted)
+        for (key in secretKeys) {
+            assertEquals("key=$key", "[REDACTED]", parsed.str(key))
+        }
+        assertEquals("pubKeyKeep", parsed.str("public_key"))
+        assertEquals("keepSecretary", parsed.str("secretary"))
+        assertEquals("us", parsed.str("keyboard_layout"))
+        assertEquals("keepMe", parsed.str("label"))
+        assertEquals(7, parsed.int("token_count"))
+        for (secret in secrets) {
+            assertFalse("Leaked $secret in $redacted", redacted.contains(secret))
+        }
+
+        val mcp = SensitiveRedactor.redactArgsPreview(
+            "mcp.call_tool",
+            jsonObject {
+                put("server", "srv")
+                put("tool", "echo")
+                putObject("arguments") {
+                    put("id_token", "mcpIdTok")
+                    put("bearer_token", "mcpBearer")
+                    put("csrftoken", "mcpCsrf")
+                    put("session_key", "mcpSessionKey")
+                    put("jwt", "mcpJwt")
+                    put("sig", "mcpSig")
+                    put("signature", "mcpSigValue")
+                    put("public_key", "mcpPublicKey")
+                }
+            },
+            maxChars = 4096,
+        )
+        val summary = MiniJson.parseObject(mcp).obj("arguments")!!
+        for (key in secretKeys) {
+            assertEquals("mcp key=$key", "[REDACTED]", summary.str(key))
+        }
+        assertEquals("string(len=12)", summary.str("public_key"))
+        for (secret in listOf("mcpIdTok", "mcpBearer", "mcpCsrf", "mcpSessionKey", "mcpJwt", "mcpSig", "mcpSigValue")) {
+            assertFalse("Leaked $secret in $mcp", mcp.contains(secret))
+        }
+
+        val url = SensitiveRedactor.redactUrl(
+            "https://example.com/cb?id_token=urlIdTok&bearer_token=urlBearer&csrftoken=urlCsrf&session_key=urlSessionKey&jwt=urlJwt&sig=urlSig&signature=urlSign&v=1",
+        )
+        for (secret in listOf("urlIdTok", "urlBearer", "urlCsrf", "urlSessionKey", "urlJwt", "urlSig", "urlSign")) {
+            assertFalse("Leaked $secret in $url", url.contains(secret))
+        }
+        assertTrue(url.contains("id_token=[REDACTED]"))
+        assertTrue(url.contains("session_key=[REDACTED]"))
+        assertTrue(url.contains("sig=[REDACTED]"))
+        assertTrue(url.contains("v=1"))
+
+        val inline = SensitiveRedactor.redactText(
+            "note id_token=inIdTok bearer_token=inBearer csrftoken=inCsrf session_key=inSessionKey jwt=inJwt sig=inSig signature=inSign",
+        )
+        for (secret in listOf("inIdTok", "inBearer", "inCsrf", "inSessionKey", "inJwt", "inSig", "inSign")) {
+            assertFalse("Leaked $secret in $inline", inline.contains(secret))
+        }
+        assertTrue(inline.contains("session_key=[REDACTED]"))
+
+        val inlineJson = SensitiveRedactor.redactText(
+            """{"id_token":"jt1","session_key":"jt2","jwt":"jt3","sig":"jt4","signature":"jt5","design":"keepDesign","signal":"keepSignal"}""",
+        )
+        for (secret in listOf("jt1", "jt2", "jt3", "jt4", "jt5")) {
+            assertFalse("Leaked $secret in $inlineJson", inlineJson.contains(secret))
+        }
+        assertTrue(inlineJson.contains("\"design\":\"keepDesign\""))
+        assertTrue(inlineJson.contains("\"signal\":\"keepSignal\""))
+    }
+
+    @Test
     fun m5SanitizeApprovalWireDataRecursesIntoArraysAndNormalizesKeys() {
         val runtime = PiAgentRuntime(
             initialConfig = PiAgentConfig(llmConfig = LlmEndpointConfig(apiKey = "")),

@@ -1,5 +1,6 @@
 package com.spatialworkbench.agentworkbench
 
+import com.spatialworkbench.agentworkbench.spatialkit.PerHostViewerOverrides
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialAlwaysDarkTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialColorTokenV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialColorTokensV2
@@ -8,9 +9,12 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialControlSizeV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignSystemRegistry
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignThemeV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignTokensV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialDisplayScaleModeV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialEffectiveViewerConfigV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialFontWeightV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGridV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialHostSafetyOrbContractV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialHostViewerDefaultsV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialHudContractV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialIconResolutionV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialIconTokensV2
@@ -19,15 +23,19 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialMotionTierV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialMotionTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialOpticalOverridesV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialOpticalTargetV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialPerHostViewerOverridesV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialQualityPresetV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialRoleDomainV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSafetyOrbInputPolicyV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSafetyOrbLayerV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialUpstreamTokenParityV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWeightsV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialHudCompositionModeV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialHudInputPolicyV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialInputLockPolicyV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialTypographyRoleV2
+import java.security.MessageDigest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -503,11 +511,15 @@ class SpatialDesignTokensV2Test {
         assertTrue(missingResolution.emitWarning)
         assertTrue(missingResolution.fallbackIconName in SpatialIconTokensV2.ICON_NAMES)
 
+        assertEquals(listOf("phosphor-regular-svg"), SpatialIconTokensV2.ALLOWED_SOURCE_USAGES)
         assertEquals("phosphor-regular-svg", SpatialIconTokensV2.requireAllowedSourceUsage("PHOSPHOR-REGULAR-SVG"))
+        assertEquals("phosphor-regular-svg", SpatialIconTokensV2.requireAllowedSourceUsage("  phosphor-regular-svg  "))
         assertThrowsIllegalArgument { SpatialIconTokensV2.requireAllowedSourceUsage("emoji") }
         assertThrowsIllegalArgument { SpatialIconTokensV2.requireAllowedSourceUsage("lucide") }
         assertThrowsIllegalArgument { SpatialIconTokensV2.requireAllowedSourceUsage("raw-unicode-symbols") }
         assertThrowsIllegalArgument { SpatialIconTokensV2.requireAllowedSourceUsage("mixed-stroke-weights") }
+        assertThrowsIllegalArgument { SpatialIconTokensV2.requireAllowedSourceUsage("material-icons") }
+        assertThrowsIllegalArgument { SpatialIconTokensV2.requireAllowedSourceUsage("phosphor-bold-svg") }
         assertThrowsIllegalArgument { SpatialIconTokensV2.requireAllowedSourceUsage("") }
         assertThrowsIllegalArgument { SpatialIconTokensV2.requireAllowedSourceUsage("\uD83D\uDE00") }
     }
@@ -597,16 +609,259 @@ class SpatialDesignTokensV2Test {
         val hex = Regex("^[0-9A-F]{64}$")
         assertTrue(hex.matches(SpatialDesignTokensV2.UPSTREAM_TOKENS_JSON_SHA256))
         assertTrue(hex.matches(SpatialDesignTokensV2.UPSTREAM_TOKENS_CSS_SHA256))
+        assertTrue(hex.matches(SpatialDesignTokensV2.UPSTREAM_ICONS_RS_SHA256))
+        assertTrue(hex.matches(SpatialDesignTokensV2.UPSTREAM_TOKENS_INDEX_TS_SHA256))
+        assertTrue(hex.matches(SpatialDesignTokensV2.UPSTREAM_CONTRACTS_CONFIG_TS_SHA256))
         assertTrue(hex.matches(SpatialIconTokensV2.REFERENCE_FONT_SHA256))
         assertEquals(
-            "E064AC5FD228626EAA00893B815EAF2F2666779B67F9A30517B9753D88F0027E",
             SpatialDesignTokensV2.UPSTREAM_TOKENS_JSON_SHA256,
+            sha256Hex(readUpstreamResourceBytes("design-tokens.json")),
         )
         assertEquals(
-            "72B585609036506750D84D2BD88D608B23A236F1C73E452E1F0F31404DFFCE7F",
             SpatialDesignTokensV2.UPSTREAM_TOKENS_CSS_SHA256,
+            sha256Hex(readUpstreamResourceBytes("tokens.css")),
+        )
+        assertEquals(
+            SpatialDesignTokensV2.UPSTREAM_ICONS_RS_SHA256,
+            sha256Hex(readUpstreamResourceBytes("icons.rs")),
+        )
+        assertEquals(
+            SpatialDesignTokensV2.UPSTREAM_TOKENS_INDEX_TS_SHA256,
+            sha256Hex(readUpstreamResourceBytes("tokens-index.ts")),
+        )
+        assertEquals(
+            SpatialDesignTokensV2.UPSTREAM_CONTRACTS_CONFIG_TS_SHA256,
+            sha256Hex(readUpstreamResourceBytes("contracts-config.ts")),
         )
     }
+
+    @Test
+    fun perHostViewerOverridesEnforceControllerSideBoundaryAndInheritance() {
+        assertTrue(SpatialPerHostViewerOverridesV2.CONTROLLER_SIDE_ONLY)
+        assertFalse(SpatialPerHostViewerOverridesV2.MUTATES_REMOTE_HOST_DEFAULTS)
+        assertTrue(SpatialPerHostViewerOverridesV2.PERSISTS_ON_CONTROLLER_LOCAL_DEVICE)
+        assertFalse(SpatialPerHostViewerOverridesV2.WRITES_SESSION_LOG)
+        assertFalse(SpatialPerHostViewerOverridesV2.WRITES_CREDENTIALS)
+        assertEquals(SpatialRoleDomainV2.VIEWER, SpatialPerHostViewerOverridesV2.ROLE_DOMAIN)
+        assertEquals(SpatialRoleDomainV2.VIEWER, SpatialDesignTokensV2.viewerRoleDomain)
+        assertEquals(
+            listOf(
+                "quality_preset",
+                "target_fps",
+                "display_scale_mode",
+                "enable_audio",
+                "enable_clipboard_sync",
+                "privacy_screen",
+                "view_only",
+            ),
+            SpatialPerHostViewerOverridesV2.FIELD_NAMES,
+        )
+        assertEquals(SpatialPerHostViewerOverridesV2.FIELD_NAMES, SpatialDesignTokensV2.perHostViewerOverrideFields)
+
+        val empty: PerHostViewerOverrides = SpatialDesignTokensV2.perHostViewerOverridesContract
+        assertFalse(empty.hasAnyOverride())
+        assertEquals(emptyMap<String, Any>(), empty.toWireMap())
+        assertEquals("{}", empty.encodeWireJson())
+        assertEquals(empty, PerHostViewerOverrides.decodeWireJson("{}"))
+
+        val hostDefaults = SpatialHostViewerDefaultsV2(
+            qualityPreset = SpatialQualityPresetV2.CODING_SHARP,
+            targetFps = 60,
+            displayScaleMode = SpatialDisplayScaleModeV2.FIT,
+            enableAudio = true,
+            enableClipboardSync = true,
+            privacyScreen = false,
+            viewOnly = false,
+        )
+        assertEquals(
+            SpatialEffectiveViewerConfigV2(
+                qualityPreset = SpatialQualityPresetV2.CODING_SHARP,
+                targetFps = 60,
+                displayScaleMode = SpatialDisplayScaleModeV2.FIT,
+                enableAudio = true,
+                enableClipboardSync = true,
+                privacyScreen = false,
+                viewOnly = false,
+            ),
+            empty.resolveAgainst(hostDefaults),
+        )
+
+        val partial = PerHostViewerOverrides(
+            qualityPreset = SpatialQualityPresetV2.BANDWIDTH_SAVER,
+            targetFps = 30,
+            viewOnly = true,
+        )
+        assertTrue(partial.hasAnyOverride())
+        val resolved = partial.resolveAgainst(hostDefaults)
+        assertEquals(SpatialQualityPresetV2.BANDWIDTH_SAVER, resolved.qualityPreset)
+        assertEquals(30, resolved.targetFps)
+        assertEquals(SpatialDisplayScaleModeV2.FIT, resolved.displayScaleMode)
+        assertTrue(resolved.enableAudio)
+        assertTrue(resolved.enableClipboardSync)
+        assertFalse(resolved.privacyScreen)
+        assertTrue(resolved.viewOnly)
+        // Host defaults remain untouched after resolution.
+        assertEquals(SpatialQualityPresetV2.CODING_SHARP, hostDefaults.qualityPreset)
+        assertEquals(60, hostDefaults.targetFps)
+        assertFalse(hostDefaults.viewOnly)
+
+        val full = PerHostViewerOverrides(
+            qualityPreset = SpatialQualityPresetV2.SMOOTH,
+            targetFps = 240,
+            displayScaleMode = SpatialDisplayScaleModeV2.ACTUAL,
+            enableAudio = false,
+            enableClipboardSync = false,
+            privacyScreen = true,
+            viewOnly = true,
+        )
+        assertEquals(full, PerHostViewerOverrides.fromWireMap(full.toWireMap()))
+        assertEquals(full, PerHostViewerOverrides.decodeWireJson(full.encodeWireJson()))
+        assertEquals(15, PerHostViewerOverrides(targetFps = 15).targetFps)
+        assertEquals(240, PerHostViewerOverrides(targetFps = 240).targetFps)
+        assertEquals(
+            empty,
+            PerHostViewerOverrides.decodeWireJson("""{"quality_preset":null,"target_fps":null,"view_only":null}"""),
+        )
+        assertEquals(
+            PerHostViewerOverrides(qualityPreset = SpatialQualityPresetV2.SMOOTH),
+            PerHostViewerOverrides.decodeWireJson("""{"quality_preset":"\u0053mooth"}"""),
+        )
+    }
+
+    @Test
+    fun perHostViewerOverridesRejectInvalidWirePayloadsAndBounds() {
+        assertThrowsIllegalArgument { PerHostViewerOverrides(targetFps = 14) }
+        assertThrowsIllegalArgument { PerHostViewerOverrides(targetFps = 241) }
+        assertThrowsIllegalArgument {
+            SpatialHostViewerDefaultsV2(
+                qualityPreset = SpatialQualityPresetV2.CODING_SHARP,
+                targetFps = 14,
+                displayScaleMode = SpatialDisplayScaleModeV2.FIT,
+                enableAudio = true,
+                enableClipboardSync = true,
+                privacyScreen = false,
+                viewOnly = false,
+            )
+        }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.fromWireMap(mapOf("allow_power_control" to true))
+        }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.fromWireMap(mapOf("target_fps" to 60.5))
+        }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.fromWireMap(mapOf("target_fps" to Long.MAX_VALUE))
+        }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.fromWireMap(mapOf("target_fps" to "60"))
+        }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.fromWireMap(mapOf("enable_audio" to "true"))
+        }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.fromWireMap(mapOf("quality_preset" to "Ultra"))
+        }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.fromWireMap(mapOf("display_scale_mode" to "cover"))
+        }
+        assertThrowsIllegalArgument { PerHostViewerOverrides.decodeWireJson("[]") }
+        assertThrowsIllegalArgument { PerHostViewerOverrides.decodeWireJson("null") }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.decodeWireJson("""{"target_fps":60,"target_fps":120}""")
+        }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.decodeWireJson("""{"target_fps":60,}""")
+        }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.decodeWireJson("""{"target_fps":60} {}""")
+        }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.decodeWireJson("""{"target_fps":60.0}""")
+        }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.decodeWireJson("""{"target_fps":060}""")
+        }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.decodeWireJson("""{"target_fps":6e1}""")
+        }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.decodeWireJson("""{"target_fps":9999999999}""")
+        }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.decodeWireJson("""{"target_fps":{}}""")
+        }
+        assertThrowsIllegalArgument {
+            PerHostViewerOverrides.decodeWireJson("""{"lock_on_disconnect":true}""")
+        }
+    }
+
+    @Test
+    fun upstreamSnapshotParityMatchesAllFiveFrozenFiles() {
+        val snapshot = SpatialDesignTokensV2.paritySnapshot
+        val tokensJson = readUpstreamResourceText("design-tokens.json")
+        val tokensCss = readUpstreamResourceText("tokens.css")
+        val tokensIndexTs = readUpstreamResourceText("tokens-index.ts")
+        val iconsRs = readUpstreamResourceText("icons.rs")
+        val contractsConfigTs = readUpstreamResourceText("contracts-config.ts")
+
+        assertEquals(emptyList<Any>(), SpatialUpstreamTokenParityV2.compareDesignTokensJson(tokensJson, snapshot))
+        assertEquals(emptyList<Any>(), SpatialUpstreamTokenParityV2.compareTokensCss(tokensCss, snapshot))
+        assertEquals(emptyList<Any>(), SpatialUpstreamTokenParityV2.compareTokensIndexTs(tokensIndexTs, snapshot))
+        assertEquals(emptyList<Any>(), SpatialUpstreamTokenParityV2.compareIconsRs(iconsRs, snapshot.iconLibrary))
+        assertEquals(emptyList<Any>(), SpatialUpstreamTokenParityV2.compareContractsConfigTs(contractsConfigTs))
+    }
+
+    @Test
+    fun upstreamSnapshotParityDetectsDriftAndShadowedComments() {
+        val snapshot = SpatialDesignTokensV2.paritySnapshot
+        val driftedJson = readUpstreamResourceText("design-tokens.json")
+            .replace("\"semibold\": 600", "\"semibold\": 600,\n      \"bold\": 700")
+        assertTrue(
+            SpatialUpstreamTokenParityV2.compareDesignTokensJson(driftedJson, snapshot)
+                .any { it.path == "meta.weights.keys" },
+        )
+
+        val brokenCss = readUpstreamResourceText("tokens.css")
+            .replace(".surface-always-dark {\n    color-scheme: only dark;", ".surface-always-dark {\n    color-scheme: light;")
+        assertTrue(
+            SpatialUpstreamTokenParityV2.compareTokensCss(brokenCss, snapshot)
+                .any { it.path == "css..surface-always-dark.color-scheme" },
+        )
+
+        val missingConstTs = readUpstreamResourceText("tokens-index.ts")
+            .replace("export const ICON_SIZES =", "export const REMOVED_ICON_SIZES =")
+        assertTrue(
+            SpatialUpstreamTokenParityV2.compareTokensIndexTs(missingConstTs, snapshot)
+                .any { it.path == "tokens-index.ICON_SIZES" },
+        )
+
+        val badIconSizesTs = readUpstreamResourceText("tokens-index.ts")
+            .replace("dock: 19,", "dock: \"19px\",")
+        assertTrue(
+            SpatialUpstreamTokenParityV2.compareTokensIndexTs(badIconSizesTs, snapshot)
+                .any { it.path == "tokens-index.ICON_SIZES" },
+        )
+
+        val driftedContractsTs = readUpstreamResourceText("contracts-config.ts")
+            .replace("Never mutates the remote Host's own default configuration.", "Mutates Host defaults.")
+            .replace("z.number().int().min(15).max(240).nullable().optional()", "z.number().int().min(1).max(240).nullable().optional()")
+        val contractIssues = SpatialUpstreamTokenParityV2.compareContractsConfigTs(driftedContractsTs)
+        assertTrue(contractIssues.any { it.path == "contracts.host-default-boundary" })
+        assertTrue(contractIssues.any { it.path == "contracts.target_fps.bounds" })
+    }
+
+    private fun readUpstreamResourceBytes(fileName: String): ByteArray {
+        val stream = requireNotNull(
+            javaClass.classLoader.getResourceAsStream("design-system-upstream/$fileName"),
+        ) { "Missing upstream resource: $fileName" }
+        return stream.use { it.readBytes() }
+    }
+
+    private fun readUpstreamResourceText(fileName: String): String =
+        readUpstreamResourceBytes(fileName).toString(Charsets.UTF_8)
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02X".format(it) }
 
     private fun assertColor(canonical: String, token: SpatialColorTokenV2) {
         assertEquals(canonical, token.canonical)

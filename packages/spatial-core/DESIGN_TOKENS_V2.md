@@ -9,6 +9,10 @@
 - 上游 commit：`6627c9e80a33c16e87f80db86dc187a289414219`
 - `design/design-tokens.json` SHA-256：`E064AC5FD228626EAA00893B815EAF2F2666779B67F9A30517B9753D88F0027E`
 - `design/tokens.css` SHA-256：`72B585609036506750D84D2BD88D608B23A236F1C73E452E1F0F31404DFFCE7F`
+- `icons.rs` SHA-256：`699D07F2E3FD3ACB834B605ABFE360B0875940EAFFA32AA2AAA6BCA3AA600AAF`
+- `tokens-index.ts` SHA-256：`B5F23D35C09353D65836B07197FABD9C0E90462A04E6723A0BD1EE1248B36BE8`
+- `contracts-config.ts` SHA-256：`7280A13FB525A9EA22A4051619A5B3F2BB93D1A5100A5BFD6E15E15F46547B76`
+- 以上五份冻结快照位于 `src/test/resources/design-system-upstream/`，由 `SpatialUpstreamTokenParityV2` 在单测中离线校验。
 - 参考嵌入字体 `Phosphor.ttf` SHA-256：`06B91E022B7EE899A63EFCED879392A74F0BACBDA54E4467E9F663220D173A10`
 - `@phosphor-icons/web@2.1.1` npm tarball SHA-256：上游未发布可核验摘要，契约保留 `VERIFIED_PACKAGE_TARBALL_SHA256 = null`，不填写推测值。
 
@@ -97,7 +101,7 @@ Android/PICO 光学覆盖（`SpatialOpticalOverridesV2` 与 `SpatialTypographySc
 - 角色域：`viewer`、`host`、`app`、`diagnostics`（`SpatialRoleDomainV2.wireName`）。
 - 图标：Phosphor Icons Regular `v2.1.1`、`0 0 256 256`、MIT `Copyright (c) 2020-2021 Phosphor Icons`；冻结 59 个图标名。显示尺寸允许 `12/14/16/17/18/19`（显式合并 JSON 与控件矩阵差异）。
 - 缺失图标：返回 `SpatialIconResolutionV2.Missing`，fallback 为 `warning-circle`，告警码 `SPATIAL_ICON_MISSING_FALLBACK`，且始终 `emitWarning = true`。
-- 禁止来源：`emoji`、`lucide`、`raw-unicode-symbols`、`mixed-stroke-weights`；裸 Unicode 图标源被拒绝。WP-01 不生成资源、不联网；离线 SVG 转 Compose ImageVector 与缓存属于 WP-02A。
+- 禁止来源：`emoji`、`lucide`、`raw-unicode-symbols`、`mixed-stroke-weights`；`requireAllowedSourceUsage` 采用显式白名单 `ALLOWED_SOURCE_USAGES = ["phosphor-regular-svg"]`，拒绝一切未列明来源及裸 Unicode。WP-01 不生成资源、不联网；离线 SVG 转 Compose ImageVector 与缓存属于 WP-02A。
 
 ## 7. WP-00 冻结契约（仅常量与断言，不实现 UI 控件）
 
@@ -122,6 +126,15 @@ Android/PICO 光学覆盖（`SpatialOpticalOverridesV2` 与 `SpatialTypographySc
 - 锁键鼠策略仅为转发远端输入，禁止系统级不可退出锁；本机光标在 viewer 窗口内自由移动。
 - 本地紧急快捷键始终拦截：Esc 按住 `1000ms` 或约定的 PICO 控制器组合。
 
+### 7.3 控制端覆盖边界（`PerHostViewerOverrides`）
+
+`SpatialPerHostViewerOverridesV2`（别名 `PerHostViewerOverrides`）镜像上游 `contracts-config.ts` 的 7 字段契约：
+
+- 字段：`quality_preset`（`Smooth` / `CodingSharp` / `BandwidthSaver`）、`target_fps`（整数 `15..240`）、`display_scale_mode`（`fit` / `actual` / `stretch`）、`enable_audio`、`enable_clipboard_sync`、`privacy_screen`、`view_only`。
+- 继承语义：所有字段可空，`null` 继承 Host 默认值；`resolveAgainst(hostDefaults)` 返回独立值对象 `SpatialEffectiveViewerConfigV2`，不写回 Host 默认配置。
+- 权限边界：`CONTROLLER_SIDE_ONLY = true`、`MUTATES_REMOTE_HOST_DEFAULTS = false`、`PERSISTS_ON_CONTROLLER_LOCAL_DEVICE = true`、`WRITES_SESSION_LOG = false`、`WRITES_CREDENTIALS = false`，归属 `viewer` 角色域。
+- 线格式校验：`fromWireMap` / `decodeWireJson` 拒绝未知键、重复键、非整数 `target_fps`、越界值、非法枚举、非法 JSON 数字与尾随数据；`decodeWireJson` 复用 `SpatialMiniJsonParser`。
+
 ## 8. 上游差异与记录
 
 核对上游 JSON 与 CSS 后发现以下差异，内核按任务要求以实际文件和 WP 计划为准显式记录：
@@ -133,7 +146,7 @@ Android/PICO 光学覆盖（`SpatialOpticalOverridesV2` 与 `SpatialTypographySc
 
 ## 9. 验证
 
-`SpatialDesignTokensV2Test` 覆盖默认主题、全部颜色与 alpha、Always-Dark、六主题别名、旧 token 兼容、字体栈、三档字重、排版参数、PICO 光学覆盖边界、间距/圆角/控件/布局、动效与 reduced-motion、栅格取整和 1px 线宽边界、角色域、Phosphor 契约/fallback/禁用来源，以及 HUD/Safety Orb 的 WP-00 断言。执行方式：
+`SpatialDesignTokensV2Test` 覆盖默认主题、全部颜色与 alpha、Always-Dark、六主题别名、旧 token 兼容、字体栈、三档字重、排版参数、PICO 光学覆盖边界、间距/圆角/控件/布局、动效与 reduced-motion、栅格取整和 1px 线宽边界、角色域、Phosphor 契约/fallback/白名单来源、HUD/Safety Orb 的 WP-00 断言、`PerHostViewerOverrides` 控制端覆盖边界与异常报文校验，以及五份上游冻结快照的 SHA-256 与离线一致性校验（含漂移与注释遮蔽反例）。执行方式：
 
 ```sh
 python -B tools/check_docs.py

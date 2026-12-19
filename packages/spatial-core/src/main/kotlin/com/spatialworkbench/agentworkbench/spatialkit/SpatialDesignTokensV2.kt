@@ -754,6 +754,12 @@ object SpatialIconTokensV2 {
         "mixed-stroke-weights",
     )
 
+    /**
+     * Explicit allowlist for icon source usage. A source must be one of these normalized values;
+     * the forbidden list above is retained only for upstream parity/documentation.
+     */
+    val ALLOWED_SOURCE_USAGES: List<String> = listOf("phosphor-regular-svg")
+
     val ICON_NAMES: List<String> = listOf(
         "squares-four",
         "broadcast",
@@ -843,11 +849,8 @@ object SpatialIconTokensV2 {
     fun requireAllowedSourceUsage(source: String): String {
         val normalized = source.trim().lowercase()
         require(normalized.isNotEmpty()) { "Icon source usage must not be blank" }
-        require(normalized !in FORBIDDEN_USAGES) {
-            "Forbidden icon source usage: $normalized"
-        }
-        require(normalized.all { it.code in 32..126 }) {
-            "Raw Unicode symbols are not allowed as icon sources"
+        require(normalized in ALLOWED_SOURCE_USAGES) {
+            "Unsupported icon source usage: $normalized; allowed: $ALLOWED_SOURCE_USAGES"
         }
         return normalized
     }
@@ -859,6 +862,255 @@ enum class SpatialRoleDomainV2(val wireName: String) {
     APP("app"),
     DIAGNOSTICS("diagnostics"),
 }
+
+enum class SpatialQualityPresetV2(val wireName: String) {
+    SMOOTH("Smooth"),
+    CODING_SHARP("CodingSharp"),
+    BANDWIDTH_SAVER("BandwidthSaver"),
+    ;
+
+    companion object {
+        fun fromWire(wireName: String): SpatialQualityPresetV2 =
+            entries.firstOrNull { it.wireName == wireName }
+                ?: throw IllegalArgumentException("Unsupported quality_preset: $wireName")
+    }
+}
+
+enum class SpatialDisplayScaleModeV2(val wireName: String) {
+    FIT("fit"),
+    ACTUAL("actual"),
+    STRETCH("stretch"),
+    ;
+
+    companion object {
+        fun fromWire(wireName: String): SpatialDisplayScaleModeV2 =
+            entries.firstOrNull { it.wireName == wireName }
+                ?: throw IllegalArgumentException("Unsupported display_scale_mode: $wireName")
+    }
+}
+
+/**
+ * Host-owned defaults used only as the inheritance baseline for Viewer override resolution.
+ * Implementing this contract does not grant the Controller any permission to mutate the Host.
+ */
+data class SpatialHostViewerDefaultsV2(
+    val qualityPreset: SpatialQualityPresetV2,
+    val targetFps: Int,
+    val displayScaleMode: SpatialDisplayScaleModeV2,
+    val enableAudio: Boolean,
+    val enableClipboardSync: Boolean,
+    val privacyScreen: Boolean,
+    val viewOnly: Boolean,
+) {
+    init {
+        require(targetFps in SpatialPerHostViewerOverridesV2.MIN_TARGET_FPS..SpatialPerHostViewerOverridesV2.MAX_TARGET_FPS) {
+            "Host default target_fps must be within 15..240"
+        }
+    }
+}
+
+/**
+ * Resolved Viewer-side session settings. This is a newly allocated value object; resolving it
+ * never writes back into a Host defaults object or any remote Host configuration store.
+ */
+data class SpatialEffectiveViewerConfigV2(
+    val qualityPreset: SpatialQualityPresetV2,
+    val targetFps: Int,
+    val displayScaleMode: SpatialDisplayScaleModeV2,
+    val enableAudio: Boolean,
+    val enableClipboardSync: Boolean,
+    val privacyScreen: Boolean,
+    val viewOnly: Boolean,
+)
+
+/**
+ * Controller-side per-host Viewer overrides. Mirrors the upstream seven-field contract, where
+ * every field is nullable and `null` inherits the Host's own default (the first connection
+ * therefore honors Host defaults). Non-null values override only this Controller/Viewer session
+ * for this host; the contract never mutates the remote Host's default configuration.
+ *
+ * The record is serialized with camelCase names by default. Use [toWireMap] / [fromWireMap] or
+ * [encodeWireJson] / [decodeWireJson] where the upstream snake_case wire names or stable JSON
+ * payload are required.
+ */
+data class SpatialPerHostViewerOverridesV2(
+    val qualityPreset: SpatialQualityPresetV2? = null,
+    val targetFps: Int? = null,
+    val displayScaleMode: SpatialDisplayScaleModeV2? = null,
+    val enableAudio: Boolean? = null,
+    val enableClipboardSync: Boolean? = null,
+    val privacyScreen: Boolean? = null,
+    val viewOnly: Boolean? = null,
+) {
+    init {
+        require(targetFps == null || targetFps in MIN_TARGET_FPS..MAX_TARGET_FPS) {
+            "target_fps must be an integer within 15..240 when overridden"
+        }
+    }
+
+    fun hasAnyOverride(): Boolean =
+        qualityPreset != null ||
+            targetFps != null ||
+            displayScaleMode != null ||
+            enableAudio != null ||
+            enableClipboardSync != null ||
+            privacyScreen != null ||
+            viewOnly != null
+
+    /**
+     * Resolve the effective Viewer settings for this Controller/host pair. `null` fields inherit
+     * [hostDefaults]; non-null fields override only this session. [hostDefaults] is read-only and
+     * the returned object is a distinct value, so callers cannot mutate the Host defaults.
+     */
+    fun resolveAgainst(hostDefaults: SpatialHostViewerDefaultsV2): SpatialEffectiveViewerConfigV2 =
+        SpatialEffectiveViewerConfigV2(
+            qualityPreset = qualityPreset ?: hostDefaults.qualityPreset,
+            targetFps = targetFps ?: hostDefaults.targetFps,
+            displayScaleMode = displayScaleMode ?: hostDefaults.displayScaleMode,
+            enableAudio = enableAudio ?: hostDefaults.enableAudio,
+            enableClipboardSync = enableClipboardSync ?: hostDefaults.enableClipboardSync,
+            privacyScreen = privacyScreen ?: hostDefaults.privacyScreen,
+            viewOnly = viewOnly ?: hostDefaults.viewOnly,
+        )
+
+    /**
+     * Returns a cleaned override record. Explicit `null` values are canonically omitted from JSON
+     * payloads, preserving the upstream nullable/optional object semantics.
+     */
+    fun normalized(): SpatialPerHostViewerOverridesV2 = copy()
+
+    fun toWireMap(): Map<String, Any> = buildMap {
+        qualityPreset?.let { put("quality_preset", it.wireName) }
+        targetFps?.let { put("target_fps", it) }
+        displayScaleMode?.let { put("display_scale_mode", it.wireName) }
+        enableAudio?.let { put("enable_audio", it) }
+        enableClipboardSync?.let { put("enable_clipboard_sync", it) }
+        privacyScreen?.let { put("privacy_screen", it) }
+        viewOnly?.let { put("view_only", it) }
+    }
+
+    fun encodeWireJson(): String {
+        val fields = toWireMap().map { (key, value) ->
+            when (value) {
+                is String -> "\"${escapeJsonString(key)}\":\"${escapeJsonString(value)}\""
+                is Int -> "\"${escapeJsonString(key)}\":$value"
+                is Boolean -> "\"${escapeJsonString(key)}\":$value"
+                else -> throw IllegalStateException("Unsupported override value type: ${value::class}")
+            }
+        }
+        return fields.joinToString(prefix = "{", postfix = "}", separator = ",")
+    }
+
+    companion object {
+        const val CONTROLLER_SIDE_ONLY = true
+        const val MUTATES_REMOTE_HOST_DEFAULTS = false
+        const val PERSISTS_ON_CONTROLLER_LOCAL_DEVICE = true
+        const val WRITES_SESSION_LOG = false
+        const val WRITES_CREDENTIALS = false
+        const val MIN_TARGET_FPS = 15
+        const val MAX_TARGET_FPS = 240
+
+        val ROLE_DOMAIN: SpatialRoleDomainV2 = SpatialRoleDomainV2.VIEWER
+
+        val FIELD_NAMES: List<String> = listOf(
+            "quality_preset",
+            "target_fps",
+            "display_scale_mode",
+            "enable_audio",
+            "enable_clipboard_sync",
+            "privacy_screen",
+            "view_only",
+        )
+
+        val EMPTY: SpatialPerHostViewerOverridesV2 = SpatialPerHostViewerOverridesV2()
+
+        /**
+         * Parse the stable snake_case wire object. Unknown keys are rejected to prevent silent
+         * forward-compatibility or privilege-escalation surprises in persisted Controller state.
+         * `null` values are accepted and mean inherit-from-Host; `target_fps` must be an integer
+         * in 15..240 and enums must use exact wire spellings.
+         */
+        fun fromWireMap(raw: Map<String, Any?>): SpatialPerHostViewerOverridesV2 {
+            val unknown = raw.keys - FIELD_NAMES.toSet()
+            require(unknown.isEmpty()) { "Unsupported PerHostViewerOverrides fields: $unknown" }
+            fun string(key: String): String? {
+                val value = raw[key] ?: return null
+                require(value is String) { "$key must be a string or null" }
+                return value
+            }
+            fun bool(key: String): Boolean? {
+                val value = raw[key] ?: return null
+                require(value is Boolean) { "$key must be a boolean or null" }
+                return value
+            }
+            fun int(key: String): Int? {
+                val value = raw[key] ?: return null
+                val intValue = when (value) {
+                    is Int -> value
+                    is Long -> {
+                        require(value in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) {
+                            "$key is outside Int range"
+                        }
+                        value.toInt()
+                    }
+                    else -> throw IllegalArgumentException("$key must be an integer or null")
+                }
+                require(intValue in MIN_TARGET_FPS..MAX_TARGET_FPS) {
+                    "target_fps must be within 15..240"
+                }
+                return intValue
+            }
+            return SpatialPerHostViewerOverridesV2(
+                qualityPreset = string("quality_preset")?.let { SpatialQualityPresetV2.fromWire(it) },
+                targetFps = int("target_fps"),
+                displayScaleMode = string("display_scale_mode")?.let { SpatialDisplayScaleModeV2.fromWire(it) },
+                enableAudio = bool("enable_audio"),
+                enableClipboardSync = bool("enable_clipboard_sync"),
+                privacyScreen = bool("privacy_screen"),
+                viewOnly = bool("view_only"),
+            )
+        }
+
+        /**
+         * Decode the stable JSON object emitted by [encodeWireJson] by reusing
+         * [SpatialMiniJsonParser]. Rejects non-objects, duplicate keys, trailing data, invalid
+         * numbers, unknown fields, and non-flat/unsupported field types.
+         */
+        fun decodeWireJson(json: String): SpatialPerHostViewerOverridesV2 {
+            val parsed = SpatialMiniJsonParser(json).parse()
+            require(parsed is Map<*, *>) { "PerHostViewerOverrides JSON must be an object" }
+            val raw = linkedMapOf<String, Any?>()
+            parsed.forEach { (key, value) ->
+                require(key is String) { "PerHostViewerOverrides JSON keys must be strings" }
+                raw[key] = value
+            }
+            return fromWireMap(raw)
+        }
+
+        private fun escapeJsonString(value: String): String = buildString {
+            value.forEach { ch ->
+                when (ch) {
+                    '"' -> append("\\\"")
+                    '\\' -> append("\\\\")
+                    '\b' -> append("\\b")
+                    '\u000C' -> append("\\f")
+                    '\n' -> append("\\n")
+                    '\r' -> append("\\r")
+                    '\t' -> append("\\t")
+                    else -> {
+                        require(ch.code >= 0x20) { "Control characters must be escaped in JSON" }
+                        append(ch)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Compatibility/spec name for the controller-side per-host Viewer override contract.
+ */
+typealias PerHostViewerOverrides = SpatialPerHostViewerOverridesV2
 
 enum class SpatialTelemetryFieldV2 {
     PATH,
@@ -1128,6 +1380,12 @@ object SpatialDesignTokensV2 {
         "E064AC5FD228626EAA00893B815EAF2F2666779B67F9A30517B9753D88F0027E"
     const val UPSTREAM_TOKENS_CSS_SHA256 =
         "72B585609036506750D84D2BD88D608B23A236F1C73E452E1F0F31404DFFCE7F"
+    const val UPSTREAM_ICONS_RS_SHA256 =
+        "699D07F2E3FD3ACB834B605ABFE360B0875940EAFFA32AA2AAA6BCA3AA600AAF"
+    const val UPSTREAM_TOKENS_INDEX_TS_SHA256 =
+        "B5F23D35C09353D65836B07197FABD9C0E90462A04E6723A0BD1EE1248B36BE8"
+    const val UPSTREAM_CONTRACTS_CONFIG_TS_SHA256 =
+        "7280A13FB525A9EA22A4051619A5B3F2BB93D1A5100A5BFD6E15E15F46547B76"
 
     val defaultTheme: SpatialDesignThemeV2 = SpatialDesignThemeV2.DEFAULT
 
@@ -1155,8 +1413,46 @@ object SpatialDesignTokensV2 {
     val motion: SpatialMotionTokensV2 = SpatialMotionTokensV2.REFERENCE
     val roleDomains: List<SpatialRoleDomainV2> = SpatialRoleDomainV2.entries
     val roleDomainNames: List<String> = roleDomains.map { it.wireName }
+    val viewerRoleDomain: SpatialRoleDomainV2 = SpatialRoleDomainV2.VIEWER
+    val perHostViewerOverridesContract: SpatialPerHostViewerOverridesV2 =
+        SpatialPerHostViewerOverridesV2.EMPTY
+    val perHostViewerOverrideFields: List<String> =
+        SpatialPerHostViewerOverridesV2.FIELD_NAMES
     val hud: SpatialHudContractV2 = SpatialHudContractV2()
     val safetyOrb: SpatialHostSafetyOrbContractV2 = SpatialHostSafetyOrbContractV2()
+
+    /**
+     * Typed projection consumed by the parity validator and regression tests. It intentionally
+     * contains no mutable state and captures the same values exposed by this object.
+     */
+    val paritySnapshot: SpatialDesignTokenSnapshotV2 = SpatialDesignTokenSnapshotV2(
+        schemaVersion = SCHEMA_VERSION,
+        darkColors = dark.colors,
+        lightColors = light.colors,
+        alwaysDark = alwaysDark,
+        typography = typography,
+        fontFamilies = fontFamilies,
+        weights = weights,
+        controls = controls,
+        spacing = spacing,
+        radii = radii,
+        layout = layout,
+        motion = motion,
+        roleDomainNames = roleDomainNames,
+        iconLibrary = SpatialIconLibrarySnapshotV2(
+            name = SpatialIconTokensV2.LIBRARY_NAME,
+            version = SpatialIconTokensV2.VERSION,
+            weight = SpatialIconTokensV2.WEIGHT,
+            viewBox = SpatialIconTokensV2.VIEW_BOX,
+            jsonDeclaredDisplaySizesPx = SpatialIconTokensV2.JSON_DECLARED_DISPLAY_SIZES_PX,
+            allowedDisplaySizesPx = SpatialIconTokensV2.ALLOWED_DISPLAY_SIZES_PX,
+            forbiddenUsages = SpatialIconTokensV2.FORBIDDEN_USAGES,
+            allowedSourceUsages = SpatialIconTokensV2.ALLOWED_SOURCE_USAGES,
+            iconNames = SpatialIconTokensV2.ICON_NAMES,
+            fallbackIconName = SpatialIconTokensV2.MISSING_ICON_FALLBACK,
+            warningCode = SpatialIconTokensV2.MISSING_ICON_WARNING_CODE,
+        ),
+    )
 
     fun themeFor(theme: SpatialDesignThemeV2): SpatialThemeTokensV2 = when (theme) {
         SpatialDesignThemeV2.SPATIAL_DARK -> dark
@@ -1166,5 +1462,1234 @@ object SpatialDesignTokensV2 {
     fun typographyFor(target: SpatialOpticalTargetV2): SpatialTypographyScaleV2 = when (target) {
         SpatialOpticalTargetV2.REFERENCE -> typography
         SpatialOpticalTargetV2.ANDROID_PICO -> typographyAndroidPico
+    }
+}
+
+data class SpatialIconLibrarySnapshotV2(
+    val name: String,
+    val version: String,
+    val weight: String,
+    val viewBox: String,
+    val jsonDeclaredDisplaySizesPx: List<Int>,
+    val allowedDisplaySizesPx: List<Int>,
+    val forbiddenUsages: List<String>,
+    val allowedSourceUsages: List<String>,
+    val iconNames: List<String>,
+    val fallbackIconName: String,
+    val warningCode: String,
+)
+
+data class SpatialDesignTokenSnapshotV2(
+    val schemaVersion: String,
+    val darkColors: SpatialColorTokensV2,
+    val lightColors: SpatialColorTokensV2,
+    val alwaysDark: SpatialAlwaysDarkSurfacesV2,
+    val typography: SpatialTypographyScaleV2,
+    val fontFamilies: SpatialFontFamiliesV2,
+    val weights: List<Int>,
+    val controls: List<SpatialControlTokensV2>,
+    val spacing: SpatialSpacingTokensV2,
+    val radii: SpatialRadiusTokensV2,
+    val layout: SpatialLayoutTokensV2,
+    val motion: SpatialMotionTokensV2,
+    val roleDomainNames: List<String>,
+    val iconLibrary: SpatialIconLibrarySnapshotV2,
+)
+
+data class SpatialParityIssueV2(
+    val path: String,
+    val expected: String,
+    val actual: String,
+)
+
+/**
+ * Pure upstream parity checkers. WP-01 keeps the immutable upstream snapshot under
+ * `src/test/resources/design-system-upstream`; these functions compare the typed kernel against
+ * the real snapshot bytes without network access or any UI/resource generation.
+ */
+object SpatialUpstreamTokenParityV2 {
+    private val colorKeys = linkedMapOf<String, (SpatialColorTokensV2) -> SpatialColorTokenV2>(
+        "bg" to SpatialColorTokensV2::bg,
+        "surface" to SpatialColorTokensV2::surface,
+        "surfaceWarm" to SpatialColorTokensV2::surfaceWarm,
+        "fg" to SpatialColorTokensV2::fg,
+        "fg2" to SpatialColorTokensV2::fg2,
+        "muted" to SpatialColorTokensV2::muted,
+        "meta" to SpatialColorTokensV2::meta,
+        "border" to SpatialColorTokensV2::border,
+        "borderSoft" to SpatialColorTokensV2::borderSoft,
+        "accent" to SpatialColorTokensV2::accent,
+        "accentCyan" to SpatialColorTokensV2::accentCyan,
+        "aiAccent" to SpatialColorTokensV2::aiAccent,
+        "success" to SpatialColorTokensV2::success,
+        "warn" to SpatialColorTokensV2::warn,
+        "danger" to SpatialColorTokensV2::danger,
+    )
+
+    private val typographyKeys = linkedMapOf<String, (SpatialTypographyScaleV2) -> SpatialTextStyleTokenV2>(
+        "pageTitle" to SpatialTypographyScaleV2::pageTitle,
+        "sectionTitle" to SpatialTypographyScaleV2::sectionTitle,
+        "cardTitle" to SpatialTypographyScaleV2::cardTitle,
+        "body" to SpatialTypographyScaleV2::body,
+        "control" to SpatialTypographyScaleV2::control,
+        "caption" to SpatialTypographyScaleV2::caption,
+        "telemetryMono" to SpatialTypographyScaleV2::telemetryMono,
+    )
+
+    fun compareDesignTokensJson(
+        json: String,
+        snapshot: SpatialDesignTokenSnapshotV2,
+    ): List<SpatialParityIssueV2> {
+        val root = runCatching { SpatialMiniJsonParser(json).parse() }
+            .getOrElse { return listOf(SpatialParityIssueV2("json", "valid JSON", it.message ?: "invalid")) }
+        if (root !is Map<*, *>) {
+            return listOf(SpatialParityIssueV2("json", "object", root?.javaClass?.simpleName ?: "null"))
+        }
+        val issues = mutableListOf<SpatialParityIssueV2>()
+        issues.compareValue("schemaVersion", snapshot.schemaVersion, root["schemaVersion"])
+        val meta = root.mapValue("meta", issues) ?: return issues
+
+        val colors = meta.mapValue("colors", issues)
+        if (colors != null) {
+            val dark = colors.mapValue("dark", issues)
+            if (dark != null) compareColors("meta.colors.dark", snapshot.darkColors, dark, issues)
+            val light = colors.mapValue("light", issues)
+            if (light != null) compareColors("meta.colors.light", snapshot.lightColors, light, issues)
+            val always = colors.mapValue("alwaysDarkSurfaces", issues)
+            if (always != null) {
+                compareColor(
+                    "meta.colors.alwaysDarkSurfaces.remoteCanvasBg",
+                    snapshot.alwaysDark.remoteCanvasBg,
+                    always["remoteCanvasBg"],
+                    issues,
+                )
+                compareColor(
+                    "meta.colors.alwaysDarkSurfaces.telemetryBg",
+                    snapshot.alwaysDark.telemetryBg,
+                    always["telemetryBg"],
+                    issues,
+                )
+                compareColor(
+                    "meta.colors.alwaysDarkSurfaces.safetyOrbBg",
+                    snapshot.alwaysDark.safetyOrbBg,
+                    always["safetyOrbBg"],
+                    issues,
+                )
+                issues.compareValue(
+                    "meta.colors.alwaysDarkSurfaces.safetyOrbSizePt",
+                    snapshot.alwaysDark.safetyOrbSizePt,
+                    always["safetyOrbSizePt"],
+                )
+            }
+        }
+
+        val typography = meta.mapValue("typography", issues)
+        if (typography != null) {
+            compareFontStack(
+                "meta.typography.fontSans",
+                snapshot.fontFamilies.sans,
+                typography["fontSans"],
+                issues,
+            )
+            compareFontStack(
+                "meta.typography.fontDisplay",
+                snapshot.fontFamilies.display,
+                typography["fontDisplay"],
+                issues,
+            )
+            compareFontStack(
+                "meta.typography.fontMono",
+                snapshot.fontFamilies.mono,
+                typography["fontMono"],
+                issues,
+            )
+            issues.compareValue(
+                "meta.typography.tabularNumsMono",
+                snapshot.fontFamilies.tabularNumsMono,
+                typography["tabularNumsMono"],
+            )
+            val scale = typography.mapValue("scale", issues)
+            if (scale != null) {
+                typographyKeys.forEach { (key, getter) ->
+                    val raw = scale.mapValue(key, issues) ?: return@forEach
+                    val token = getter(snapshot.typography)
+                    val base = "meta.typography.scale.$key"
+                    issues.compareNumber("$base.size", token.fontSizeSp.toDouble(), raw["size"])
+                    issues.compareValue("$base.weight", token.weight.weight, raw["weight"])
+                    issues.compareNumber(
+                        "$base.lineHeight",
+                        token.lineHeightMultiplier.toDouble(),
+                        raw["lineHeight"],
+                    )
+                    compareLetterSpacing("$base.letterSpacing", token.letterSpacingEm, raw["letterSpacing"], issues)
+                }
+            }
+        }
+
+        val weights = meta.mapValue("weights", issues)
+        if (weights != null) {
+            val expectedWeights = listOf("regular" to 400, "medium" to 500, "semibold" to 600)
+            expectedWeights.forEach { (name, value) ->
+                issues.compareValue("meta.weights.$name", value, weights[name])
+            }
+            val extraWeightKeys = weights.keys.filter { it !in expectedWeights.map { pair -> pair.first }.toSet() }
+            if (extraWeightKeys.isNotEmpty()) {
+                issues += SpatialParityIssueV2(
+                    "meta.weights.keys",
+                    expectedWeights.map { it.first }.toString(),
+                    weights.keys.toString(),
+                )
+            }
+            compareIntList("meta.weights", snapshot.weights, expectedWeights.map { it.second }, issues)
+        }
+
+        val controls = meta.mapValue("controlScale", issues)
+        if (controls != null) compareControls("meta.controlScale", snapshot.controls, controls, issues)
+
+        val spacing = meta.mapValue("spacing", issues)
+        if (spacing != null) {
+            val s = snapshot.spacing
+            linkedMapOf(
+                "inlineIconText" to s.inlineIconTextDp,
+                "siblingControls" to s.siblingControlsDp,
+                "bentoGridGap" to s.bentoGridGapDp,
+                "bentoGridGapMobile" to s.bentoGridGapMobileDp,
+                "cardPadSm" to s.cardPadSmDp,
+                "cardPadLg" to s.cardPadLgDp,
+                "sectionGap" to s.sectionGapDp,
+            ).forEach { (key, value) ->
+                issues.compareValue("meta.spacing.$key", value, spacing[key])
+            }
+        }
+
+        val radii = meta.mapValue("radii", issues)
+        if (radii != null) {
+            val r = snapshot.radii
+            issues.compareValue("meta.radii.sm", r.cardSmDp, radii["sm"])
+            issues.compareValue("meta.radii.md", r.cardMdDp, radii["md"])
+            issues.compareValue("meta.radii.lg", r.cardLgDp, radii["lg"])
+            issues.compareValue("meta.radii.pill", r.cardPillDp, radii["pill"])
+        }
+
+        val motion = meta.mapValue("motion", issues)
+        if (motion != null) compareMotion("meta.motion", snapshot.motion, motion, issues)
+
+        val iconLibrary = meta.mapValue("iconLibrary", issues)
+        if (iconLibrary != null) {
+            val i = snapshot.iconLibrary
+            issues.compareValue("meta.iconLibrary.name", i.name, iconLibrary["name"])
+            issues.compareValue("meta.iconLibrary.version", i.version, iconLibrary["version"])
+            issues.compareValue("meta.iconLibrary.weight", i.weight, iconLibrary["weight"])
+            issues.compareValue("meta.iconLibrary.viewBox", i.viewBox, iconLibrary["viewBox"])
+            compareIntList(
+                "meta.iconLibrary.sizesPx",
+                i.jsonDeclaredDisplaySizesPx,
+                iconLibrary["sizesPx"],
+                issues,
+            )
+            compareStringList(
+                "meta.iconLibrary.forbidden",
+                i.forbiddenUsages,
+                iconLibrary["forbidden"],
+                issues,
+            )
+            val declaredSizes = (iconLibrary["sizesPx"] as? List<*>)
+                ?.mapNotNull { value ->
+                    val n = value as? Number ?: return@mapNotNull null
+                    if (n is Int || (n is Long && n in Int.MIN_VALUE..Int.MAX_VALUE)) n.toInt() else null
+                }
+                .orEmpty()
+            val lgControlIcon = ((controls?.get("lg") as? Map<*, *>)?.get("icon") as? Number)?.let { n ->
+                if (n is Int || (n is Long && n in Int.MIN_VALUE..Int.MAX_VALUE)) n.toInt() else null
+            }
+            val derivedAllowedSizes = (declaredSizes + listOfNotNull(lgControlIcon)).distinct().sorted()
+            compareIntList(
+                "meta.iconLibrary.allowedDisplaySizesPx",
+                i.allowedDisplaySizesPx,
+                derivedAllowedSizes,
+                issues,
+            )
+        }
+
+        compareStringList(
+            "meta.roleDomains",
+            snapshot.roleDomainNames,
+            meta["roleDomains"],
+            issues,
+        )
+        return issues
+    }
+
+    fun compareTokensCss(
+        css: String,
+        snapshot: SpatialDesignTokenSnapshotV2,
+    ): List<SpatialParityIssueV2> {
+        val stripped = stripCssComments(css)
+        val issues = mutableListOf<SpatialParityIssueV2>()
+        val root = extractCssBlock(stripped, ":root")
+            ?: return listOf(SpatialParityIssueV2("css.:root", "present", "missing"))
+        val rootVars = parseCssVariables(root)
+        compareCssColors("css.:root", snapshot.darkColors, rootVars, issues)
+        compareCssColorVar(
+            "css.--ad-remote-canvas-bg",
+            snapshot.alwaysDark.remoteCanvasBg,
+            rootVars["--ad-remote-canvas-bg"],
+            issues,
+        )
+        compareCssColorVar(
+            "css.--ad-telemetry-bg",
+            snapshot.alwaysDark.telemetryBg,
+            rootVars["--ad-telemetry-bg"],
+            issues,
+        )
+        compareCssColorVar(
+            "css.--ad-safety-orb-bg",
+            snapshot.alwaysDark.safetyOrbBg,
+            rootVars["--ad-safety-orb-bg"],
+            issues,
+        )
+        issues.compareValue("css.--motion-fast", "${snapshot.motion.fastMs}ms", rootVars["--motion-fast"])
+        issues.compareValue("css.--motion-base", "${snapshot.motion.baseMs}ms", rootVars["--motion-base"])
+        compareCubicBezier(
+            "css.--ease-standard",
+            snapshot.motion.easing.coordinates,
+            rootVars["--ease-standard"],
+            issues,
+        )
+        val scale = snapshot.spacing.scaleDp
+        val scaleNames = listOf("--space-1", "--space-2", "--space-3", "--space-4", "--space-5", "--space-6", "--space-8", "--space-12")
+        scale.forEachIndexed { index, value ->
+            val name = scaleNames.getOrNull(index)
+            if (name != null) issues.compareValue("css.$name", "${value}px", rootVars[name])
+        }
+        issues.compareValue("css.--radius-sm", "${snapshot.radii.cardSmDp}px", rootVars["--radius-sm"])
+        issues.compareValue("css.--radius-md", "${snapshot.radii.cardMdDp}px", rootVars["--radius-md"])
+        issues.compareValue("css.--radius-lg", "${snapshot.radii.cardLgDp}px", rootVars["--radius-lg"])
+        issues.compareValue("css.--radius-pill", "${snapshot.radii.cardPillDp}px", rootVars["--radius-pill"])
+        // Upstream JSON/WP plan freeze control XS at 999dp while the CSS reference uses 9999px.
+        // The snapshot records that declared upstream divergence without silently accepting drift.
+        issues.compareValue("css.--radius-ctrl-xs", "9999px", rootVars["--radius-ctrl-xs"])
+
+        val light = extractCssBlock(stripped, "[data-theme=\"light\"]")
+        if (light == null) {
+            issues += SpatialParityIssueV2("css.[data-theme=light]", "present", "missing")
+        } else {
+            compareCssColors("css.[data-theme=light]", snapshot.lightColors, parseCssVariables(light), issues)
+        }
+        val alwaysDark = extractCssBlock(stripped, ".surface-always-dark")
+        if (alwaysDark == null) {
+            issues += SpatialParityIssueV2("css..surface-always-dark", "present", "missing")
+        } else {
+            if (!alwaysDark.contains("color-scheme: only dark")) {
+                issues += SpatialParityIssueV2(
+                    "css..surface-always-dark.color-scheme",
+                    "only dark",
+                    "missing",
+                )
+            }
+        }
+        val reduced = extractCssBlock(stripped, "@media (prefers-reduced-motion: reduce)")
+        if (reduced == null) {
+            issues += SpatialParityIssueV2("css.prefers-reduced-motion", "present", "missing")
+        } else {
+            val vars = parseCssVariables(reduced)
+            issues.compareValue("css.reduced.--motion-fast", "0ms", vars["--motion-fast"])
+            issues.compareValue("css.reduced.--motion-base", "0ms", vars["--motion-base"])
+        }
+        return issues
+    }
+
+    fun compareTokensIndexTs(
+        source: String,
+        snapshot: SpatialDesignTokenSnapshotV2,
+    ): List<SpatialParityIssueV2> {
+        val normalized = stripJsComments(source).replace(Regex("\\bas\\s+const\\b"), "")
+        val issues = mutableListOf<SpatialParityIssueV2>()
+        fun parseConst(name: String): Any? {
+            var failed = false
+            val value = runCatching { parseTsConst(normalized, name) }
+                .onFailure {
+                    failed = true
+                    issues += SpatialParityIssueV2("tokens-index.$name", "valid literal", it.message ?: "invalid")
+                }
+                .getOrNull()
+            if (value == null && !failed) {
+                issues += SpatialParityIssueV2("tokens-index.$name", "present", "missing")
+            }
+            return value
+        }
+
+        val meta = parseConst("DESIGN_SYSTEM_META") as? Map<*, *>
+        if (meta != null) {
+            val iconLibrary = meta["iconLibrary"] as? Map<*, *>
+            if (iconLibrary != null) {
+                val i = snapshot.iconLibrary
+                issues.compareValue("tokens-index.iconLibrary.name", i.name, iconLibrary["name"])
+                issues.compareValue("tokens-index.iconLibrary.version", i.version, iconLibrary["version"])
+                issues.compareValue("tokens-index.iconLibrary.weight", i.weight, iconLibrary["weight"])
+                issues.compareValue("tokens-index.iconLibrary.viewBox", i.viewBox, iconLibrary["viewBox"])
+                compareIntList(
+                    "tokens-index.iconLibrary.sizesPx",
+                    i.jsonDeclaredDisplaySizesPx,
+                    iconLibrary["sizesPx"],
+                    issues,
+                )
+            } else {
+                issues += SpatialParityIssueV2("tokens-index.iconLibrary", "object", "missing")
+            }
+        }
+
+        val iconSizes = parseConst("ICON_SIZES") as? Map<*, *>
+        if (iconSizes != null) {
+            compareIntList(
+                "tokens-index.ICON_SIZES",
+                snapshot.iconLibrary.allowedDisplaySizesPx,
+                iconSizes.values.toList(),
+                issues,
+            )
+        }
+        (parseConst("CONTROL_SCALE") as? Map<*, *>)?.let {
+            compareControls("tokens-index.CONTROL_SCALE", snapshot.controls, it, issues)
+        }
+        (parseConst("SPACING") as? Map<*, *>)?.let {
+            val s = snapshot.spacing
+            issues.compareValue("tokens-index.SPACING.inlineIconText", s.inlineIconTextDp, it["inlineIconText"])
+            issues.compareValue("tokens-index.SPACING.siblingControls", s.siblingControlsDp, it["siblingControls"])
+            issues.compareValue("tokens-index.SPACING.bentoGridGap", s.bentoGridGapDp, it["bentoGridGap"])
+            issues.compareValue(
+                "tokens-index.SPACING.bentoGridGapMobile",
+                s.bentoGridGapMobileDp,
+                it["bentoGridGapMobile"],
+            )
+            issues.compareValue("tokens-index.SPACING.cardPadSm", s.cardPadSmDp, it["cardPadSm"])
+            issues.compareValue("tokens-index.SPACING.cardPadLg", s.cardPadLgDp, it["cardPadLg"])
+            issues.compareValue("tokens-index.SPACING.sectionGap", s.sectionGapDp, it["sectionGap"])
+        }
+        (parseConst("LAYOUT_TOKENS") as? Map<*, *>)?.let {
+            val l = snapshot.layout
+            issues.compareValue("tokens-index.LAYOUT.titlebarHeightPx", l.titlebarHeightPx, it["titlebarHeightPx"])
+            issues.compareValue("tokens-index.LAYOUT.pcSidebarWidthPx", l.pcSidebarWidthPx, it["pcSidebarWidthPx"])
+            issues.compareValue(
+                "tokens-index.LAYOUT.pcInspectorWidthPx",
+                l.pcInspectorWidthPx,
+                it["pcInspectorWidthPx"],
+            )
+            issues.compareValue(
+                "tokens-index.LAYOUT.pcWorkbenchColumns",
+                l.pcWorkbenchColumns,
+                it["pcWorkbenchColumns"],
+            )
+            issues.compareValue(
+                "tokens-index.LAYOUT.previewAspectRatio",
+                l.previewAspectRatio,
+                it["previewAspectRatio"],
+            )
+            issues.compareValue("tokens-index.LAYOUT.safetyOrbSizePt", l.safetyOrbSizePt, it["safetyOrbSizePt"])
+            issues.compareValue(
+                "tokens-index.LAYOUT.mobileSettingRowMinHeightPx",
+                l.mobileSettingRowMinHeightPx,
+                it["mobileSettingRowMinHeightPx"],
+            )
+            issues.compareValue(
+                "tokens-index.LAYOUT.mobilePrimaryCtaHeightPx",
+                l.mobilePrimaryCtaHeightPx,
+                it["mobilePrimaryCtaHeightPx"],
+            )
+            issues.compareValue(
+                "tokens-index.LAYOUT.mobileFloatingTabHeightPx",
+                l.mobileFloatingTabHeightPx,
+                it["mobileFloatingTabHeightPx"],
+            )
+        }
+        (parseConst("MOTION_TOKENS") as? Map<*, *>)?.let {
+            compareMotion("tokens-index.MOTION_TOKENS", snapshot.motion, it, issues)
+        }
+        (parseConst("SPATIAL_DARK_PALETTE") as? Map<*, *>)?.let {
+            comparePaletteMap("tokens-index.SPATIAL_DARK_PALETTE", snapshot.darkColors, snapshot.alwaysDark, it, issues)
+        }
+        (parseConst("PORCELAIN_LIGHT_PALETTE") as? Map<*, *>)?.let {
+            comparePaletteMap(
+                "tokens-index.PORCELAIN_LIGHT_PALETTE",
+                snapshot.lightColors,
+                snapshot.alwaysDark,
+                it,
+                issues,
+            )
+        }
+        compareStringList(
+            "tokens-index.ROLE_DOMAINS",
+            snapshot.roleDomainNames,
+            parseConst("ROLE_DOMAINS"),
+            issues,
+        )
+        return issues
+    }
+
+    fun extractIconNamesFromIconsRs(source: String): List<String> =
+        Regex("""Icon::[A-Za-z0-9_]+\s*=>.*?//\s*([a-z0-9]+(?:-[a-z0-9]+)*)\s*$""", RegexOption.MULTILINE)
+            .findAll(source)
+            .map { it.groupValues[1] }
+            .toList()
+
+    fun compareIconsRs(
+        source: String,
+        snapshot: SpatialIconLibrarySnapshotV2,
+    ): List<SpatialParityIssueV2> {
+        val issues = mutableListOf<SpatialParityIssueV2>()
+        val names = extractIconNamesFromIconsRs(source)
+        compareStringList("icons.rs.Icon::glyph", snapshot.iconNames, names, issues)
+        if (snapshot.fallbackIconName !in snapshot.iconNames) {
+            issues += SpatialParityIssueV2(
+                "icons.fallback",
+                "member of icon names",
+                snapshot.fallbackIconName,
+            )
+        }
+        return issues
+    }
+
+    /**
+     * Verify the controller-side PerHostViewerOverrides contract against the frozen upstream
+     * TypeScript snapshot: seven fields, exact enum wire values, FPS bounds 15..240, nullable
+     * optional inheritance semantics, and the never-mutate-Host-defaults boundary sentence.
+     */
+    fun compareContractsConfigTs(source: String): List<SpatialParityIssueV2> {
+        val issues = mutableListOf<SpatialParityIssueV2>()
+        val schemaBlock = extractMarkerBlock(
+            source,
+            "export const PerHostViewerOverridesSchema = z.object({",
+            '{',
+            '}',
+        ) ?: return listOf(SpatialParityIssueV2("contracts.PerHostViewerOverridesSchema", "present", "missing"))
+        val fields = Regex("""(?m)^\s*([a-z_]+)\s*:""").findAll(schemaBlock).map { it.groupValues[1] }.toList()
+        compareStringList(
+            "contracts.PerHostViewerOverridesSchema.fields",
+            SpatialPerHostViewerOverridesV2.FIELD_NAMES,
+            fields,
+            issues,
+        )
+        val fieldLines = schemaBlock.lines().mapNotNull { line ->
+            val field = Regex("""^\s*([a-z_]+)\s*:""").find(line)?.groupValues?.get(1)
+            field?.let { it to line }
+        }.toMap()
+        SpatialPerHostViewerOverridesV2.FIELD_NAMES.forEach { field ->
+            val line = fieldLines[field] ?: ""
+            if (line.isEmpty()) {
+                issues += SpatialParityIssueV2("contracts.$field", "present", "missing")
+            } else if (!line.contains(".nullable().optional()")) {
+                issues += SpatialParityIssueV2("contracts.$field", "nullable optional", line.trim())
+            }
+        }
+        val targetLine = fieldLines["target_fps"] ?: ""
+        if (!targetLine.contains("z.number().int().min(15).max(240)")) {
+            issues += SpatialParityIssueV2(
+                "contracts.target_fps.bounds",
+                "z.number().int().min(15).max(240)",
+                targetLine.trim(),
+            )
+        }
+        compareEnumSchema(source, "QualityPresetSchema", SpatialQualityPresetV2.entries.map { it.wireName }, issues)
+        compareEnumSchema(source, "DisplayScaleModeSchema", SpatialDisplayScaleModeV2.entries.map { it.wireName }, issues)
+        if (!source.contains("Never mutates the remote Host's own default configuration.")) {
+            issues += SpatialParityIssueV2(
+                "contracts.host-default-boundary",
+                "never mutates remote Host defaults",
+                "missing",
+            )
+        }
+        if (!source.contains("viewer_overrides: PerHostViewerOverridesSchema.default")) {
+            issues += SpatialParityIssueV2(
+                "contracts.SavedHost.viewer_overrides",
+                "controller-local default override field",
+                "missing",
+            )
+        }
+        return issues
+    }
+
+    private fun compareEnumSchema(
+        source: String,
+        name: String,
+        expected: List<String>,
+        issues: MutableList<SpatialParityIssueV2>,
+    ) {
+        val regex = Regex("""export const $name = z\.enum\(\[([^\]]+)\]\)""")
+        val raw = regex.find(source)?.groupValues?.get(1)
+        if (raw == null) {
+            issues += SpatialParityIssueV2("contracts.$name", expected.toString(), "missing")
+            return
+        }
+        val actual = Regex("\"([^\"]+)\"").findAll(raw).map { it.groupValues[1] }.toList()
+        compareStringList("contracts.$name", expected, actual, issues)
+    }
+
+    private fun compareColors(
+        base: String,
+        expected: SpatialColorTokensV2,
+        raw: Map<*, *>,
+        issues: MutableList<SpatialParityIssueV2>,
+    ) {
+        colorKeys.forEach { (key, getter) ->
+            compareColor("$base.$key", getter(expected), raw[key], issues)
+        }
+    }
+
+    private fun compareColor(
+        path: String,
+        expected: SpatialColorTokenV2,
+        raw: Any?,
+        issues: MutableList<SpatialParityIssueV2>,
+    ) {
+        if (raw !is String) {
+            issues += SpatialParityIssueV2(path, expected.canonical, raw?.toString() ?: "null")
+            return
+        }
+        val actual = runCatching { SpatialColorTokenV2.parse(raw) }.getOrNull()
+        if (actual == null) {
+            issues += SpatialParityIssueV2(path, expected.canonical, raw)
+            return
+        }
+        if (actual.canonical != expected.canonical) {
+            issues += SpatialParityIssueV2("$path.canonical", expected.canonical, actual.canonical)
+        }
+        if (actual.red != expected.red) issues += SpatialParityIssueV2("$path.red", expected.red.toString(), actual.red.toString())
+        if (actual.green != expected.green) issues += SpatialParityIssueV2("$path.green", expected.green.toString(), actual.green.toString())
+        if (actual.blue != expected.blue) issues += SpatialParityIssueV2("$path.blue", expected.blue.toString(), actual.blue.toString())
+        if (kotlin.math.abs(actual.alpha - expected.alpha) > 0.000001f) {
+            issues += SpatialParityIssueV2("$path.alpha", expected.alpha.toString(), actual.alpha.toString())
+        }
+    }
+
+    private fun comparePaletteMap(
+        base: String,
+        expected: SpatialColorTokensV2,
+        alwaysDark: SpatialAlwaysDarkSurfacesV2,
+        raw: Map<*, *>,
+        issues: MutableList<SpatialParityIssueV2>,
+    ) {
+        compareColors(base, expected, raw, issues)
+        compareColor("$base.remoteCanvasBg", alwaysDark.remoteCanvasBg, raw["remoteCanvasBg"], issues)
+        compareColor("$base.telemetryBg", alwaysDark.telemetryBg, raw["telemetryBg"], issues)
+        compareColor("$base.safetyOrbBg", alwaysDark.safetyOrbBg, raw["safetyOrbBg"], issues)
+    }
+
+    private fun compareFontStack(
+        path: String,
+        expected: List<String>,
+        raw: Any?,
+        issues: MutableList<SpatialParityIssueV2>,
+    ) {
+        if (raw !is String) {
+            issues += SpatialParityIssueV2(path, expected.toString(), raw?.toString() ?: "null")
+            return
+        }
+        val actual = Regex("\"([^\"]+)\"|([A-Za-z0-9_-]+)").findAll(raw).map {
+            it.groupValues[1].ifEmpty { it.groupValues[2] }
+        }.toList()
+        compareStringList(path, expected, actual, issues)
+    }
+
+    private fun compareLetterSpacing(
+        path: String,
+        expected: Float,
+        raw: Any?,
+        issues: MutableList<SpatialParityIssueV2>,
+    ) {
+        if (raw !is String || !raw.endsWith("em")) {
+            issues += SpatialParityIssueV2(path, "${expected}em", raw?.toString() ?: "null")
+            return
+        }
+        val actual = raw.removeSuffix("em").toFloatOrNull()
+        if (actual == null || kotlin.math.abs(actual - expected) > 0.000001f) {
+            issues += SpatialParityIssueV2(path, expected.toString(), raw)
+        }
+    }
+
+    private fun compareControls(
+        base: String,
+        expected: List<SpatialControlTokensV2>,
+        raw: Map<*, *>,
+        issues: MutableList<SpatialParityIssueV2>,
+    ) {
+        expected.forEach { control ->
+            val entry = raw.mapValue(control.size.key, issues) ?: return@forEach
+            val prefix = "$base.${control.size.key}"
+            issues.compareValue("$prefix.height", control.heightDp, entry["height"])
+            issues.compareValue("$prefix.mobileHeight", control.mobileHeightDp, entry["mobileHeight"])
+            issues.compareNumber("$prefix.fontSize", control.fontSizeSp.toDouble(), entry["fontSize"])
+            issues.compareValue("$prefix.icon", control.iconSizePx, entry["icon"])
+            issues.compareValue("$prefix.padX", control.horizontalPaddingDp, entry["padX"])
+            issues.compareValue("$prefix.radius", control.cornerRadiusDp, entry["radius"])
+        }
+    }
+
+    private fun compareMotion(
+        base: String,
+        expected: SpatialMotionTokensV2,
+        raw: Map<*, *>,
+        issues: MutableList<SpatialParityIssueV2>,
+    ) {
+        issues.compareValue("$base.fastMs", expected.fastMs, raw["fastMs"])
+        issues.compareValue("$base.baseMs", expected.baseMs, raw["baseMs"])
+        val easing = raw["easing"]
+        if (easing !is List<*> || easing.size != 4) {
+            issues += SpatialParityIssueV2("$base.easing", expected.easing.coordinates.toString(), easing?.toString() ?: "null")
+        } else {
+            easing.forEachIndexed { index, value ->
+                issues.compareNumber("$base.easing[$index]", expected.easing.coordinates[index].toDouble(), value)
+            }
+        }
+        compareSpring("$base.springSnappy", expected.springSnappy, raw["springSnappy"], issues)
+        compareSpring("$base.springGentle", expected.springGentle, raw["springGentle"], issues)
+    }
+
+    private fun compareSpring(
+        path: String,
+        expected: SpatialSpringTokensV2,
+        raw: Any?,
+        issues: MutableList<SpatialParityIssueV2>,
+    ) {
+        if (raw !is Map<*, *>) {
+            issues += SpatialParityIssueV2(path, "object", raw?.toString() ?: "null")
+            return
+        }
+        issues.compareNumber("$path.damping", expected.damping.toDouble(), raw["damping"])
+        issues.compareNumber("$path.stiffness", expected.stiffness.toDouble(), raw["stiffness"])
+        issues.compareNumber("$path.mass", expected.mass.toDouble(), raw["mass"])
+    }
+
+    private fun compareCssColors(
+        base: String,
+        expected: SpatialColorTokensV2,
+        vars: Map<String, String>,
+        issues: MutableList<SpatialParityIssueV2>,
+    ) {
+        compareCssColorVar("$base.--bg", expected.bg, vars["--bg"], issues)
+        compareCssColorVar("$base.--surface", expected.surface, vars["--surface"], issues)
+        compareCssColorVar("$base.--surface-warm", expected.surfaceWarm, vars["--surface-warm"], issues)
+        compareCssColorVar("$base.--fg", expected.fg, vars["--fg"], issues)
+        compareCssColorVar("$base.--fg-2", expected.fg2, vars["--fg-2"], issues)
+        compareCssColorVar("$base.--muted", expected.muted, vars["--muted"], issues)
+        compareCssColorVar("$base.--meta", expected.meta, vars["--meta"], issues)
+        compareCssColorVar("$base.--border", expected.border, vars["--border"], issues)
+        compareCssColorVar("$base.--border-soft", expected.borderSoft, vars["--border-soft"], issues)
+        compareCssColorVar("$base.--accent", expected.accent, vars["--accent"], issues)
+        compareCssColorVar("$base.--accent-cyan", expected.accentCyan, vars["--accent-cyan"], issues)
+        compareCssColorVar("$base.--ai-accent", expected.aiAccent, vars["--ai-accent"], issues)
+        compareCssColorVar("$base.--success", expected.success, vars["--success"], issues)
+        compareCssColorVar("$base.--warn", expected.warn, vars["--warn"], issues)
+        compareCssColorVar("$base.--danger", expected.danger, vars["--danger"], issues)
+    }
+
+    private fun compareCssColorVar(
+        path: String,
+        expected: SpatialColorTokenV2,
+        raw: String?,
+        issues: MutableList<SpatialParityIssueV2>,
+    ) {
+        if (raw == null) {
+            issues += SpatialParityIssueV2(path, expected.canonical, "missing")
+            return
+        }
+        val normalized = raw.trim()
+        val actual = runCatching { SpatialColorTokenV2.parse(normalized) }.getOrNull()
+            ?: runCatching {
+                if (normalized.endsWith("px") || normalized.endsWith("ms")) null else SpatialColorTokenV2.parse(normalized.uppercase())
+            }.getOrNull()
+        if (actual == null) {
+            issues += SpatialParityIssueV2(path, expected.canonical, raw)
+            return
+        }
+        if (actual.red != expected.red || actual.green != expected.green || actual.blue != expected.blue ||
+            kotlin.math.abs(actual.alpha - expected.alpha) > 0.000001f
+        ) {
+            issues += SpatialParityIssueV2(
+                path,
+                "rgba(${expected.red}, ${expected.green}, ${expected.blue}, ${expected.alpha})",
+                "rgba(${actual.red}, ${actual.green}, ${actual.blue}, ${actual.alpha})",
+            )
+        }
+    }
+
+    private fun compareCubicBezier(
+        path: String,
+        expected: List<Float>,
+        raw: String?,
+        issues: MutableList<SpatialParityIssueV2>,
+    ) {
+        if (raw == null) {
+            issues += SpatialParityIssueV2(path, expected.toString(), "missing")
+            return
+        }
+        val nums = Regex("""-?\d+(?:\.\d+)?""").findAll(raw).mapNotNull { it.value.toFloatOrNull() }.toList()
+        if (nums.size != 4 || nums.indices.any { kotlin.math.abs(nums[it] - expected[it]) > 0.000001f }) {
+            issues += SpatialParityIssueV2(path, expected.toString(), raw)
+        }
+    }
+
+    private fun parseCssVariables(block: String): Map<String, String> =
+        Regex("""(--[a-zA-Z0-9-]+)\s*:\s*([^;]+);""").findAll(block).associate {
+            it.groupValues[1] to it.groupValues[2].trim()
+        }
+
+    private fun extractCssBlock(source: String, marker: String): String? =
+        extractMarkerBlock(source, marker, '{', '}')
+
+    private fun extractMarkerBlock(
+        source: String,
+        marker: String,
+        open: Char,
+        close: Char,
+    ): String? {
+        val startMarker = source.indexOf(marker)
+        if (startMarker < 0) return null
+        var openIndex = source.indexOf(open, startMarker + marker.length)
+        if (openIndex < 0) return null
+        // For selectors ending with `{` in the marker itself, start at that brace.
+        if (marker.trimEnd().endsWith(open.toString())) openIndex = source.indexOf(open, startMarker)
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var i = openIndex
+        while (i < source.length) {
+            val ch = source[i]
+            if (inString) {
+                if (escaped) escaped = false
+                else if (ch == '\\') escaped = true
+                else if (ch == '"') inString = false
+            } else {
+                when (ch) {
+                    '"' -> inString = true
+                    open -> depth++
+                    close -> {
+                        depth--
+                        if (depth == 0) return source.substring(openIndex, i + 1)
+                    }
+                }
+            }
+            i++
+        }
+        return null
+    }
+
+    private fun parseTsConst(normalizedSource: String, name: String): Any? {
+        val marker = Regex("""(?:export\s+)?const\s+$name\s*=\s*""").find(normalizedSource) ?: return null
+        val start = marker.range.last + 1
+        val open = normalizedSource[start]
+        val close = when (open) {
+            '{' -> '}'
+            '[' -> ']'
+            else -> return null
+        }
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var i = start
+        while (i < normalizedSource.length) {
+            val ch = normalizedSource[i]
+            if (inString) {
+                if (escaped) escaped = false
+                else if (ch == '\\') escaped = true
+                else if (ch == '"') inString = false
+            } else {
+                when (ch) {
+                    '"' -> inString = true
+                    open -> depth++
+                    close -> {
+                        depth--
+                        if (depth == 0) {
+                            val literal = normalizedSource.substring(start, i + 1)
+                            val withoutTrailingCommas = stripTrailingCommasOutsideStrings(literal)
+                            return SpatialMiniJsonParser(quoteUnquotedObjectKeys(withoutTrailingCommas)).parse()
+                        }
+                    }
+                }
+            }
+            i++
+        }
+        return null
+    }
+
+    private fun stripCssComments(source: String): String = buildString {
+        var i = 0
+        var inQuote: Char? = null
+        var escaped = false
+        while (i < source.length) {
+            val ch = source[i]
+            if (inQuote != null) {
+                append(ch)
+                if (escaped) escaped = false
+                else if (ch == '\\') escaped = true
+                else if (ch == inQuote) inQuote = null
+                i++
+                continue
+            }
+            when {
+                ch == '"' || ch == '\'' -> {
+                    inQuote = ch
+                    append(ch)
+                    i++
+                }
+                ch == '/' && i + 1 < source.length && source[i + 1] == '*' -> {
+                    i += 2
+                    while (i + 1 < source.length && !(source[i] == '*' && source[i + 1] == '/')) i++
+                    i += 2
+                }
+                else -> {
+                    append(ch)
+                    i++
+                }
+            }
+        }
+    }
+
+    private fun stripJsComments(source: String): String = buildString {
+        var i = 0
+        var inString = false
+        var escaped = false
+        while (i < source.length) {
+            val ch = source[i]
+            if (inString) {
+                append(ch)
+                if (escaped) escaped = false
+                else if (ch == '\\') escaped = true
+                else if (ch == '"') inString = false
+                i++
+                continue
+            }
+            when {
+                ch == '"' -> {
+                    inString = true
+                    append(ch)
+                    i++
+                }
+                ch == '/' && i + 1 < source.length && source[i + 1] == '/' -> {
+                    i += 2
+                    while (i < source.length && source[i] != '\n') i++
+                }
+                ch == '/' && i + 1 < source.length && source[i + 1] == '*' -> {
+                    i += 2
+                    while (i + 1 < source.length && !(source[i] == '*' && source[i + 1] == '/')) i++
+                    i += 2
+                }
+                else -> {
+                    append(ch)
+                    i++
+                }
+            }
+        }
+    }
+
+    /**
+     * Removes TypeScript/JSON5 trailing commas outside string literals. A comma is removed only
+     * when the next non-whitespace character is `}` or `]`.
+     */
+    private fun stripTrailingCommasOutsideStrings(literal: String): String = buildString {
+        var inString = false
+        var escaped = false
+        var i = 0
+        while (i < literal.length) {
+            val ch = literal[i]
+            if (inString) {
+                append(ch)
+                if (escaped) escaped = false
+                else if (ch == '\\') escaped = true
+                else if (ch == '"') inString = false
+                i++
+                continue
+            }
+            if (ch == '"') {
+                inString = true
+                append(ch)
+                i++
+                continue
+            }
+            if (ch == ',') {
+                var j = i + 1
+                while (j < literal.length && literal[j].isWhitespace()) j++
+                if (j < literal.length && (literal[j] == '}' || literal[j] == ']')) {
+                    i++
+                    continue
+                }
+            }
+            append(ch)
+            i++
+        }
+    }
+
+    private fun quoteUnquotedObjectKeys(literal: String): String = buildString {
+        var i = 0
+        var inString = false
+        var escaped = false
+        while (i < literal.length) {
+            val ch = literal[i]
+            if (inString) {
+                append(ch)
+                if (escaped) escaped = false
+                else if (ch == '\\') escaped = true
+                else if (ch == '"') inString = false
+                i++
+                continue
+            }
+            if (ch == '"') {
+                inString = true
+                append(ch)
+                i++
+                continue
+            }
+            append(ch)
+            if (ch == '{' || ch == ',') {
+                val wsStart = i + 1
+                var j = wsStart
+                while (j < literal.length && literal[j].isWhitespace()) j++
+                val keyStart = j
+                while (j < literal.length && (literal[j].isLetterOrDigit() || literal[j] == '_' || literal[j] == '-')) j++
+                if (j > keyStart) {
+                    var k = j
+                    while (k < literal.length && literal[k].isWhitespace()) k++
+                    if (k < literal.length && literal[k] == ':') {
+                        append(literal.substring(wsStart, keyStart))
+                        append('"')
+                        append(literal.substring(keyStart, j))
+                        append('"')
+                        i = j
+                        continue
+                    }
+                }
+            }
+            i++
+        }
+    }
+
+    private fun Map<*, *>.mapValue(key: String, issues: MutableList<SpatialParityIssueV2>): Map<*, *>? {
+        val value = this[key]
+        if (value !is Map<*, *>) {
+            issues += SpatialParityIssueV2(key, "object", value?.toString() ?: "missing")
+            return null
+        }
+        return value
+    }
+
+    private fun MutableList<SpatialParityIssueV2>.compareValue(path: String, expected: Any?, actual: Any?) {
+        if (expected != actual) add(SpatialParityIssueV2(path, expected.toString(), actual?.toString() ?: "null"))
+    }
+
+    private fun MutableList<SpatialParityIssueV2>.compareNumber(path: String, expected: Double, actual: Any?) {
+        val number = actual as? Number
+        if (number == null || kotlin.math.abs(expected - number.toDouble()) > 0.000001) {
+            add(SpatialParityIssueV2(path, expected.toString(), actual?.toString() ?: "null"))
+        }
+    }
+
+    private fun compareIntList(
+        path: String,
+        expected: List<Int>,
+        actual: Any?,
+        issues: MutableList<SpatialParityIssueV2>,
+    ) {
+        val list = actual as? List<*>
+        if (list == null) {
+            issues += SpatialParityIssueV2(path, expected.toString(), actual?.toString() ?: "null")
+            return
+        }
+        val ints = mutableListOf<Int>()
+        for (item in list) {
+            val intValue = when (item) {
+                is Int -> item
+                is Long -> if (item in Int.MIN_VALUE..Int.MAX_VALUE) item.toInt() else null
+                else -> null
+            }
+            if (intValue == null) {
+                issues += SpatialParityIssueV2(path, expected.toString(), list.toString())
+                return
+            }
+            ints += intValue
+        }
+        if (ints != expected) issues += SpatialParityIssueV2(path, expected.toString(), list.toString())
+    }
+
+    private fun compareStringList(
+        path: String,
+        expected: List<String>,
+        actual: Any?,
+        issues: MutableList<SpatialParityIssueV2>,
+    ) {
+        val list = actual as? List<*>
+        if (list == null || list.any { it !is String }) {
+            issues += SpatialParityIssueV2(path, expected.toString(), actual?.toString() ?: "null")
+            return
+        }
+        val strings = list.map { it as String }
+        if (strings != expected) issues += SpatialParityIssueV2(path, expected.toString(), strings.toString())
+    }
+}
+
+private class SpatialMiniJsonParser(private val source: String) {
+    private var index = 0
+
+    fun parse(): Any? {
+        skipWhitespace()
+        val value = parseValue()
+        skipWhitespace()
+        require(index == source.length) { "Trailing characters after JSON value" }
+        return value
+    }
+
+    private fun parseValue(): Any? {
+        skipWhitespace()
+        require(index < source.length) { "Unexpected end of JSON" }
+        val ch = source[index]
+        return when (ch) {
+            '{' -> parseObject()
+            '[' -> parseArray()
+            '"' -> parseString()
+            't' -> parseKeyword("true", true)
+            'f' -> parseKeyword("false", false)
+            'n' -> parseKeyword("null", null)
+            '-', in '0'..'9' -> parseNumber()
+            else -> throw IllegalArgumentException("Unexpected JSON character '$ch' at $index")
+        }
+    }
+
+    private fun parseObject(): Map<String, Any?> {
+        index++
+        val result = linkedMapOf<String, Any?>()
+        skipWhitespace()
+        if (index < source.length && source[index] == '}') {
+            index++
+            return result
+        }
+        while (true) {
+            skipWhitespace()
+            val key = parseString()
+            require(!result.containsKey(key)) { "Duplicate JSON key: $key" }
+            skipWhitespace()
+            require(index < source.length && source[index] == ':') { "Expected ':' at $index" }
+            index++
+            result[key] = parseValue()
+            skipWhitespace()
+            require(index < source.length) { "Unterminated JSON object" }
+            when (source[index]) {
+                '}' -> {
+                    index++
+                    return result
+                }
+                ',' -> index++
+                else -> throw IllegalArgumentException("Expected ',' or '}' at $index")
+            }
+        }
+    }
+
+    private fun parseArray(): List<Any?> {
+        index++
+        val result = mutableListOf<Any?>()
+        skipWhitespace()
+        if (index < source.length && source[index] == ']') {
+            index++
+            return result
+        }
+        while (true) {
+            result += parseValue()
+            skipWhitespace()
+            require(index < source.length) { "Unterminated JSON array" }
+            when (source[index]) {
+                ']' -> {
+                    index++
+                    return result
+                }
+                ',' -> index++
+                else -> throw IllegalArgumentException("Expected ',' or ']' at $index")
+            }
+        }
+    }
+
+    private fun parseString(): String {
+        require(index < source.length && source[index] == '"') { "Expected JSON string at $index" }
+        index++
+        val out = StringBuilder()
+        while (index < source.length) {
+            val ch = source[index++]
+            when (ch) {
+                '"' -> return out.toString()
+                '\\' -> {
+                    require(index < source.length) { "Incomplete JSON escape" }
+                    val escaped = source[index++]
+                    when (escaped) {
+                        '"' -> out.append('"')
+                        '\\' -> out.append('\\')
+                        '/' -> out.append('/')
+                        'b' -> out.append('\b')
+                        'f' -> out.append('\u000C')
+                        'n' -> out.append('\n')
+                        'r' -> out.append('\r')
+                        't' -> out.append('\t')
+                        'u' -> {
+                            require(index + 4 <= source.length) { "Incomplete unicode escape" }
+                            val hex = source.substring(index, index + 4)
+                            val code = hex.toIntOrNull(16)
+                                ?: throw IllegalArgumentException("Invalid unicode escape: $hex")
+                            out.append(code.toChar())
+                            index += 4
+                        }
+                        else -> throw IllegalArgumentException("Unsupported JSON escape: \\$escaped")
+                    }
+                }
+                else -> {
+                    require(ch.code >= 0x20) { "Unescaped control character in JSON string" }
+                    out.append(ch)
+                }
+            }
+        }
+        throw IllegalArgumentException("Unterminated JSON string")
+    }
+
+    private fun parseNumber(): Any {
+        val start = index
+        if (source[index] == '-') index++
+        require(index < source.length && source[index].isDigit()) { "Invalid JSON number at $start" }
+        if (source[index] == '0') {
+            index++
+            require(index >= source.length || !source[index].isDigit()) {
+                "Leading zero is not allowed in JSON number at $start"
+            }
+        } else {
+            while (index < source.length && source[index].isDigit()) index++
+        }
+        var floating = false
+        if (index < source.length && source[index] == '.') {
+            floating = true
+            index++
+            require(index < source.length && source[index].isDigit()) {
+                "Expected digit after decimal point in JSON number at $start"
+            }
+            while (index < source.length && source[index].isDigit()) index++
+        }
+        if (index < source.length && (source[index] == 'e' || source[index] == 'E')) {
+            floating = true
+            index++
+            if (index < source.length && (source[index] == '+' || source[index] == '-')) index++
+            require(index < source.length && source[index].isDigit()) {
+                "Expected digit in JSON exponent at $start"
+            }
+            while (index < source.length && source[index].isDigit()) index++
+        }
+        val token = source.substring(start, index)
+        return if (floating) {
+            token.toDouble()
+        } else {
+            val parsed = token.toLongOrNull()
+                ?: throw IllegalArgumentException("JSON integer out of range at $start: $token")
+            if (parsed in Int.MIN_VALUE..Int.MAX_VALUE) parsed.toInt() else parsed
+        }
+    }
+
+    private fun parseKeyword(keyword: String, value: Any?): Any? {
+        require(source.startsWith(keyword, index)) { "Invalid JSON literal at $index" }
+        index += keyword.length
+        return value
+    }
+
+    private fun skipWhitespace() {
+        while (index < source.length && source[index].isWhitespace()) index++
     }
 }

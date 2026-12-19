@@ -10,12 +10,16 @@ import com.spatialworkbench.agentcore.json.JsonValue
 import com.spatialworkbench.agentcore.json.MiniJson
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.net.URLDecoder
+import java.util.Locale
 
 /**
  * Shared redaction engine for tool arguments, previews, agent events, and audit records.
  */
 object SensitiveRedactor {
     const val DEFAULT_MAX_PREVIEW_CHARS: Int = 512
+
+    private val ANSI_ESCAPE = Regex("\\u001B\\[[0-9;]*[A-Za-z]")
 
     private val SENSITIVE_KEYS: Set<String> = setOf(
         "apikey",
@@ -27,6 +31,10 @@ object SensitiveRedactor {
         "secret",
         "password",
         "passwd",
+        "api-key",
+        "access_token",
+        "refresh_token",
+        "auth_token",
         "private_key",
         "privatekey",
         "relaytoken",
@@ -41,14 +49,18 @@ object SensitiveRedactor {
         "approver_session_proof",
         "uisessiontoken",
         "ui_session_token",
-    )
+    ).map { canonicalKey(it) }.toSet()
 
     private val URL_SENSITIVE_QUERY_KEYS: Set<String> = setOf(
         "token",
         "access_token",
+        "refresh_token",
+        "auth_token",
         "auth",
+        "authorization",
         "key",
         "api_key",
+        "api-key",
         "apikey",
         "sig",
         "signature",
@@ -57,9 +69,19 @@ object SensitiveRedactor {
         "passwd",
         "session",
         "sessionid",
-    )
+        "session_id",
+        "cookie",
+        "nonce",
+        "relay_token",
+        "relaytoken",
+        "binding_mac",
+        "bindingmac",
+        "approver_session_proof",
+        "approversessionproof",
+        "ui_session_token",
+        "uisessiontoken",
+    ).map { canonicalKey(it) }.toSet()
 
-    private val ANSI_ESCAPE = Regex("\u001B\\[[0-9;]*[A-Za-z]")
     private val PEM_PRIVATE_KEY = Regex(
         "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
     )
@@ -69,39 +91,72 @@ object SensitiveRedactor {
     private val BEARER_TOKEN = Regex("(?i)Bearer\\s+[A-Za-z0-9._~+/=-]{8,}")
     private val JWT_TOKEN = Regex("eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}")
     private val URL_QUERY_SECRET = Regex(
-        "([?&])(token|access_token|auth|key|api_key|apikey|sig|signature|secret|password|passwd|session|sessionid)=([^&#\\s]*)",
+        "([?&#])(token|access_token|refresh_token|auth_token|authorization|auth|key|api_key|api-key|apikey|sig|signature|secret|password|passwd|session|sessionid|session_id|cookie|nonce|binding_mac|bindingmac|approver_session_proof|approversessionproof|ui_session_token|uisessiontoken|relay_token|relaytoken)=([^&#\\s]*)",
         RegexOption.IGNORE_CASE,
     )
     private val INLINE_SECRET_ASSIGN = Regex(
-        "(?i)(password|passwd|secret|api_key|apikey|access_token|relay_token|relaytoken)\\s*([:=])\\s*\"?([^\\s\"',;}]+)\"?",
+        "(?i)\\b(password|passwd|secret|api_key|api-key|apikey|access_token|refresh_token|auth_token|authorization|auth|token|relay_token|relaytoken|bearer|cookie|nonce|session_id|sessionid|binding_mac|bindingmac|approver_session_proof|approversessionproof|ui_session_token|uisessiontoken)\\b\\s*([:=])\\s*[\"']?([^\\s\"',;&#}]+)[\"']?",
     )
+    private val ABSOLUTE_URL = Regex("https?://[^\\s\"'<>]+", RegexOption.IGNORE_CASE)
 
     fun redactText(raw: String, maxChars: Int = DEFAULT_MAX_PREVIEW_CHARS): String {
-        val scrubbed = redactSecretsInText(stripControlChars(raw))
+        val scrubbed = redactTextValue(raw)
         return truncate(scrubbed, maxChars)
     }
 
     fun redactUrl(rawUrl: String): String {
         val cleaned = stripControlChars(rawUrl)
         val queryIdx = cleaned.indexOf('?')
-        if (queryIdx < 0) return redactSecretsInText(cleaned)
-        val base = cleaned.substring(0, queryIdx)
-        val rest = cleaned.substring(queryIdx + 1)
-        val hashIdx = rest.indexOf('#')
-        val query = if (hashIdx >= 0) rest.substring(0, hashIdx) else rest
-        val fragment = if (hashIdx >= 0) rest.substring(hashIdx) else ""
-        val sanitizedParams = query.split('&').mapNotNull { pair ->
+        val hashIdx = cleaned.indexOf('#')
+        val baseEnd = listOf(queryIdx, hashIdx).filter { it >= 0 }.minOrNull() ?: cleaned.length
+        val base = cleaned.substring(0, baseEnd)
+        val query = if (queryIdx >= 0 && (hashIdx < 0 || queryIdx < hashIdx)) {
+            cleaned.substring(queryIdx + 1, if (hashIdx >= 0) hashIdx else cleaned.length)
+        } else {
+            ""
+        }
+        val fragment = if (hashIdx >= 0) cleaned.substring(hashIdx + 1) else ""
+        val sanitizedQuery = sanitizeQueryParams(query)
+        val sanitizedFragment = sanitizeFragmentParams(fragment)
+        val rebuilt = StringBuilder(base)
+        if (queryIdx >= 0) {
+            rebuilt.append('?').append(sanitizedQuery)
+        }
+        if (hashIdx >= 0) {
+            rebuilt.append('#').append(sanitizedFragment)
+        }
+        return redactSecretsInText(rebuilt.toString())
+    }
+
+    private fun sanitizeQueryParams(raw: String): String {
+        if (raw.isEmpty()) return raw
+        return raw.split('&').mapNotNull { pair ->
             if (pair.isEmpty()) return@mapNotNull null
             val eqIdx = pair.indexOf('=')
-            val key = if (eqIdx >= 0) pair.substring(0, eqIdx) else pair
-            if (key.lowercase() in URL_SENSITIVE_QUERY_KEYS) {
-                "$key=[REDACTED]"
+            val rawKey = if (eqIdx >= 0) pair.substring(0, eqIdx) else pair
+            val decodedKey = runCatching { URLDecoder.decode(rawKey, StandardCharsets.UTF_8.name()) }
+                .getOrDefault(rawKey)
+            val normalizedKey = canonicalKey(decodedKey)
+            if (normalizedKey in URL_SENSITIVE_QUERY_KEYS) {
+                "$rawKey=[REDACTED]"
             } else {
                 pair
             }
+        }.joinToString("&")
+    }
+
+    private fun sanitizeFragmentParams(raw: String): String {
+        if (raw.isEmpty()) return raw
+        // Fragments can be a direct parameter list (#token=...), an in-fragment query
+        // (#/path?token=...), or a mixed route plus parameters. Preserve route text and
+        // redact sensitive parameter values in every segment.
+        val qIdx = raw.indexOf('?')
+        if (qIdx >= 0) {
+            val route = raw.substring(0, qIdx)
+            val query = raw.substring(qIdx + 1)
+            return "$route?${sanitizeQueryParams(query)}"
         }
-        val rebuilt = if (sanitizedParams.isEmpty()) base else "$base?${sanitizedParams.joinToString("&")}"
-        return redactSecretsInText(rebuilt + fragment)
+        return sanitizeQueryParams(raw)
     }
 
     fun redactArgsJson(
@@ -119,9 +174,32 @@ object SensitiveRedactor {
         args: JsonObject,
         maxChars: Int = DEFAULT_MAX_PREVIEW_CHARS,
     ): String {
-        val canonicalTool = AcpToolNameNormalizer.normalize(toolName) ?: toolName.trim().lowercase()
+        val canonicalTool = AcpToolNameNormalizer.normalize(toolName) ?: toolName.trim().lowercase(Locale.ROOT)
         val redacted = redactObject(canonicalTool, args, depth = 0)
         return truncate(stripControlChars(redacted.stringify()), maxChars)
+    }
+
+    /**
+     * Recursively redact a JSON value while preserving JSON types and container structure.
+     * Used for tool results before they enter model history or execution records.
+     */
+    fun redactJsonValue(value: JsonValue): JsonValue = when (value) {
+        JsonNull, is JsonBool, is JsonNumber -> value
+        is JsonString -> JsonString(redactTextValue(value.value))
+        is JsonArray -> JsonArray(value.items.map { redactJsonValue(it) })
+        is JsonObject -> redactObject("", value, depth = 0)
+    }
+
+    /**
+     * Parse and recursively redact a serialized JSON tool result. Returns valid JSON with
+     * secret-bearing fields and inline/URL tokens replaced, preserving arrays and objects.
+     */
+    fun redactJsonString(rawJson: String): String {
+        val parsed = runCatching { MiniJson.parse(rawJson) }.getOrNull()
+        if (parsed == null) {
+            return redactText(rawJson, maxChars = Int.MAX_VALUE)
+        }
+        return redactJsonValue(parsed).stringify()
     }
 
     fun redactObject(
@@ -133,7 +211,7 @@ object SensitiveRedactor {
         val out = LinkedHashMap<String, JsonValue>()
         for ((key, value) in obj.fields) {
             val safeKey = stripControlChars(key)
-            val keyLower = key.lowercase()
+            val keyLower = normalizeKey(key)
             if (keyLower in SENSITIVE_KEYS) {
                 out[safeKey] = JsonString("[REDACTED]")
                 continue
@@ -170,7 +248,7 @@ object SensitiveRedactor {
         val summary = LinkedHashMap<String, JsonValue>()
         for ((k, v) in args.fields) {
             val safeKey = stripControlChars(k)
-            if (k.lowercase() in SENSITIVE_KEYS) {
+            if (normalizeKey(k) in SENSITIVE_KEYS) {
                 summary[safeKey] = JsonString("[REDACTED]")
             } else {
                 val descriptor = when (v) {
@@ -189,15 +267,32 @@ object SensitiveRedactor {
 
     private fun redactValue(canonicalTool: String, value: JsonValue, depth: Int): JsonValue = when (value) {
         JsonNull, is JsonBool, is JsonNumber -> value
-        is JsonString -> JsonString(redactSecretsInText(stripControlChars(value.value)))
+        is JsonString -> JsonString(redactTextValue(value.value))
         is JsonArray -> {
             if (depth > 8) {
                 JsonString("[MAX_DEPTH]")
             } else {
-                JsonArray(value.items.take(32).map { redactValue(canonicalTool, it, depth + 1) })
+                JsonArray(value.items.map { redactValue(canonicalTool, it, depth + 1) })
             }
         }
         is JsonObject -> redactObject(canonicalTool, value, depth)
+    }
+
+    private fun normalizeKey(raw: String): String = canonicalKey(raw)
+
+    /**
+     * Canonical form for secret-bearing key names. Besides trimming/lower-casing, separators
+     * and control/whitespace characters are removed so `binding_mac`, `binding-mac`, and
+     * `binding Mac` cannot bypass redaction.
+     */
+    fun canonicalKey(raw: String): String {
+        val normalized = stripControlChars(raw).trim().lowercase(Locale.ROOT)
+        val out = StringBuilder(normalized.length)
+        for (ch in normalized) {
+            if (ch == '_' || ch == '-' || ch.isWhitespace()) continue
+            out.append(ch)
+        }
+        return out.toString()
     }
 
     fun stripControlChars(raw: String): String {
@@ -214,7 +309,8 @@ object SensitiveRedactor {
     }
 
     private fun redactSecretsInText(input: String): String {
-        var out = PEM_PRIVATE_KEY.replace(input, "[REDACTED_PRIVATE_KEY]")
+        var out = redactInlineParamsInText(input)
+        out = PEM_PRIVATE_KEY.replace(out, "[REDACTED_PRIVATE_KEY]")
         out = SK_TOKEN.replace(out, "[REDACTED_KEY]")
         out = GH_TOKEN.replace(out, "[REDACTED_TOKEN]")
         out = AWS_KEY.replace(out, "[REDACTED_AWS_KEY]")
@@ -223,6 +319,36 @@ object SensitiveRedactor {
         out = URL_QUERY_SECRET.replace(out) { m -> "${m.groupValues[1]}${m.groupValues[2]}=[REDACTED]" }
         out = INLINE_SECRET_ASSIGN.replace(out) { m -> "${m.groupValues[1]}${m.groupValues[2]}[REDACTED]" }
         return out
+    }
+
+    private fun redactInlineParamsInText(input: String): String {
+        // Cover plain text and relative URLs (with or without a leading '?'), plus
+        // fragments, without requiring an absolute scheme such as https://.
+        val direct = Regex(
+            "(^|[\\s?&#/,;])([A-Za-z0-9_%\\-\\[\\]\\.]+)=([^\\s&#\"'<>]+)",
+        ).replace(input) { m ->
+            val key = runCatching { URLDecoder.decode(m.groupValues[2], StandardCharsets.UTF_8.name()) }
+                .getOrDefault(m.groupValues[2])
+            val normalizedKey = canonicalKey(key)
+            if (normalizedKey in URL_SENSITIVE_QUERY_KEYS) {
+                "${m.groupValues[1]}${m.groupValues[2]}=[REDACTED]"
+            } else {
+                m.value
+            }
+        }
+        return Regex(
+            "(?i)(\"(?:[^\"]*(?:token|secret|password|passwd|cookie|nonce|auth|bearer|api[_-]?key|session[_-]?id|binding[_-]?mac|approver[_-]?session[_-]?proof)[^\"]*)\"\\s*:\\s*)\"[^\"]*\"",
+        ).replace(direct) { m -> "${m.groupValues[1]}\"[REDACTED]\"" }
+    }
+
+    private fun redactTextValue(value: String): String {
+        val cleaned = stripControlChars(value)
+        val withUrls = if (cleaned.contains("://")) {
+            ABSOLUTE_URL.replace(cleaned) { m -> redactUrl(m.value) }
+        } else {
+            cleaned
+        }
+        return redactSecretsInText(withUrls)
     }
 
     private fun truncate(text: String, maxChars: Int): String {

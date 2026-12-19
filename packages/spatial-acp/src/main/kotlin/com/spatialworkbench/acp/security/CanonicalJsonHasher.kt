@@ -21,6 +21,10 @@ import javax.crypto.spec.SecretKeySpec
 object CanonicalJsonHasher {
     private val HEX_CHARS = "0123456789abcdef".toCharArray()
     private val secureRandom = SecureRandom()
+    private const val MAX_NUMBER_TOKEN_CHARS = 256
+    private const val MAX_NUMBER_PRECISION = 100
+    private const val MAX_NUMBER_SCALE = 1000
+    private val JSON_NUMBER = Regex("""-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?""")
 
     fun canonicalJson(value: JsonValue): String {
         val sb = StringBuilder()
@@ -72,15 +76,38 @@ object CanonicalJsonHasher {
             JsonNull -> sb.append("null")
             is JsonBool -> sb.append(if (value.value) "true" else "false")
             is JsonNumber -> {
-                val d = value.value
-                if (d.isNaN() || d.isInfinite()) {
-                    sb.append("null")
-                } else if (d == 0.0) {
-                    sb.append('0')
-                } else if (d % 1.0 == 0.0 && d in -9e15..9e15) {
-                    sb.append(d.toLong())
+                // Use the original JSON token when available so integers beyond IEEE-754's
+                // 53-bit exact range (for example 2^53 and 2^53+1) cannot collide.
+                val raw = value.rawText
+                val decimal = if (raw != null) {
+                    require(raw.length <= MAX_NUMBER_TOKEN_CHARS) {
+                        "JSON number token exceeds $MAX_NUMBER_TOKEN_CHARS characters"
+                    }
+                    require(raw.isNotEmpty() && JSON_NUMBER.matches(raw)) {
+                        "Invalid JSON number token '$raw'"
+                    }
+                    try {
+                        BigDecimal(raw)
+                    } catch (err: NumberFormatException) {
+                        throw IllegalArgumentException("Invalid JSON number token '$raw'", err)
+                    }
                 } else {
-                    sb.append(BigDecimal.valueOf(d).stripTrailingZeros().toPlainString())
+                    if (value.value.isNaN() || value.value.isInfinite()) {
+                        throw IllegalArgumentException("Non-finite JSON number cannot be canonicalized")
+                    }
+                    val candidate = try {
+                        BigDecimal.valueOf(value.value)
+                    } catch (err: NumberFormatException) {
+                        throw IllegalArgumentException("Invalid JSON number value '${value.value}'", err)
+                    }
+                    requireSane(candidate, "number")
+                    candidate
+                }
+                if (raw != null) requireSane(decimal, raw)
+                if (decimal.compareTo(BigDecimal.ZERO) == 0) {
+                    sb.append('0')
+                } else {
+                    sb.append(decimal.stripTrailingZeros().toPlainString())
                 }
             }
             is JsonString -> writeCanonicalString(value.value, sb)
@@ -127,5 +154,14 @@ object CanonicalJsonHasher {
             }
         }
         sb.append('"')
+    }
+
+    private fun requireSane(decimal: BigDecimal, label: String) {
+        require(decimal.precision() <= MAX_NUMBER_PRECISION) {
+            "JSON number precision exceeds $MAX_NUMBER_PRECISION digits: $label"
+        }
+        require(kotlin.math.abs(decimal.scale()) <= MAX_NUMBER_SCALE) {
+            "JSON number exponent scale exceeds $MAX_NUMBER_SCALE: $label"
+        }
     }
 }

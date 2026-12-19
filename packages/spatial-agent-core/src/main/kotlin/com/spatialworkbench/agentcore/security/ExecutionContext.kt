@@ -1,6 +1,7 @@
 package com.spatialworkbench.agentcore.security
 
 import java.util.UUID
+import java.util.Locale
 
 /**
  * Authenticated origin category for an ACP or A2A tool invocation.
@@ -203,7 +204,7 @@ object AcpToolNameNormalizer {
     private val ALLOWED_CHARS = Regex("^[a-z0-9._]+$")
 
     fun normalize(raw: String): String? {
-        val trimmed = raw.trim().lowercase()
+        val trimmed = raw.trim().lowercase(Locale.ROOT)
         if (trimmed.isEmpty() || trimmed.length > 96) return null
         if (!ALLOWED_CHARS.matches(trimmed)) return null
         if (trimmed.contains("___") || trimmed.contains("..")) return null

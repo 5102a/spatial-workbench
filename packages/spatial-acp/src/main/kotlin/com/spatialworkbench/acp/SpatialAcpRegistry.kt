@@ -28,6 +28,7 @@ import com.spatialworkbench.agentworkbench.workspace.StreamControlMode
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
 import java.util.ArrayDeque
+import java.util.Locale
 
 /**
  * Self-describing App Control Protocol (ACP) registry exposing Spatial Workbench's runtime
@@ -83,7 +84,17 @@ class SpatialAcpRegistry(
                 jsonObject {
                     put("name", cmd.spec.name)
                     put("effect", cmd.effect.wireIdForProtocol(protocolVersion, cmd.spec.name))
+                    val probe = policyEngine.catalogRisk(ctx, cmd.spec.name)
+                    val dynamic = policyEngine.isDynamicRisk(cmd.spec.name)
                     put("riskTier", cmd.staticRisk.wireId)
+                    put("effectiveRiskForDefaultArgs", probe.effectiveRisk.wireId)
+                    put("riskSemantics", if (dynamic) "dynamic" else "static")
+                    if (dynamic) {
+                        putStringArray(
+                            "riskRange",
+                            policyEngine.riskRange(cmd.spec.name),
+                        )
+                    }
                     put("approvalPolicy", policyEngine.approvalPolicyLabel(ctx, cmd.spec.name))
                     put("requiresApprovalForCaller", policyEngine.requiresApprovalFor(ctx, cmd.spec.name))
                     put("description", cmd.spec.description)
@@ -103,14 +114,21 @@ class SpatialAcpRegistry(
      * Context-bound PiAgent tool projection. Every invocation routes through the single PEP
      * `execute(ctxProvider(), name, args)` and never exposes raw command handlers.
      */
-    fun asPiAgentTools(ctxProvider: () -> ExecutionContext): List<PiAgentTool> =
-        commands.values.map { cmd ->
-            object : PiAgentTool {
-                override val spec: PiToolSpec = cmd.spec
-                override fun execute(args: JsonObject): PiToolOutput =
-                    envelopeToToolOutput(execute(ctxProvider(), cmd.spec.name, args))
+    fun asPiAgentTools(ctxProvider: () -> ExecutionContext): List<PiAgentTool> {
+        // Capture one consistent context snapshot for the visibility projection. Invocation
+        // still resolves the latest trusted context so a taint/session change cannot reuse an
+        // earlier authorization decision.
+        val visibilityCtx = ctxProvider()
+        return commands.values
+            .filter { cmd -> policyEngine.isVisibleTo(visibilityCtx, cmd.spec.name) }
+            .map { cmd ->
+                object : PiAgentTool {
+                    override val spec: PiToolSpec = cmd.spec
+                    override fun execute(args: JsonObject): PiToolOutput =
+                        envelopeToToolOutput(execute(ctxProvider(), cmd.spec.name, args))
+                }
             }
-        }
+    }
 
     /**
      * Context-bound and visibility-filtered PiAgent tool projection for a fixed [ctx].
@@ -150,7 +168,7 @@ class SpatialAcpRegistry(
         val argsHash = CanonicalJsonHasher.canonicalJsonSha256(cleanArgs)
         val preview = SensitiveRedactor.redactArgsPreview(safeTool, cleanArgs)
         val unverified = ExecutionContext.unverifiedRemotePeer()
-        auditLogger.record(
+        val auditRes = auditLogger.record(
             AuditEventInput(
                 traceId = unverified.traceId,
                 taskId = unverified.taskId,
@@ -169,14 +187,15 @@ class SpatialAcpRegistry(
                 outcome = "BLOCKED",
                 errorCode = "CALLER_CONTEXT_MISSING",
             ),
-            failClosed = false,
+            failClosed = true,
         )
+        val finalErr = if (auditRes.isFailure) "AUDIT_WRITE_FAILED" else "CALLER_CONTEXT_MISSING"
         return AcpExecutionEnvelope(
             ok = false,
             tool = safeTool,
             effect = meta?.staticEffect ?: AcpEffectClass.READ,
             summary = "Execution rejected: caller ExecutionContext is required",
-            error = "CALLER_CONTEXT_MISSING",
+            error = finalErr,
             fixHint = "Invoke SpatialAcpRegistry.execute(ctx, toolName, args) with a server-constructed ExecutionContext.",
             status = "denied",
             risk = meta?.staticRisk ?: RiskTier.T3_DESTRUCTIVE_OR_CONTROL,
@@ -209,7 +228,7 @@ class SpatialAcpRegistry(
         val preview = SensitiveRedactor.redactArgsPreview(safeToolLabel, cleanArgs)
 
         if (cmd == null) {
-            auditLogger.record(
+            val auditRes = auditLogger.record(
                 AuditEventInput(
                     traceId = ctx.traceId,
                     taskId = ctx.taskId,
@@ -228,14 +247,14 @@ class SpatialAcpRegistry(
                     outcome = "BLOCKED",
                     errorCode = "UNKNOWN_COMMAND",
                 ),
-                failClosed = false,
+                failClosed = true,
             )
             return AcpExecutionEnvelope(
                 ok = false,
                 tool = safeToolLabel,
                 effect = AcpEffectClass.READ,
                 summary = "Unknown ACP command '$safeToolLabel'",
-                error = "UNKNOWN_COMMAND",
+                error = if (auditRes.isFailure) "AUDIT_WRITE_FAILED" else "UNKNOWN_COMMAND",
                 fixHint = "Call acp.catalog to inspect valid command names.",
                 status = "denied",
                 risk = RiskTier.T3_DESTRUCTIVE_OR_CONTROL,
@@ -249,7 +268,6 @@ class SpatialAcpRegistry(
 
         when (decision) {
             is PolicyDecision.Deny -> {
-                val auditFailClosed = decision.effectiveRisk.level >= RiskTier.T2_EXTERNAL_OR_PERSIST.level
                 val auditRes = auditLogger.record(
                     AuditEventInput(
                         traceId = ctx.traceId,
@@ -270,9 +288,9 @@ class SpatialAcpRegistry(
                         durationMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L),
                         errorCode = decision.reasonCode,
                     ),
-                    failClosed = auditFailClosed,
+                    failClosed = true,
                 )
-                val finalErr = if (auditFailClosed && auditRes.isFailure) "AUDIT_WRITE_FAILED" else decision.reasonCode
+                val finalErr = if (auditRes.isFailure) "AUDIT_WRITE_FAILED" else decision.reasonCode
                 return AcpExecutionEnvelope(
                     ok = false,
                     tool = canonicalName,
@@ -297,12 +315,17 @@ class SpatialAcpRegistry(
                             consumedApprovalId = consumed.request.approvalId
                         }
                         is ApprovalConsumeResult.Rejected -> {
+                            val finalError = if (consumed.reasonCode == "AUDIT_WRITE_FAILED") {
+                                "AUDIT_WRITE_FAILED"
+                            } else {
+                                consumed.reasonCode
+                            }
                             return AcpExecutionEnvelope(
                                 ok = false,
                                 tool = canonicalName,
                                 effect = decision.effectiveEffect,
                                 summary = consumed.message,
-                                error = consumed.reasonCode,
+                                error = finalError,
                                 status = "denied",
                                 approvalId = grantId,
                                 risk = decision.effectiveRisk,
@@ -342,6 +365,16 @@ class SpatialAcpRegistry(
                             risk = decision.effectiveRisk,
                             traceId = ctx.traceId,
                         )
+                        is ApprovalCreateResult.Rejected -> AcpExecutionEnvelope(
+                            ok = false,
+                            tool = canonicalName,
+                            effect = decision.effectiveEffect,
+                            summary = created.message,
+                            error = created.reasonCode,
+                            status = "denied",
+                            risk = decision.effectiveRisk,
+                            traceId = ctx.traceId,
+                        )
                         is ApprovalCreateResult.Ready -> AcpExecutionEnvelope(
                             ok = false,
                             tool = canonicalName,
@@ -360,7 +393,9 @@ class SpatialAcpRegistry(
                 }
             }
             is PolicyDecision.Allow -> {
-                val allowAuditFailClosed = decision.effectiveRisk.level >= RiskTier.T2_EXTERNAL_OR_PERSIST.level
+                val requiresFailClosedAudit =
+                    decision.effectiveRisk.level >= RiskTier.T2_EXTERNAL_OR_PERSIST.level ||
+                        consumedApprovalId != null
                 val auditRes = auditLogger.record(
                     AuditEventInput(
                         traceId = ctx.traceId,
@@ -379,9 +414,9 @@ class SpatialAcpRegistry(
                         argsPreviewRedacted = preview,
                         outcome = "ALLOWED",
                     ),
-                    failClosed = allowAuditFailClosed,
+                    failClosed = requiresFailClosedAudit,
                 )
-                if (allowAuditFailClosed && auditRes.isFailure) {
+                if (requiresFailClosedAudit && auditRes.isFailure) {
                     return AcpExecutionEnvelope(
                         ok = false,
                         tool = canonicalName,
@@ -389,6 +424,7 @@ class SpatialAcpRegistry(
                         summary = "Audit write failed; execution aborted (fail-closed)",
                         error = "AUDIT_WRITE_FAILED",
                         status = "denied",
+                        approvalId = consumedApprovalId,
                         risk = decision.effectiveRisk,
                         traceId = ctx.traceId,
                     )
@@ -407,10 +443,21 @@ class SpatialAcpRegistry(
             )
         }
         val durationMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+        val requiresFailClosedAudit =
+            decision.effectiveRisk.level >= RiskTier.T2_EXTERNAL_OR_PERSIST.level ||
+                consumedApprovalId != null
+        var outcomeAuditOk = true
         if (consumedApprovalId != null) {
-            approvalBroker.markExecutionOutcome(consumedApprovalId, rawEnv.ok)
+            val outcomeRes = approvalBroker.markExecutionOutcome(
+                approvalId = consumedApprovalId,
+                ok = rawEnv.ok,
+                ctx = ctx,
+            )
+            if (outcomeRes.isFailure) {
+                outcomeAuditOk = false
+            }
         }
-        auditLogger.record(
+        val postAuditRes = auditLogger.record(
             AuditEventInput(
                 traceId = ctx.traceId,
                 taskId = ctx.taskId,
@@ -431,8 +478,23 @@ class SpatialAcpRegistry(
                 durationMs = durationMs,
                 errorCode = rawEnv.error,
             ),
-            failClosed = false,
+            failClosed = requiresFailClosedAudit,
         )
+        if (requiresFailClosedAudit &&
+            (postAuditRes.isFailure || !outcomeAuditOk)
+        ) {
+            return rawEnv.copy(
+                ok = false,
+                effect = decision.effectiveEffect,
+                status = "error",
+                error = "AUDIT_WRITE_FAILED",
+                summary = rawEnv.summary +
+                    " (tool outcome audit failed; side effects may already have occurred and execution status cannot be confirmed)",
+                approvalId = consumedApprovalId,
+                risk = decision.effectiveRisk,
+                traceId = ctx.traceId,
+            )
+        }
         return rawEnv.copy(
             effect = decision.effectiveEffect,
             status = if (rawEnv.ok) "executed" else "error",
@@ -442,11 +504,14 @@ class SpatialAcpRegistry(
         )
     }
 
-    private fun envelopeToToolOutput(env: AcpExecutionEnvelope): PiToolOutput = PiToolOutput(
-        contentJson = env.toJson().stringify(),
-        summary = SensitiveRedactor.redactText(env.summary),
-        isError = !env.ok,
-    )
+    private fun envelopeToToolOutput(env: AcpExecutionEnvelope): PiToolOutput {
+        val safeJson = SensitiveRedactor.redactJsonString(env.toJson().stringify())
+        return PiToolOutput(
+            contentJson = safeJson,
+            summary = SensitiveRedactor.redactText(env.summary),
+            isError = !env.ok,
+        )
+    }
 
     private fun recordUndoPoint() {
         val current = host.getState()
@@ -513,7 +578,7 @@ class SpatialAcpRegistry(
             effect = AcpEffectClass.READ,
             description = "List all supported topologies, center decks, wing modules, UI themes, environment packs, window keys, and languages.",
             schema = emptySchema(),
-        ) { _, _ ->
+        ) { ctx, _ ->
             val s = host.getState()
             val caps = jsonObject {
                 putStringArray("topologies", WorkspaceWindowTopology.entries.map { it.name })
@@ -539,7 +604,7 @@ class SpatialAcpRegistry(
             effect = AcpEffectClass.UI_WRITE,
             description = "Undo the most recent layout, theme, wing, or environment change.",
             schema = emptySchema(),
-        ) { _, _ ->
+        ) { ctx, _ ->
             val prev = synchronized(undoLock) { if (undoStack.isEmpty()) null else undoStack.removeLast() }
             if (prev == null) {
                 AcpExecutionEnvelope(
@@ -556,7 +621,11 @@ class SpatialAcpRegistry(
                     tool = "workspace.undo",
                     effect = AcpEffectClass.UI_WRITE,
                     summary = "Reverted workspace to previous state (${restored.activeWindowTopology.name})",
-                    result = stateSnapshotJson(restored, host.getStreamStatus()),
+                    result = stateSnapshotJson(
+                        restored,
+                        host.getStreamStatus(),
+                        redactNetwork = ctx.callerKind == CallerKind.REMOTE_A2A_PEER,
+                    ),
                 )
             }
         }
@@ -778,7 +847,7 @@ class SpatialAcpRegistry(
                 putStringArray("required", listOf("window", "open"))
             },
         ) { _, args ->
-            val key = args.str("window").orEmpty().trim().lowercase()
+            val key = args.str("window").orEmpty().trim().lowercase(Locale.ROOT)
             val open = args.bool("open")
                 ?: return@register invalidArg("window.set_open", AcpEffectClass.UI_WRITE, "Missing boolean 'open'", "Pass open=true or open=false")
             val outcome = host.openOrCloseWindow(key, open)
@@ -846,7 +915,7 @@ class SpatialAcpRegistry(
                 putStringArray("required", listOf("target"))
             },
         ) { _, args ->
-            val target = args.str("target").orEmpty().trim().lowercase()
+            val target = args.str("target").orEmpty().trim().lowercase(Locale.ROOT)
             if (target.isEmpty()) {
                 return@register invalidArg(
                     "environment.switch",
@@ -936,7 +1005,7 @@ class SpatialAcpRegistry(
                 putStringArray("required", listOf("language"))
             },
         ) { _, args ->
-            val raw = args.str("language").orEmpty().trim().lowercase()
+            val raw = args.str("language").orEmpty().trim().lowercase(Locale.ROOT)
             val lang = when (raw) {
                 "zh", "zh-cn", "chinese" -> AppLanguage.ZH_CN
                 "en", "en-us", "english" -> AppLanguage.EN_US
@@ -973,7 +1042,7 @@ class SpatialAcpRegistry(
             },
         ) { _, args ->
             val parsedMode = args.str("controlMode")?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
-                when (raw.lowercase()) {
+                when (raw.lowercase(Locale.ROOT)) {
                     "eye_gaze_pinch", "eye", "gaze" -> StreamControlMode.EYE_GAZE_PINCH
                     "hand_laser_precision", "hand_laser", "laser" -> StreamControlMode.HAND_LASER_PRECISION
                     else -> return@register invalidArg("input.configure", AcpEffectClass.UI_WRITE, "Invalid controlMode '$raw'", "Use eye_gaze_pinch or hand_laser_precision")
@@ -1094,15 +1163,17 @@ class SpatialAcpRegistry(
                 putStringArray("required", listOf("command"))
             },
         ) { ctx, args ->
-            val cmd = args.str("command").orEmpty().trim().lowercase()
+            val cmd = args.str("command").orEmpty().trim().lowercase(Locale.ROOT)
             if (cmd == "status") {
                 val st = host.getStreamStatus()
                 val redactNetwork = ctx.callerKind == CallerKind.REMOTE_A2A_PEER
+                val hostLabel = if (redactNetwork && st.hostName.isNotBlank()) "[REDACTED]" else st.hostName
+                val safeHostLabel = SensitiveRedactor.redactText(hostLabel, 96)
                 return@register AcpExecutionEnvelope(
                     ok = true,
                     tool = "stream.control",
                     effect = AcpEffectClass.READ,
-                    summary = if (st.connected) "PC stream connected (${st.hostName})" else "PC stream disconnected",
+                    summary = if (st.connected) "PC stream connected ($safeHostLabel)" else "PC stream disconnected",
                     result = streamSnapshotJson(st, redactNetwork = redactNetwork),
                 )
             }
@@ -1137,7 +1208,7 @@ class SpatialAcpRegistry(
                 putStringArray("required", listOf("action"))
             },
         ) { _, args ->
-            val action = args.str("action").orEmpty().trim().lowercase()
+            val action = args.str("action").orEmpty().trim().lowercase(Locale.ROOT)
             val outcome = host.sendStreamInput(
                 action = action,
                 x = args.float("x"),
@@ -1730,7 +1801,7 @@ class SpatialAcpRegistry(
     ): JsonObject = jsonObject {
         put("paired", st.paired)
         put("hostId", if (redactNetwork && st.hostId.isNotBlank()) "[REDACTED]" else st.hostId)
-        put("hostName", st.hostName)
+        put("hostName", if (redactNetwork && st.hostName.isNotBlank()) "[REDACTED]" else st.hostName)
         put("directAddr", if (redactNetwork && st.directAddr.isNotBlank()) "[REDACTED]" else st.directAddr)
         put("connected", st.connected)
         put("connecting", st.connecting)

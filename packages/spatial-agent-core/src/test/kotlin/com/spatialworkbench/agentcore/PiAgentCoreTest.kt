@@ -21,11 +21,14 @@ import com.spatialworkbench.agentcore.loop.PiToolOutput
 import com.spatialworkbench.agentcore.loop.SpokenSpeechRewriter
 import com.spatialworkbench.agentcore.security.A2aHitlErrorCodes
 import com.spatialworkbench.agentcore.security.ExecutionContext
+import com.spatialworkbench.agentcore.security.SensitiveRedactor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class PiAgentCoreTest {
     @Test
@@ -161,6 +164,7 @@ class PiAgentCoreTest {
             ),
             aiClient = fakeClient,
             toolProvider = { listOf(mockTool) },
+            acpExecutor = { _, _, args -> mockTool.execute(args) },
         )
 
         val events = ArrayList<PiAgentEvent>()
@@ -359,6 +363,9 @@ class PiAgentCoreTest {
             initialConfig = PiAgentConfig(llmConfig = LlmEndpointConfig(apiKey = "sk-test")),
             aiClient = fakeClient,
             toolProvider = { listOf(firstTool, secondTool) },
+            acpExecutor = { _, name, args ->
+                if (name == "first") firstTool.execute(args) else secondTool.execute(args)
+            },
         )
         val res = runtime.runTurn("run both")
         assertTrue(res is PiAgentEvent.Aborted)
@@ -528,5 +535,228 @@ class PiAgentCoreTest {
         assertTrue(!cleanedTable.contains("|"))
         assertTrue(!cleanedTable.contains("---"))
         assertTrue(cleanedTable.contains("技能"))
+    }
+
+    @Test
+    fun h6ToolResultsAndHistoryRedactNestedSecretsAcrossToolTypes() {
+        val rawToken = "inlineRawTok987654"
+        val rawQuerySecret = "querySecretABC123"
+        val rawFragSecret = "fragSecretXYZ789"
+        val rawCookie = "sid=cookieSecretValue555"
+        val rawAuth = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.signaturePartHere"
+        val step = AtomicInteger(0)
+
+        val fakeClient = object : PiAiClient {
+            override fun complete(
+                config: LlmEndpointConfig,
+                messages: List<PiMessage>,
+                tools: List<PiToolSpec>,
+                abortFlag: AtomicBoolean,
+                onTextDelta: (String) -> Unit,
+            ): PiAiTurnResult = when (step.getAndIncrement()) {
+                0 -> PiAiTurnResult(
+                    text = "",
+                    toolCalls = listOf(
+                        PiToolCall("c1", "workspace.read_file", jsonObject { put("path", "notes/s.md") }),
+                        PiToolCall("c2", "web.fetch", jsonObject { put("url", "https://example.com/?%74oken=$rawQuerySecret#token=$rawFragSecret") }),
+                        PiToolCall("c3", "mcp.call_tool", jsonObject { put("server", "s"); put("tool", "t") }),
+                    ),
+                    finishReason = "tool_calls",
+                )
+                else -> PiAiTurnResult(text = "Done", finishReason = "stop")
+            }
+        }
+        val runtime = PiAgentRuntime(
+            initialConfig = PiAgentConfig(llmConfig = LlmEndpointConfig(apiKey = "sk-test")),
+            aiClient = fakeClient,
+            toolProvider = { emptyList() },
+            acpExecutor = { _, name, _ ->
+                when (name) {
+                    "workspace.read_file" -> PiToolOutput(
+                        contentJson = """{"ok":true,"content":"token=$rawToken\nAuthorization: $rawAuth"}""",
+                        summary = "Read token=$rawToken",
+                    )
+                    "web.fetch" -> PiToolOutput(
+                        contentJson = """{"ok":true,"url":"https://example.com/p?%74oken=$rawQuerySecret#token=$rawFragSecret","headers":{"Cookie":"$rawCookie"}}""",
+                        summary = "Fetched https://example.com/p?%74oken=$rawQuerySecret#token=$rawFragSecret",
+                    )
+                    else -> PiToolOutput(
+                        contentJson = """{"ok":true,"items":[{" token ":"$rawToken","Authorization ":"$rawAuth","nested":[{"auth":"$rawQuerySecret"}]}]}""",
+                        summary = "MCP ok",
+                    )
+                }
+            },
+        )
+        val res = runtime.runTurn("read secrets")
+        assertTrue(res is PiAgentEvent.Completed)
+        val toolResults = runtime.snapshotHistory().filterIsInstance<PiMessage.ToolResult>()
+        assertEquals(3, toolResults.size)
+        for (tr in toolResults) {
+            // Content remains valid JSON with no raw secret leakage.
+            MiniJson.parseObject(tr.content)
+            assertFalse(tr.content.contains(rawToken))
+            assertFalse(tr.content.contains(rawQuerySecret))
+            assertFalse(tr.content.contains(rawFragSecret))
+            assertFalse(tr.content.contains("cookieSecretValue555"))
+            assertFalse(tr.content.contains("eyJhbGciOiJIUzI1NiJ9"))
+        }
+        for (rec in (res as PiAgentEvent.Completed).toolExecutions) {
+            assertFalse(rec.summary.contains(rawToken))
+            assertFalse(rec.summary.contains(rawQuerySecret))
+            assertFalse(rec.summary.contains(rawFragSecret))
+        }
+    }
+
+    @Test
+    fun h7NaturalLanguageAndDirectAcpRequireExecutorWithZeroRawFallback() {
+        val rawSideEffects = AtomicInteger(0)
+        val rawTool = object : PiAgentTool {
+            override val spec = PiToolSpec(
+                name = "workspace.delete_file",
+                description = "Delete",
+                parametersSchema = jsonObject { put("type", "object") },
+            )
+            override fun execute(args: JsonObject): PiToolOutput {
+                rawSideEffects.incrementAndGet()
+                return PiToolOutput("""{"ok":true}""", "Deleted!")
+            }
+        }
+        val fakeClient = object : PiAiClient {
+            var once = false
+            override fun complete(
+                config: LlmEndpointConfig,
+                messages: List<PiMessage>,
+                tools: List<PiToolSpec>,
+                abortFlag: AtomicBoolean,
+                onTextDelta: (String) -> Unit,
+            ): PiAiTurnResult {
+                if (once) return PiAiTurnResult(text = "done", finishReason = "stop")
+                once = true
+                return PiAiTurnResult(
+                    text = "",
+                    toolCalls = listOf(PiToolCall("c1", "workspace.delete_file", jsonObject { put("path", "notes/a.md") })),
+                    finishReason = "tool_calls",
+                )
+            }
+        }
+        val runtimeNoPep = PiAgentRuntime(
+            initialConfig = PiAgentConfig(llmConfig = LlmEndpointConfig(apiKey = "sk-test")),
+            aiClient = fakeClient,
+            toolProvider = { listOf(rawTool) },
+            acpExecutor = null,
+        )
+        val nlRes = runtimeNoPep.runTurn("delete it")
+        assertTrue(nlRes is PiAgentEvent.Completed)
+        val toolResult = runtimeNoPep.snapshotHistory().filterIsInstance<PiMessage.ToolResult>().single()
+        assertTrue(toolResult.isError)
+        assertTrue(toolResult.content.contains("PEP_REQUIRED"))
+        assertEquals(0, rawSideEffects.get())
+
+        val directResp = MiniJson.parseObject(
+            runtimeNoPep.handleA2aJsonRpc(
+                ExecutionContext.localAgent(),
+                """{"jsonrpc":"2.0","id":"d1","method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"data","data":{"acpCall":{"tool":"workspace.delete_file","args":{"path":"notes/a.md"}}}}]}}}""",
+            ),
+        )
+        assertEquals(A2aHitlErrorCodes.APPROVAL_BYPASS_REJECTED, directResp.obj("error")?.int("code"))
+        assertEquals(0, rawSideEffects.get())
+    }
+
+    @Test
+    fun h8TaskOwnershipChecksPeerAndAgentAndBlocksTaskIdOverwrite() {
+        val runtime = PiAgentRuntime(
+            initialConfig = PiAgentConfig(llmConfig = LlmEndpointConfig(apiKey = "")),
+            toolProvider = { emptyList() },
+            acpExecutor = { _, _, _ -> PiToolOutput("""{"ok":true}""", "ok") },
+        )
+        val peerAgentA = ExecutionContext.remotePeer(peerId = "peer-1", callerAgentId = "agent-a", tainted = false)
+        val peerAgentB = ExecutionContext.remotePeer(peerId = "peer-1", callerAgentId = "agent-b", tainted = false)
+        val localUi = ExecutionContext.localUserUi()
+        val unverified = ExecutionContext.unverifiedRemotePeer()
+        val rpcSend = """{"jsonrpc":"2.0","id":"s1","method":"message/send","params":{"message":{"role":"user","taskId":"shared_tid","parts":[{"kind":"data","data":{"acpCall":{"tool":"workspace.get_state","args":{}}}}]}}}"""
+
+        val created = MiniJson.parseObject(runtime.handleA2aJsonRpc(peerAgentA, rpcSend))
+        assertEquals("completed", created.obj("result")?.obj("status")?.str("state"))
+
+        // Same peer, same agent -> allowed.
+        val getSame = MiniJson.parseObject(
+            runtime.handleA2aJsonRpc(peerAgentA, """{"jsonrpc":"2.0","id":"g1","method":"tasks/get","params":{"id":"shared_tid"}}"""),
+        )
+        assertEquals("shared_tid", getSame.obj("result")?.str("id"))
+
+        // Same peer, DIFFERENT agent -> denied for get, cancel, and overwrite!
+        val getDiffAgent = MiniJson.parseObject(
+            runtime.handleA2aJsonRpc(peerAgentB, """{"jsonrpc":"2.0","id":"g2","method":"tasks/get","params":{"id":"shared_tid"}}"""),
+        )
+        assertEquals(A2aHitlErrorCodes.FORBIDDEN, getDiffAgent.obj("error")?.int("code"))
+
+        val cancelDiffAgent = MiniJson.parseObject(
+            runtime.handleA2aJsonRpc(peerAgentB, """{"jsonrpc":"2.0","id":"c2","method":"tasks/cancel","params":{"id":"shared_tid"}}"""),
+        )
+        assertEquals(A2aHitlErrorCodes.FORBIDDEN, cancelDiffAgent.obj("error")?.int("code"))
+
+        val overwriteDiffAgent = MiniJson.parseObject(runtime.handleA2aJsonRpc(peerAgentB, rpcSend))
+        assertEquals(A2aHitlErrorCodes.FORBIDDEN, overwriteDiffAgent.obj("error")?.int("code"))
+
+        // Unverified peer -> denied.
+        val getUnverified = MiniJson.parseObject(
+            runtime.handleA2aJsonRpc(unverified, """{"jsonrpc":"2.0","id":"g3","method":"tasks/get","params":{"id":"shared_tid"}}"""),
+        )
+        assertEquals(A2aHitlErrorCodes.FORBIDDEN, getUnverified.obj("error")?.int("code"))
+
+        // LOCAL_USER_UI -> allowed to inspect, still cannot silently overwrite owner via message/send.
+        val getLocalUi = MiniJson.parseObject(
+            runtime.handleA2aJsonRpc(localUi, """{"jsonrpc":"2.0","id":"g4","method":"tasks/get","params":{"id":"shared_tid"}}"""),
+        )
+        assertEquals("shared_tid", getLocalUi.obj("result")?.str("id"))
+        val overwriteLocalUi = MiniJson.parseObject(runtime.handleA2aJsonRpc(localUi, rpcSend))
+        assertEquals(A2aHitlErrorCodes.FORBIDDEN, overwriteLocalUi.obj("error")?.int("code"))
+    }
+
+    @Test
+    fun m3SensitiveRedactorHandlesWhitespaceKeysEncodedUrlFragmentAndInlineSecrets() {
+        val redactedObj = SensitiveRedactor.redactJsonString(
+            """{" token ":"s1","Authorization ":"Bearer abcd1234efgh5678","items":[{"api_key":"k1","url":"https://example.com/?%74oken=q1#token=f1"}]}""",
+        )
+        val parsed = MiniJson.parseObject(redactedObj)
+        assertEquals("[REDACTED]", parsed.str(" token "))
+        assertEquals("[REDACTED]", parsed.str("Authorization "))
+        assertFalse(redactedObj.contains("s1"))
+        assertFalse(redactedObj.contains("abcd1234efgh5678"))
+        assertFalse(redactedObj.contains("k1"))
+        assertFalse(redactedObj.contains("q1"))
+        assertFalse(redactedObj.contains("f1"))
+
+        val inlineText = SensitiveRedactor.redactText("debug token=myTok999 auth=myAuth888 api_key=myKey777 %74oken=encTok666 {\"token\":\"jsonTok555\"}")
+        assertFalse(inlineText.contains("myTok999"))
+        assertFalse(inlineText.contains("myAuth888"))
+        assertFalse(inlineText.contains("myKey777"))
+        assertFalse(inlineText.contains("encTok666"))
+        assertFalse(inlineText.contains("jsonTok555"))
+    }
+
+    @Test
+    fun m5SanitizeApprovalWireDataRecursesIntoArraysAndNormalizesKeys() {
+        val runtime = PiAgentRuntime(
+            initialConfig = PiAgentConfig(llmConfig = LlmEndpointConfig(apiKey = "")),
+            toolProvider = { emptyList() },
+            acpExecutor = { _, _, _ ->
+                PiToolOutput(
+                    contentJson = """{"status":"awaiting_approval","approvalRequired":{"approvalId":"appr_1","items":[{" Nonce ":"secretNonce","BINDING_MAC":"secretMac","ui-session-token":"secretUi","approverSessionProof":"secretProof","label":"safe"}]}}""",
+                    summary = "Approval required",
+                )
+            },
+        )
+        val resp = runtime.handleA2aJsonRpc(
+            ExecutionContext.localAgent(),
+            """{"jsonrpc":"2.0","id":"w1","method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"data","data":{"acpCall":{"tool":"workspace.delete_file","args":{"path":"notes/a.md"}}}}]}}}""",
+        )
+        assertFalse(resp.contains("secretNonce"))
+        assertFalse(resp.contains("secretMac"))
+        assertFalse(resp.contains("secretUi"))
+        assertFalse(resp.contains("secretProof"))
+        assertTrue(resp.contains("safe"))
+        val parsed = MiniJson.parseObject(resp)
+        assertEquals("input-required", parsed.obj("result")?.obj("status")?.str("state"))
     }
 }

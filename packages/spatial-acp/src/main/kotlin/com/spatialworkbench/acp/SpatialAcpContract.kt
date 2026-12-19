@@ -33,6 +33,11 @@ enum class AcpEffectClass(val wireId: String) {
         }
         return wireId
     }
+
+    companion object {
+        fun fromWireId(value: String): AcpEffectClass? =
+            entries.firstOrNull { it.wireId == value }
+    }
 }
 
 /**
@@ -43,6 +48,12 @@ enum class RiskTier(val level: Int, val wireId: String) {
     T1_REVERSIBLE_UI(1, "medium"),
     T2_EXTERNAL_OR_PERSIST(2, "high"),
     T3_DESTRUCTIVE_OR_CONTROL(3, "critical"),
+    ;
+
+    companion object {
+        fun fromWireId(value: String): RiskTier? =
+            entries.firstOrNull { it.wireId == value }
+    }
 }
 
 /**
@@ -84,6 +95,14 @@ enum class ApprovalChannel {
 
 /**
  * Server-issued approval request bound to exact caller identity, tool, and canonical args hash.
+ *
+ * JVM-layer boundary (M10): `ApprovalBroker` and the local host UI can only validate an
+ * in-process `uiSessionToken` and the caller-supplied `ApprovalChannel` declaration. They
+ * cannot prove that a physical button/gamepad was actually operated. `approverSessionProof`,
+ * `ApprovalChannel`, and `nonce` must be minted by the app/host P1 integration from the real
+ * physical-input path; the JVM library is not an attestation authority. Never expose
+ * `nonce`, `bindingMac`/`binding_mac`, `uiSessionToken`/`ui_session_token`, or
+ * `approverSessionProof`/`approver_session_proof` over A2A, ACP, MCP, or WebView wire JSON.
  */
 data class ApprovalRequest(
     val approvalId: String,
@@ -114,6 +133,7 @@ data class ApprovalRequest(
     val expiresAtUnixMs: Long,
     val state: ApprovalState = ApprovalState.PENDING,
     val bindingMac: String,
+    val hopCount: Int = 0,
 ) {
     /**
      * Safe wire projection for A2A `input-required` responses and untrusted observers.
@@ -137,6 +157,7 @@ data class ApprovalRequest(
         put("title", title)
         put("summary", summary)
         put("tainted", tainted)
+        put("hopCount", hopCount)
         putStringArray("allowedDecisions", allowedDecisions)
         put("createdAtUnixMs", createdAtUnixMs)
         put("expiresAtUnixMs", expiresAtUnixMs)

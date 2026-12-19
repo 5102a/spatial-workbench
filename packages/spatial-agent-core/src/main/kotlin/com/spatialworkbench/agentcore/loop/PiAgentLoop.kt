@@ -17,6 +17,7 @@ import com.spatialworkbench.agentcore.security.CallerKind
 import com.spatialworkbench.agentcore.security.ExecutionContext
 import com.spatialworkbench.agentcore.security.SensitiveRedactor
 import java.util.UUID
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
@@ -265,25 +266,47 @@ class PiAgentRuntime(
                 if (!isAuthorizedForTask(ctx, existing)) {
                     return jsonRpcError(reqId, A2aHitlErrorCodes.FORBIDDEN, "Access denied for task '$tid'")
                 }
+                // Cancel linked HITL requests first. If the security audit sink is unavailable,
+                // cancelForTask throws and we must keep the task active instead of fabricating success.
+                try {
+                    onTaskCanceled?.invoke(tid)
+                } catch (err: Throwable) {
+                    val safeErr = SensitiveRedactor.redactText(
+                        err.message ?: "AUDIT_WRITE_FAILED",
+                        256,
+                    )
+                    return jsonRpcError(
+                        reqId,
+                        A2aHitlErrorCodes.AUDIT_SINK_UNAVAILABLE,
+                        safeErr.ifBlank { "AUDIT_WRITE_FAILED" },
+                        jsonObject {
+                            put("status", "error")
+                            put("error", "AUDIT_WRITE_FAILED")
+                            put("taskId", tid)
+                        },
+                    )
+                }
                 // Only abort this specific A2A task (never kill an active local voice run or sibling A2A task).
                 activeA2aAbortFlags[tid]?.let { taskAbort ->
                     taskAbort.set(true)
                     aiClient.abortRequest(taskAbort)
                 }
-                onTaskCanceled?.invoke(tid)
                 val canceled = buildA2aTaskObject(
                     taskId = tid,
                     contextId = existing.taskObj.str("contextId").orEmpty(),
                     state = "canceled",
                     agentText = "Task canceled by caller",
                 )
-                storeTask(
+                val storedCancel = storeTask(
                     taskId = tid,
                     ownerPeerId = existing.ownerPeerId,
                     ownerAgentId = existing.ownerAgentId,
                     ownerUnverified = existing.ownerUnverified,
                     taskObj = canceled,
                 )
+                if (!storedCancel) {
+                    return jsonRpcError(reqId, A2aHitlErrorCodes.FORBIDDEN, "Task '$tid' owner changed")
+                }
                 jsonRpcOk(reqId, canceled)
             }
             "message/send", "message/stream" -> {
@@ -322,13 +345,16 @@ class PiAgentRuntime(
                             A2aHitlErrorCodes.APPROVAL_BYPASS_REJECTED,
                             "ACP_EXECUTOR_NOT_CONFIGURED",
                         )
-                    storeTask(
+                    val storedWorking = storeTask(
                         taskId = taskId,
                         ownerPeerId = taskCtx.callerPeerId,
                         ownerAgentId = taskCtx.callerAgentId,
                         ownerUnverified = taskCtx.isUnverifiedPeer,
                         taskObj = buildA2aTaskObject(taskId, contextId, "working", "Executing ACP $canonicalTool..."),
                     )
+                    if (!storedWorking) {
+                        return jsonRpcError(reqId, A2aHitlErrorCodes.FORBIDDEN, "Task ID '$taskId' belongs to another caller")
+                    }
                     val output = runCatching { executor(taskCtx, canonicalTool, toolArgs) }.getOrElse { err ->
                         val safeErr = SensitiveRedactor.redactText(err.message ?: err.javaClass.simpleName, 256)
                         PiToolOutput(
@@ -341,10 +367,11 @@ class PiAgentRuntime(
                             isError = true,
                         )
                     }
-                    val parsedData = runCatching { MiniJson.parse(output.contentJson) }.getOrNull()
+                    val safeOutputContent = SensitiveRedactor.redactJsonString(output.contentJson)
+                    val parsedData = runCatching { MiniJson.parse(safeOutputContent) }.getOrNull()
                     val parsedObj = parsedData as? JsonObject
                     val statusField = parsedObj?.str("status").orEmpty()
-                    val safeData = parsedObj?.let { sanitizeApprovalWireData(it) } ?: parsedData
+                    val safeData = parsedData?.let { sanitizeApprovalWireValue(it) }
 
                     if (statusField == "awaiting_approval") {
                         val awaitingTask = buildA2aTaskObject(
@@ -354,7 +381,16 @@ class PiAgentRuntime(
                             agentText = SensitiveRedactor.redactText(output.summary),
                             dataJson = safeData,
                         )
-                        storeTask(taskId, taskCtx.callerPeerId, taskCtx.callerAgentId, taskCtx.isUnverifiedPeer, awaitingTask)
+                        val storedAwaiting = storeTask(
+                            taskId,
+                            taskCtx.callerPeerId,
+                            taskCtx.callerAgentId,
+                            taskCtx.isUnverifiedPeer,
+                            awaitingTask,
+                        )
+                        if (!storedAwaiting) {
+                            return jsonRpcError(reqId, A2aHitlErrorCodes.FORBIDDEN, "Task ID '$taskId' belongs to another caller")
+                        }
                         return jsonRpcOk(reqId, awaitingTask)
                     }
 
@@ -366,7 +402,16 @@ class PiAgentRuntime(
                         agentText = SensitiveRedactor.redactText(output.summary),
                         dataJson = safeData,
                     )
-                    storeTask(taskId, taskCtx.callerPeerId, taskCtx.callerAgentId, taskCtx.isUnverifiedPeer, taskObj)
+                    val storedFinal = storeTask(
+                        taskId,
+                        taskCtx.callerPeerId,
+                        taskCtx.callerAgentId,
+                        taskCtx.isUnverifiedPeer,
+                        taskObj,
+                    )
+                    if (!storedFinal) {
+                        return jsonRpcError(reqId, A2aHitlErrorCodes.FORBIDDEN, "Task ID '$taskId' belongs to another caller")
+                    }
                     if (output.isError) {
                         val errCode = parsedObj?.str("error")
                         val rpcCode = A2aHitlErrorCodes.forPolicyOrApprovalError(errCode)
@@ -391,13 +436,16 @@ class PiAgentRuntime(
                     return jsonRpcError(reqId, -32602, "No text or acpCall part in message")
                 }
 
-                storeTask(
+                val storedNatural = storeTask(
                     taskId = taskId,
                     ownerPeerId = taskCtx.callerPeerId,
                     ownerAgentId = taskCtx.callerAgentId,
                     ownerUnverified = taskCtx.isUnverifiedPeer,
                     taskObj = buildA2aTaskObject(taskId, contextId, "working", "Processing remote A2A task..."),
                 )
+                if (!storedNatural) {
+                    return jsonRpcError(reqId, A2aHitlErrorCodes.FORBIDDEN, "Task ID '$taskId' belongs to another caller")
+                }
                 val taskAbortFlag = AtomicBoolean(false)
                 activeA2aAbortFlags[taskId] = taskAbortFlag
                 val pendingApprovalsOut = ArrayList<JsonObject>()
@@ -440,7 +488,16 @@ class PiAgentRuntime(
                     agentText = SensitiveRedactor.redactText(reply, 2_000),
                     dataJson = dataJson,
                 )
-                storeTask(taskId, taskCtx.callerPeerId, taskCtx.callerAgentId, taskCtx.isUnverifiedPeer, taskObj)
+                val storedNaturalFinal = storeTask(
+                    taskId,
+                    taskCtx.callerPeerId,
+                    taskCtx.callerAgentId,
+                    taskCtx.isUnverifiedPeer,
+                    taskObj,
+                )
+                if (!storedNaturalFinal) {
+                    return jsonRpcError(reqId, A2aHitlErrorCodes.FORBIDDEN, "Task ID '$taskId' belongs to another caller")
+                }
                 jsonRpcOk(reqId, taskObj)
             }
             else -> jsonRpcError(reqId, -32601, "Unsupported A2A method '$method'")
@@ -461,11 +518,10 @@ class PiAgentRuntime(
             if (useHistoryLock) synchronized(historyLock) { block(targetHistory) } else block(targetHistory)
 
         val allTools = when {
+            acpExecutor == null -> emptyList()
             visibleToolsProvider != null -> visibleToolsProvider.invoke(initialCtx)
-            initialCtx.callerKind == CallerKind.REMOTE_A2A_PEER && acpExecutor == null -> emptyList()
             else -> toolProvider()
         }
-        val toolMap = allTools.associateBy { it.spec.name }
         val toolSpecs = allTools.map { it.spec }
         val executions = ArrayList<PiToolExecutionRecord>()
         var lastText = ""
@@ -568,33 +624,26 @@ class PiAgentRuntime(
                             summary = call.parseError,
                             isError = true,
                         )
-                    } else if (acpExecutor != null) {
-                        val exec = acpExecutor
-                        runCatching { exec.invoke(currentCtx, canonicalCallName, call.arguments) }.getOrElse { err ->
-                            val safeErr = SensitiveRedactor.redactText(err.message ?: err.javaClass.simpleName, 256)
-                            PiToolOutput(
-                                contentJson = jsonObject {
-                                    put("ok", false)
-                                    put("error", safeErr)
-                                }.stringify(),
-                                summary = "Tool failed: $safeErr",
-                                isError = true,
-                            )
-                        }
                     } else {
-                        val tool = toolMap[call.name]
-                        if (tool == null) {
+                        val exec = acpExecutor
+                        if (exec == null) {
                             PiToolOutput(
                                 contentJson = jsonObject {
                                     put("ok", false)
-                                    put("error", "Unknown tool '${call.name}'")
+                                    put("error", "PEP_REQUIRED")
+                                    put("reason", "CALLER_CONTEXT_MISSING")
                                 }.stringify(),
-                                summary = "Unknown tool: ${call.name}",
+                                summary = "PEP_REQUIRED: caller context-bound ACP executor is unavailable",
                                 isError = true,
                             )
                         } else {
-                            runCatching { tool.execute(call.arguments) }.getOrElse { err ->
-                                val safeErr = SensitiveRedactor.redactText(err.message ?: err.javaClass.simpleName, 256)
+                            runCatching {
+                                exec.invoke(currentCtx, canonicalCallName, call.arguments)
+                            }.getOrElse { err ->
+                                val safeErr = SensitiveRedactor.redactText(
+                                    err.message ?: err.javaClass.simpleName,
+                                    256,
+                                )
                                 PiToolOutput(
                                     contentJson = jsonObject {
                                         put("ok", false)
@@ -609,7 +658,8 @@ class PiAgentRuntime(
                     if (!output.isError && canonicalCallName in taintSourceTools) {
                         sessionTainted = true
                     }
-                    val parsedOut = runCatching { MiniJson.parseObject(output.contentJson) }.getOrNull()
+                    val safeContentJson = SensitiveRedactor.redactJsonString(output.contentJson)
+                    val parsedOut = runCatching { MiniJson.parseObject(safeContentJson) }.getOrNull()
                     if (parsedOut?.str("status") == "awaiting_approval") {
                         parsedOut.obj("approvalRequired")?.let { onApprovalRequired(it) }
                     }
@@ -628,7 +678,7 @@ class PiAgentRuntime(
                             PiMessage.ToolResult(
                                 toolCallId = call.id,
                                 toolName = call.name,
-                                content = output.contentJson,
+                                content = safeContentJson,
                                 isError = output.isError,
                             ),
                         )
@@ -654,7 +704,7 @@ class PiAgentRuntime(
             onEvent(completed)
             return completed
         } catch (err: Throwable) {
-            val msg = err.message ?: err.javaClass.simpleName
+            val msg = SensitiveRedactor.redactText(err.message ?: err.javaClass.simpleName, 512)
             val ev = PiAgentEvent.Error(msg)
             onEvent(ev)
             return ev
@@ -703,20 +753,30 @@ class PiAgentRuntime(
     private fun isAuthorizedForTask(ctx: ExecutionContext, record: RecordedA2aTask): Boolean {
         if (ctx.callerKind == CallerKind.LOCAL_USER_UI) return true
         if (ctx.isUnverifiedPeer || record.ownerUnverified) return false
-        return ctx.callerPeerId.isNotBlank() && ctx.callerPeerId == record.ownerPeerId
+        val peer = normalizeOwnerId(ctx.callerPeerId)
+        val agent = normalizeOwnerId(ctx.callerAgentId)
+        val ownerPeer = normalizeOwnerId(record.ownerPeerId)
+        val ownerAgent = normalizeOwnerId(record.ownerAgentId)
+        return peer.isNotEmpty() && agent.isNotEmpty() && ownerPeer.isNotEmpty() &&
+            ownerAgent.isNotEmpty() && peer == ownerPeer && agent == ownerAgent
     }
 
     private fun sanitizeApprovalWireData(obj: JsonObject): JsonObject {
-        val forbidden = setOf("nonce", "bindingmac", "binding_mac", "approversessionproof", "approver_session_proof", "uisessiontoken", "ui_session_token")
-        val cleaned = LinkedHashMap<String, JsonValue>()
-        for ((k, v) in obj.fields) {
-            if (k.lowercase() in forbidden) continue
-            cleaned[k] = when (v) {
-                is JsonObject -> sanitizeApprovalWireData(v)
-                else -> v
+        return sanitizeApprovalWireValue(obj) as JsonObject
+    }
+
+    private fun sanitizeApprovalWireValue(value: JsonValue): JsonValue = when (value) {
+        is JsonObject -> {
+            val cleaned = LinkedHashMap<String, JsonValue>()
+            for ((k, v) in value.fields) {
+                val normalized = SensitiveRedactor.canonicalKey(k)
+                if (normalized in APPROVAL_WIRE_FORBIDDEN_KEYS) continue
+                cleaned[k] = sanitizeApprovalWireValue(v)
             }
+            JsonObject(cleaned)
         }
-        return JsonObject(cleaned)
+        is JsonArray -> JsonArray(value.items.map { sanitizeApprovalWireValue(it) })
+        else -> value
     }
 
     private fun storeTask(
@@ -725,18 +785,29 @@ class PiAgentRuntime(
         ownerAgentId: String,
         ownerUnverified: Boolean,
         taskObj: JsonObject,
-    ) {
+    ): Boolean {
+        val normalizedPeer = normalizeOwnerId(ownerPeerId)
+        val normalizedAgent = normalizeOwnerId(ownerAgentId)
         synchronized(tasksLock) {
+            val existing = recordedTasks[taskId]
+            if (existing != null &&
+                (existing.ownerUnverified != ownerUnverified ||
+                    normalizeOwnerId(existing.ownerPeerId) != normalizedPeer ||
+                    normalizeOwnerId(existing.ownerAgentId) != normalizedAgent)
+            ) {
+                return false
+            }
             if (!recordedTasks.containsKey(taskId) && recordedTasks.size >= 64) {
                 val oldest = recordedTasks.keys.firstOrNull()
                 if (oldest != null) recordedTasks.remove(oldest)
             }
             recordedTasks[taskId] = RecordedA2aTask(
-                ownerPeerId = ownerPeerId,
-                ownerAgentId = ownerAgentId,
+                ownerPeerId = normalizedPeer,
+                ownerAgentId = normalizedAgent,
                 ownerUnverified = ownerUnverified,
                 taskObj = taskObj,
             )
+            return true
         }
     }
 
@@ -757,10 +828,12 @@ class PiAgentRuntime(
                 val parts = ArrayList<JsonValue>()
                 parts += jsonObject {
                     put("kind", "text")
-                    put("text", agentText)
+                    put("text", SensitiveRedactor.redactText(agentText, 2_000))
                 }
                 if (dataJson != null) {
-                    val safeData = if (dataJson is JsonObject) sanitizeApprovalWireData(dataJson) else dataJson
+                    val safeData = SensitiveRedactor.redactJsonValue(
+                        sanitizeApprovalWireValue(dataJson),
+                    )
                     parts += jsonObject {
                         put("kind", "data")
                         put("data", safeData)
@@ -774,7 +847,7 @@ class PiAgentRuntime(
     private fun jsonRpcOk(id: JsonValue, result: JsonValue): String = jsonObject {
         put("jsonrpc", "2.0")
         put("id", id)
-        put("result", result)
+        put("result", SensitiveRedactor.redactJsonValue(result))
     }.stringify()
 
     private fun jsonRpcError(
@@ -787,10 +860,13 @@ class PiAgentRuntime(
         put("id", id)
         putObject("error") {
             put("code", code)
-            put("message", message)
-            if (data != null) put("data", data)
+            put("message", SensitiveRedactor.redactText(message, 512))
+            if (data != null) put("data", SensitiveRedactor.redactJsonValue(data))
         }
     }.stringify()
+
+    private fun normalizeOwnerId(raw: String): String =
+        raw.trim().lowercase(Locale.ROOT)
 
     companion object {
         val DEFAULT_TAINT_SOURCE_TOOLS: Set<String> = setOf(
@@ -801,5 +877,12 @@ class PiAgentRuntime(
             "a2a.send_task",
             "workspace.read_file",
         )
+
+        private val APPROVAL_WIRE_FORBIDDEN_KEYS: Set<String> = setOf(
+            "nonce",
+            "bindingmac",
+            "approversessionproof",
+            "uisessiontoken",
+        ).map { SensitiveRedactor.canonicalKey(it) }.toSet()
     }
 }

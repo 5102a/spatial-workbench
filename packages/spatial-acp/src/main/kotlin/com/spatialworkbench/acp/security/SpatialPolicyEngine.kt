@@ -5,6 +5,7 @@ import com.spatialworkbench.acp.CallerKind
 import com.spatialworkbench.acp.ExecutionContext
 import com.spatialworkbench.acp.RiskTier
 import com.spatialworkbench.agentcore.json.JsonObject
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -66,7 +67,7 @@ class SpatialPolicyEngine(
             ?: return AcpEffectClass.READ to RiskTier.T3_DESTRUCTIVE_OR_CONTROL
         return when (canonicalTool) {
             "stream.control" -> {
-                val sub = args.str("command").orEmpty().trim().lowercase()
+                val sub = args.str("command").orEmpty().trim().lowercase(Locale.ROOT)
                 if (sub == "status") {
                     AcpEffectClass.READ to RiskTier.T0_READ_LOCAL
                 } else {
@@ -82,7 +83,7 @@ class SpatialPolicyEngine(
                 }
             }
             "environment.switch" -> {
-                val target = args.str("target").orEmpty().trim().lowercase()
+                val target = args.str("target").orEmpty().trim().lowercase(Locale.ROOT)
                 if (target == "pico_system_env_picker" || target == "system_picker") {
                     AcpEffectClass.UI_WRITE to RiskTier.T2_EXTERNAL_OR_PERSIST
                 } else {
@@ -106,7 +107,7 @@ class SpatialPolicyEngine(
                 }
             }
             "stream.send_input" -> {
-                val action = args.str("action").orEmpty().trim().lowercase()
+                val action = args.str("action").orEmpty().trim().lowercase(Locale.ROOT)
                 if (action == "click" || action == "right_click") {
                     AcpEffectClass.DESTRUCTIVE to RiskTier.T2_EXTERNAL_OR_PERSIST
                 } else {
@@ -160,7 +161,15 @@ class SpatialPolicyEngine(
             canonicalTool == "workspace.read_file"
         ) {
             val rawPath = args.str("path").orEmpty()
-            if (rawPath.isNotBlank() && !isSafeRelativePath(rawPath)) {
+            if (rawPath.isBlank()) {
+                return PolicyDecision.Deny(
+                    effect,
+                    risk,
+                    "MISSING_PATH",
+                    "Workspace file operation requires a non-empty relative path",
+                )
+            }
+            if (!isSafeRelativePath(rawPath)) {
                 return PolicyDecision.Deny(
                     effect,
                     risk,
@@ -183,7 +192,7 @@ class SpatialPolicyEngine(
 
         // 3. Global remote control kill-switch (default false / fail-closed).
         val isStreamReadOnly = canonicalTool == "stream.control" &&
-            args.str("command").orEmpty().trim().lowercase() == "status"
+            args.str("command").orEmpty().trim().lowercase(Locale.ROOT) == "status"
         val isA2aCancel = canonicalTool == "a2a.get_or_cancel_task" && (args.bool("cancel") ?: false)
         val requiresRcToggle = (meta.requiresRemoteControlFlag && !isStreamReadOnly && canonicalTool != "a2a.get_or_cancel_task") ||
             isA2aCancel
@@ -216,13 +225,40 @@ class SpatialPolicyEngine(
                 }
             }
             CallerKind.SUBAGENT -> canonicalTool in SUBAGENT_ALLOWLIST
-            CallerKind.LOCAL_VOICE_REFLEX -> meta.staticRisk.level <= RiskTier.T1_REVERSIBLE_UI.level
+            CallerKind.LOCAL_VOICE_REFLEX -> {
+                // Voice reflex may only originate HITL requests for the allowlisted T2/T3 tools;
+                // it can never approve them. stream.send_input is always hidden and denied.
+                if (canonicalTool == "stream.send_input") {
+                    false
+                } else {
+                    val (_, risk) = computeEffectiveClassification(
+                        canonicalTool,
+                        catalogBaselineArgs(canonicalTool),
+                    )
+                    risk.level <= RiskTier.T1_REVERSIBLE_UI.level || canonicalTool in VOICE_REFLEX_HITL_TOOLS
+                }
+            }
             CallerKind.LOCAL_USER_UI, CallerKind.LOCAL_AGENT -> true
         }
     }
 
+    /**
+     * Metadata for catalogs. Dynamic commands are evaluated at their least-privileged baseline
+     * parameter (or denied when a required subcommand is absent); catalog callers must surface
+     * [isDynamicRisk] and [riskRange] so a static row is not read as covering elevated inputs.
+     */
+    fun catalogRisk(ctx: ExecutionContext, canonicalTool: String) =
+        evaluate(ctx, canonicalTool, catalogBaselineArgs(canonicalTool), consumeBudget = false)
+
+    fun riskRange(canonicalTool: String): List<String> =
+        DYNAMIC_RISK_RANGE[canonicalTool] ?: listOf(
+            COMMAND_POLICIES[canonicalTool]?.staticRisk?.wireId ?: RiskTier.T3_DESTRUCTIVE_OR_CONTROL.wireId,
+        )
+
+    fun isDynamicRisk(canonicalTool: String): Boolean = canonicalTool in DYNAMIC_RISK_TOOLS
+
     fun approvalPolicyLabel(ctx: ExecutionContext, canonicalTool: String): String {
-        val probe = evaluate(ctx, canonicalTool, JsonObject(), consumeBudget = false)
+        val probe = evaluate(ctx, canonicalTool, catalogBaselineArgs(canonicalTool), consumeBudget = false)
         return when (probe) {
             is PolicyDecision.Allow -> "auto"
             is PolicyDecision.RequireApproval -> "hitl"
@@ -231,7 +267,7 @@ class SpatialPolicyEngine(
     }
 
     fun requiresApprovalFor(ctx: ExecutionContext, canonicalTool: String): Boolean =
-        evaluate(ctx, canonicalTool, JsonObject(), consumeBudget = false) is PolicyDecision.RequireApproval
+        evaluate(ctx, canonicalTool, catalogBaselineArgs(canonicalTool), consumeBudget = false) is PolicyDecision.RequireApproval
 
     fun resetTaskBudget(taskId: String) {
         taskCallCounters.remove(taskId)
@@ -313,18 +349,28 @@ class SpatialPolicyEngine(
         risk: RiskTier,
         args: JsonObject,
     ): PolicyDecision {
+        // Voice reflex is a low-latency local path. It may directly run safe reads and
+        // reversible T1 UI actions, but never stream input (which could type/shortcut).
+        if (canonicalTool == "stream.send_input") {
+            return PolicyDecision.Deny(
+                effect,
+                risk,
+                "VOICE_REFLEX_STREAM_INPUT_FORBIDDEN",
+                "Voice reflex cannot directly trigger stream.send_input",
+            )
+        }
         if (risk == RiskTier.T0_READ_LOCAL) {
             return PolicyDecision.Allow(effect, risk, "LOCAL_READ_ALLOW")
         }
-        if (risk == RiskTier.T1_REVERSIBLE_UI && canonicalTool != "stream.send_input") {
+        if (risk == RiskTier.T1_REVERSIBLE_UI) {
             return PolicyDecision.Allow(effect, risk, "LOCAL_T1_ALLOW")
         }
-        if (canonicalTool == "environment.switch" || canonicalTool == "input.configure") {
+        if (canonicalTool in VOICE_REFLEX_HITL_TOOLS) {
             return requireApproval(
                 canonicalTool = canonicalTool,
                 effect = effect,
                 risk = risk,
-                reasonCode = "SYSTEM_DIALOG_REQUIRES_HITL",
+                reasonCode = "VOICE_REFLEX_HITL_REQUIRED",
                 args = args,
                 callerLabel = "voice-reflex",
             )
@@ -475,6 +521,59 @@ class SpatialPolicyEngine(
             "agent.spawn_subagent",
         )
 
+        val VOICE_REFLEX_HITL_TOOLS: Set<String> = setOf(
+            "stream.control",
+            "a2a.send_task",
+            "a2a.get_or_cancel_task",
+            "mcp.call_tool",
+            "workspace.write_file",
+            "workspace.delete_file",
+            "environment.switch",
+            "input.configure",
+        )
+
+        val DYNAMIC_RISK_TOOLS: Set<String> = setOf(
+            "stream.control",
+            "a2a.get_or_cancel_task",
+            "environment.switch",
+            "input.configure",
+            "workspace.write_file",
+            "stream.send_input",
+        )
+
+        val DYNAMIC_RISK_RANGE: Map<String, List<String>> = mapOf(
+            "stream.control" to listOf(RiskTier.T0_READ_LOCAL.wireId, RiskTier.T2_EXTERNAL_OR_PERSIST.wireId),
+            "a2a.get_or_cancel_task" to listOf(RiskTier.T0_READ_LOCAL.wireId, RiskTier.T2_EXTERNAL_OR_PERSIST.wireId),
+            "environment.switch" to listOf(RiskTier.T1_REVERSIBLE_UI.wireId, RiskTier.T2_EXTERNAL_OR_PERSIST.wireId),
+            "input.configure" to listOf(RiskTier.T1_REVERSIBLE_UI.wireId, RiskTier.T2_EXTERNAL_OR_PERSIST.wireId),
+            "workspace.write_file" to listOf(RiskTier.T2_EXTERNAL_OR_PERSIST.wireId, RiskTier.T3_DESTRUCTIVE_OR_CONTROL.wireId),
+            "stream.send_input" to listOf(RiskTier.T2_EXTERNAL_OR_PERSIST.wireId, RiskTier.T3_DESTRUCTIVE_OR_CONTROL.wireId),
+        )
+
+        /**
+         * Least-privileged parameter probe used by catalog metadata. This is the same input
+         * seen by `computeEffectiveClassification`; missing required subcommands are left
+         * missing so the evaluator cannot silently claim T0.
+         */
+        fun catalogBaselineArgs(canonicalTool: String): JsonObject = when (canonicalTool) {
+            "stream.control" -> JsonObject(mapOf("command" to com.spatialworkbench.agentcore.json.JsonString("status")))
+            "a2a.get_or_cancel_task" -> JsonObject(mapOf("cancel" to com.spatialworkbench.agentcore.json.JsonBool(false)))
+            "environment.switch" -> JsonObject(
+                mapOf("target" to com.spatialworkbench.agentcore.json.JsonString("shared_space")),
+            )
+            "input.configure" -> JsonObject(
+                mapOf("openSystemDialog" to com.spatialworkbench.agentcore.json.JsonBool(false)),
+            )
+            "workspace.write_file" -> JsonObject(
+                mapOf("path" to com.spatialworkbench.agentcore.json.JsonString("notes/probe.md")),
+            )
+            "stream.send_input" -> JsonObject(
+                mapOf("action" to com.spatialworkbench.agentcore.json.JsonString("click")),
+            )
+            "mcp.call_tool" -> JsonObject()
+            else -> JsonObject()
+        }
+
         val TAINT_SOURCE_TOOLS: Set<String> = setOf(
             "web.search",
             "web.fetch",
@@ -520,7 +619,7 @@ class SpatialPolicyEngine(
 
         fun stripSpoofedControlFields(args: JsonObject): JsonObject {
             if (args.fields.isEmpty()) return args
-            val filtered = args.fields.filterKeys { it.lowercase() !in SPOOFED_CONTROL_KEYS }
+            val filtered = args.fields.filterKeys { it.trim().lowercase(Locale.ROOT) !in SPOOFED_CONTROL_KEYS }
             return if (filtered.size == args.fields.size) args else JsonObject(filtered)
         }
 
@@ -537,14 +636,14 @@ class SpatialPolicyEngine(
             if (trimmed.isEmpty() || trimmed.contains('\u0000')) return false
             if (trimmed.startsWith('/') || trimmed.startsWith('\\')) return false
             if (Regex("^[A-Za-z]:").containsMatchIn(trimmed)) return false
-            val lower = trimmed.lowercase()
+            val lower = trimmed.lowercase(Locale.ROOT)
             if (lower.contains("%2e%2e") || lower.contains("%2f") || lower.contains("%5c")) return false
             val parts = trimmed.replace('\\', '/').split('/')
             return parts.none { it == ".." }
         }
 
         fun isSensitiveWritePath(raw: String): Boolean {
-            val norm = normalizeRelativePath(raw).lowercase()
+            val norm = normalizeRelativePath(raw).lowercase(Locale.ROOT)
             return norm == "skills" ||
                 norm.startsWith("skills/") ||
                 norm == "config" ||

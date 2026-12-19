@@ -2,6 +2,7 @@ name: Documentation
 
 on:
   pull_request:
+    branches: [main]
     types: [opened, synchronize, reopened, edited, ready_for_review]
 
 permissions:
@@ -19,6 +20,8 @@ jobs:
         run: python3 tools/check_docs.py
       - name: Test valid and invalid documentation
         run: python3 -B tools/test_check_docs.py
+      - name: Test the CI workflow gate offline
+        run: python3 -B tools/test_check_ci_workflows.py
 
       - name: Test PR reviewer offline
         run: |

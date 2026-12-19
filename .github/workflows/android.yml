@@ -34,6 +34,9 @@ jobs:
       - name: Run contract matrix tests
         run: python3 -B tools/test_check_contract_matrix.py
 
+      - name: Run CI workflow gate tests
+        run: python3 -B tools/test_check_ci_workflows.py
+
       - name: Check contract matrix
         id: contracts
         run: |

@@ -18,6 +18,7 @@ import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
 import com.spatialworkbench.agentworkbench.workspace.StreamControlMode
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
+import com.spatialworkbench.agentworkbench.streaming.AetherTargetValidator
 import java.util.ArrayDeque
 
 /**
@@ -733,7 +734,7 @@ class SpatialAcpRegistry(
         register(
             name = "stream.control",
             effect = AcpEffectClass.REMOTE_CONTROL,
-            description = "Inspect or control the AetherDesk PC desktop stream: command ('status', 'connect', 'disconnect', 'set_quality'), optional qualityPreset ('coding_sharp', 'smooth', 'bandwidth_saver').",
+            description = "Inspect or control the AetherDesk PC desktop stream: command ('status', 'connect', 'disconnect', 'set_quality'), optional qualityPreset ('smooth', 'sharp', 'bandwidth_saver'; legacy aliases are normalized).",
             schema = jsonObject {
                 put("type", "object")
                 putObject("properties") {
@@ -743,7 +744,7 @@ class SpatialAcpRegistry(
                     }
                     putObject("qualityPreset") {
                         put("type", "string")
-                        putStringArray("enum", listOf("coding_sharp", "smooth", "bandwidth_saver"))
+                        putStringArray("enum", listOf("smooth", "sharp", "bandwidth_saver"))
                     }
                 }
                 putStringArray("required", listOf("command"))
@@ -760,7 +761,7 @@ class SpatialAcpRegistry(
                     result = streamSnapshotJson(st),
                 )
             }
-            val outcome = host.controlStream(cmd, args.str("qualityPreset"))
+            val outcome = host.controlStream(cmd, args.str("qualityPreset")?.let(AetherTargetValidator::normalizeQualityPreset))
             AcpExecutionEnvelope(
                 ok = outcome.ok,
                 tool = "stream.control",
@@ -1386,6 +1387,6 @@ class SpatialAcpRegistry(
         put("connecting", st.connecting)
         put("fps", st.fps)
         put("rttMs", st.rttMs)
-        put("qualityPreset", st.qualityPreset)
+        put("qualityPreset", AetherTargetValidator.normalizeQualityPreset(st.qualityPreset))
     }
 }

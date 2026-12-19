@@ -134,12 +134,12 @@ jobs:
             echo "AD must publish this fixed coordinate to a controlled Maven repository or provide a pinned artifact source with SHA-256 verification and repository configuration."
             exit 1
           fi
-          if ! compgen -G "$sdk_dir/*.pom" > /dev/null; then
-            echo "::error::Missing POM for com.aetherdesk:aether-client-sdk:0.8.4 in $sdk_dir."
+          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.pom" ]]; then
+            echo "::error::Missing POM aether-client-sdk-0.8.4.pom for com.aetherdesk:aether-client-sdk:0.8.4 in $sdk_dir."
             exit 1
           fi
-          if ! compgen -G "$sdk_dir/*.aar" > /dev/null && ! compgen -G "$sdk_dir/*.jar" > /dev/null; then
-            echo "::error::Missing AAR or JAR for com.aetherdesk:aether-client-sdk:0.8.4 in $sdk_dir."
+          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.aar" && ! -f "$sdk_dir/aether-client-sdk-0.8.4.jar" ]]; then
+            echo "::error::Missing AAR/JAR aether-client-sdk-0.8.4.aar or .jar for com.aetherdesk:aether-client-sdk:0.8.4 in $sdk_dir."
             exit 1
           fi
           echo "Found pinned Aether SDK artifacts in $sdk_dir."

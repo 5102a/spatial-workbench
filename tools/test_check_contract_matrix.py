@@ -113,7 +113,7 @@ def a2a_source(methods=A2A_METHODS, baseline=A2A_BASELINE, direct_acp=True):
         )
     baseline_line = (
         f'const val A2A_BASELINE = "{baseline}"\n'
-        "private val advertisedBaseline = A2A_BASELINE\n\n"
+        "val advertisedBaseline = A2A_BASELINE\n\n"
         if baseline is not None
         else ""
     )
@@ -182,10 +182,10 @@ def agent_hub_source(
     constants = []
     if alpn is not None:
         constants.append(f'    const val TUNNEL_ALPN = "{alpn}"')
-        constants.append("    private val advertisedAlpn = TUNNEL_ALPN")
+        constants.append("    val advertisedAlpn = TUNNEL_ALPN")
     if gateway is not None:
         constants.append(f'    const val GATEWAY_ADDRESS = "{gateway}"')
-        constants.append("    private val advertisedGateway = GATEWAY_ADDRESS")
+        constants.append("    val advertisedGateway = GATEWAY_ADDRESS")
     constants_text = "\n".join(constants)
 
     if bridge and bridge_style == "real":
@@ -298,6 +298,11 @@ import com.aetherdesk.sdk.AetherConnectTarget
 import com.aetherdesk.sdk.AetherConnectionState
 import com.aetherdesk.sdk.AetherMouseButton
 
+interface SpatialUiBridge {{
+    fun dispatchAction(action: WorkspaceAction)
+    fun openOrCloseWindow(windowKey: String, open: Boolean): AcpActionOutcome
+}}
+
 object SpatialAgentCoordinator {{
 {constants_text}
     private val hub = AetherAgentHubClient(core)
@@ -409,6 +414,14 @@ jobs:
           sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.8.4"
           if [[ ! -d "$sdk_dir" ]]; then
             echo "::error::com.aetherdesk:aether-client-sdk:0.8.4 is not available in mavenLocal."
+            exit 1
+          fi
+          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.pom" ]]; then
+            echo "::error::Missing POM aether-client-sdk-0.8.4.pom."
+            exit 1
+          fi
+          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.aar" && ! -f "$sdk_dir/aether-client-sdk-0.8.4.jar" ]]; then
+            echo "::error::Missing AAR/JAR aether-client-sdk-0.8.4.aar or .jar."
             exit 1
           fi
       - name: Run Gradle unit tests, lint and assembleDebug
@@ -913,6 +926,14 @@ class SpatialAgentCoordinator {}
                 '          if [[ ! -d "$sdk_dir" ]]; then\n'
                 '            echo "::error::com.aetherdesk:aether-client-sdk:0.8.4 is not available in mavenLocal."\n'
                 "            exit 1\n"
+                "          fi\n"
+                '          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.pom" ]]; then\n'
+                '            echo "::error::Missing POM aether-client-sdk-0.8.4.pom."\n'
+                "            exit 1\n"
+                "          fi\n"
+                '          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.aar" && ! -f "$sdk_dir/aether-client-sdk-0.8.4.jar" ]]; then\n'
+                '            echo "::error::Missing AAR/JAR aether-client-sdk-0.8.4.aar or .jar."\n'
+                "            exit 1\n"
                 "          fi\n",
                 "",
                 1,
@@ -941,6 +962,14 @@ class SpatialAgentCoordinator {}
             '          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.8.4"\n'
             '          if [[ ! -d "$sdk_dir" ]]; then\n'
             '            echo "::error::com.aetherdesk:aether-client-sdk:0.8.4 is not available in mavenLocal."\n'
+            "            exit 1\n"
+            "          fi\n"
+            '          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.pom" ]]; then\n'
+            '            echo "::error::Missing POM aether-client-sdk-0.8.4.pom."\n'
+            "            exit 1\n"
+            "          fi\n"
+            '          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.aar" && ! -f "$sdk_dir/aether-client-sdk-0.8.4.jar" ]]; then\n'
+            '            echo "::error::Missing AAR/JAR aether-client-sdk-0.8.4.aar or .jar."\n'
             "            exit 1\n"
             "          fi\n"
         )
@@ -1100,7 +1129,7 @@ class SpatialAgentCoordinator {}
             + "\nclass PiAgentConfig {\n"
             "    companion object {\n"
             f'        const val A2A_BASELINE: kotlin.String = "{A2A_BASELINE}"\n'
-            "        private val advertisedBaseline = A2A_BASELINE\n"
+            "        val advertisedBaseline = A2A_BASELINE\n"
             "    }\n"
             "}\n",
         )
@@ -1112,8 +1141,8 @@ class SpatialAgentCoordinator {}
                 "object SpatialAgentCoordinator {\n"
                 f'    private const val TUNNEL_ALPN: kotlin.String = "{TUNNEL_ALPN}"\n'
                 f'    private const val GATEWAY_ADDRESS = "{GATEWAY_ADDRESS}"\n'
-                "    private val advertisedAlpn = TUNNEL_ALPN\n"
-                "    private val advertisedGateway = GATEWAY_ADDRESS\n",
+                "    val advertisedAlpn = TUNNEL_ALPN\n"
+                "    val advertisedGateway = GATEWAY_ADDRESS\n",
                 1,
             ),
         )
@@ -1161,6 +1190,10 @@ class SpatialAgentCoordinator {}
             "parenthesised_false": "if ((false)) {",
             "literal_comparison": "if (1 == 2) {",
             "string_comparison": 'if ("a" != "a") {',
+            "bool_equality": "if (true == false) {",
+            "bool_equality_reversed": "if (false == true) {",
+            "bool_inequality": "if (true != true) {",
+            "negated_bool_equality": "if (!(true == true)) {",
         }
         for name, condition in conditions.items():
             with self.subTest(case=name):
@@ -1189,17 +1222,24 @@ class SpatialAgentCoordinator {}
                 self.assertFalse(report.ok, name)
 
     def test_constant_true_conditions_keep_bridge_evidence(self):
-        self.write(
-            "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/"
-            "platform/SpatialAgentCoordinator.kt",
-            agent_hub_source(bridge_style="dead").replace(
-                "if (false) {", "if (true && true) {"
-            ),
-        )
-        report = build_report(self.root)
-        self.assertEqual(
-            self.status(report, "contract.agentHub.acpBridge")["status"], "ok"
-        )
+        for condition in (
+            "if (true && true) {",
+            "if (true == true) {",
+            "if (false != true) {",
+            "if (!(false == true)) {",
+        ):
+            with self.subTest(condition=condition):
+                self.write(
+                    "apps/agent-workbench/app/src/main/java/com/spatialworkbench/"
+                    "agentworkbench/platform/SpatialAgentCoordinator.kt",
+                    agent_hub_source(bridge_style="dead").replace(
+                        "if (false) {", condition
+                    ),
+                )
+                report = build_report(self.root)
+                self.assertEqual(
+                    self.status(report, "contract.agentHub.acpBridge")["status"], "ok"
+                )
 
     def test_unused_non_private_constants_are_rejected(self):
         self.write(
@@ -1305,6 +1345,14 @@ class SpatialAgentCoordinator {}
             '            echo "::error::com.aetherdesk:aether-client-sdk:0.8.4 is not available in mavenLocal."\n'
             "            exit 1\n"
             "          fi\n"
+            '          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.pom" ]]; then\n'
+            '            echo "::error::Missing POM aether-client-sdk-0.8.4.pom."\n'
+            "            exit 1\n"
+            "          fi\n"
+            '          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.aar" && ! -f "$sdk_dir/aether-client-sdk-0.8.4.jar" ]]; then\n'
+            '            echo "::error::Missing AAR/JAR aether-client-sdk-0.8.4.aar or .jar."\n'
+            "            exit 1\n"
+            "          fi\n"
         )
         variants = (
             (
@@ -1380,6 +1428,206 @@ class SpatialAgentCoordinator {}
         self.assertEqual(
             self.status(report, "contract.android.workflow")["status"], "ok"
         )
+
+    def test_multihop_private_decoy_references_are_rejected(self):
+        self.write(
+            "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
+            "agentcore/loop/PiAgentLoop.kt",
+            a2a_source(baseline=None)
+            + f'\nprivate const val A2A_BASELINE = "{A2A_BASELINE}"\n'
+            + "\nprivate fun decoyBaselineA(): String = decoyBaselineB()\n"
+            + "\nprivate fun decoyBaselineB(): String = A2A_BASELINE\n",
+        )
+        hub = agent_hub_source(alpn=None, gateway=None).replace(
+            "object SpatialAgentCoordinator {\n",
+            "object SpatialAgentCoordinator {\n"
+            f'    private const val TUNNEL_ALPN = "{TUNNEL_ALPN}"\n'
+            f'    private const val GATEWAY_ADDRESS = "{GATEWAY_ADDRESS}"\n'
+            "    private fun decoyAlpnA(): String = decoyAlpnB()\n"
+            "    private fun decoyAlpnB(): String = TUNNEL_ALPN + GATEWAY_ADDRESS\n",
+            1,
+        )
+        self.assertIn("interface SpatialUiBridge {", hub)
+        self.assertIn(
+            "fun openOrCloseWindow(windowKey: String, open: Boolean): AcpActionOutcome",
+            hub,
+        )
+        self.write(
+            "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/"
+            "platform/SpatialAgentCoordinator.kt",
+            hub,
+        )
+        report = build_report(self.root)
+        self.assertFalse(report.ok)
+        for item_id, symbol in (
+            ("contract.a2a.baselineVersion", "A2A_BASELINE"),
+            ("contract.tunnel.alpn", "TUNNEL_ALPN"),
+            ("contract.gateway.loopback", "GATEWAY_ADDRESS"),
+        ):
+            with self.subTest(item=item_id):
+                item = self.status(report, item_id)
+                self.assertEqual(item["status"], "missing")
+                self.assertIn(symbol, item["detail"])
+
+    def test_unused_private_property_references_do_not_satisfy_constants(self):
+        self.write(
+            "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
+            "agentcore/loop/PiAgentLoop.kt",
+            a2a_source(baseline=None)
+            + f'\nprivate const val A2A_BASELINE = "{A2A_BASELINE}"\n'
+            + "\nprivate val advertisedBaseline = A2A_BASELINE\n",
+        )
+        hub = agent_hub_source(alpn=None, gateway=None).replace(
+            "object SpatialAgentCoordinator {\n",
+            "object SpatialAgentCoordinator {\n"
+            f'    private const val TUNNEL_ALPN = "{TUNNEL_ALPN}"\n'
+            f'    private const val GATEWAY_ADDRESS = "{GATEWAY_ADDRESS}"\n'
+            "    private val advertisedAlpn = TUNNEL_ALPN\n"
+            "    private val advertisedGateway = GATEWAY_ADDRESS\n",
+            1,
+        )
+        self.write(
+            "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/"
+            "platform/SpatialAgentCoordinator.kt",
+            hub,
+        )
+        report = build_report(self.root)
+        self.assertFalse(report.ok)
+        for item_id, symbol in (
+            ("contract.a2a.baselineVersion", "A2A_BASELINE"),
+            ("contract.tunnel.alpn", "TUNNEL_ALPN"),
+            ("contract.gateway.loopback", "GATEWAY_ADDRESS"),
+        ):
+            with self.subTest(item=item_id):
+                item = self.status(report, item_id)
+                self.assertEqual(item["status"], "missing")
+                self.assertIn(symbol, item["detail"])
+
+    def test_defaults_run_shell_override_is_rejected(self):
+        cases = (
+            (
+                "workflow_sh",
+                workflow_source().replace(
+                    "permissions:\n  contents: read\n",
+                    "permissions:\n  contents: read\n"
+                    "defaults:\n  run:\n    shell: sh\n",
+                    1,
+                ),
+            ),
+            (
+                "workflow_pwsh",
+                workflow_source().replace(
+                    "permissions:\n  contents: read\n",
+                    "permissions:\n  contents: read\n"
+                    "defaults:\n  run:\n    shell: pwsh\n",
+                    1,
+                ),
+            ),
+            (
+                "job_sh",
+                workflow_source().replace(
+                    "  android:\n    name: Android unit tests, lint and debug APK\n"
+                    "    runs-on: ubuntu-24.04\n",
+                    "  android:\n    name: Android unit tests, lint and debug APK\n"
+                    "    runs-on: ubuntu-24.04\n"
+                    "    defaults:\n      run:\n        shell: sh\n",
+                    1,
+                ),
+            ),
+            (
+                "job_pwsh",
+                workflow_source().replace(
+                    "  android:\n    name: Android unit tests, lint and debug APK\n"
+                    "    runs-on: ubuntu-24.04\n",
+                    "  android:\n    name: Android unit tests, lint and debug APK\n"
+                    "    runs-on: ubuntu-24.04\n"
+                    "    defaults:\n      run:\n        shell: pwsh\n",
+                    1,
+                ),
+            ),
+        )
+        for name, text in cases:
+            with self.subTest(case=name):
+                self.assertNotEqual(text, workflow_source(), name)
+                self.write(".github/workflows/android.yml", text)
+                report = build_report(self.root)
+                item = self.status(report, "contract.android.workflow")
+                self.assertEqual(item["status"], "drift", name)
+                self.assertTrue(
+                    any(
+                        "defaults.run.shell must keep errexit" in problem
+                        for problem in item["problems"]
+                    ),
+                    item["problems"],
+                )
+                self.assertFalse(report.ok, name)
+
+    def test_predefined_bash_defaults_shell_is_accepted(self):
+        text = workflow_source().replace(
+            "permissions:\n  contents: read\n",
+            "permissions:\n  contents: read\n"
+            "defaults:\n  run:\n    shell: bash\n",
+            1,
+        ).replace(
+            "  android:\n    name: Android unit tests, lint and debug APK\n"
+            "    runs-on: ubuntu-24.04\n",
+            "  android:\n    name: Android unit tests, lint and debug APK\n"
+            "    runs-on: ubuntu-24.04\n"
+            "    defaults:\n      run:\n        shell: bash\n",
+            1,
+        )
+        self.assertNotEqual(text, workflow_source())
+        self.write(".github/workflows/android.yml", text)
+        report = build_report(self.root)
+        self.assertEqual(
+            self.status(report, "contract.android.workflow")["status"], "ok"
+        )
+
+    def test_preflight_must_check_exact_pinned_artifact_files(self):
+        pom_line = '          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.pom" ]]; then\n'
+        archive_line = (
+            '          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.aar"'
+            ' && ! -f "$sdk_dir/aether-client-sdk-0.8.4.jar" ]]; then\n'
+        )
+        cases = (
+            (
+                "wildcard_pom",
+                pom_line,
+                '          if ! compgen -G "$sdk_dir/*.pom" > /dev/null; then\n',
+                "aether-client-sdk-0.8.4.pom",
+            ),
+            (
+                "wildcard_archives",
+                archive_line,
+                '          if ! compgen -G "$sdk_dir/*.aar" > /dev/null'
+                ' && ! compgen -G "$sdk_dir/*.jar" > /dev/null; then\n',
+                "aether-client-sdk-0.8.4.aar",
+            ),
+            (
+                "exact_name_only_in_echo",
+                pom_line,
+                '          echo "expected $sdk_dir/aether-client-sdk-0.8.4.pom"\n'
+                '          if ! compgen -G "$sdk_dir/*.pom" > /dev/null; then\n',
+                "aether-client-sdk-0.8.4.pom",
+            ),
+        )
+        for name, old, new, expected in cases:
+            with self.subTest(case=name):
+                text = workflow_source().replace(old, new, 1)
+                self.assertNotEqual(text, workflow_source(), name)
+                self.write(".github/workflows/android.yml", text)
+                report = build_report(self.root)
+                item = self.status(report, "contract.android.workflow")
+                self.assertEqual(item["status"], "drift", name)
+                self.assertTrue(
+                    any(
+                        "must check exact pinned artifact files" in problem
+                        and expected in problem
+                        for problem in item["problems"]
+                    ),
+                    item["problems"],
+                )
+                self.assertFalse(report.ok, name)
 
     def test_missing_files_and_android_workflow_are_reported(self):
         (self.root / "apps/agent-workbench/gradlew").unlink()

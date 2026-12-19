@@ -407,6 +407,7 @@ def _expression_end(tokens, start):
     depth = 0
     end = start
     body_line = tokens[start].line
+    continuation = {".", "?", ":", "+", "-", "*", "/", "%", "&&", "||", "=", "->"}
     for index in range(start, len(tokens)):
         token = tokens[index]
         if token.value in "([{":
@@ -415,19 +416,57 @@ def _expression_end(tokens, start):
             if depth == 0:
                 return end
             depth -= 1
-        elif (
-            depth == 0
-            and index > start
-            and token.line > body_line
-            and token.value not in {".", "?.", ":"}
-        ):
-            return index - 1
+        elif depth == 0 and index > start and token.line > body_line:
+            previous = tokens[index - 1].value
+            if (
+                token.value not in continuation
+                and previous not in continuation
+                and previous != ","
+            ):
+                return index - 1
+            body_line = token.line
         end = index
     return end
 
 
+_DECLARATION_BOUNDARIES = {
+    "@",
+    "abstract",
+    "annotation",
+    "class",
+    "companion",
+    "const",
+    "constructor",
+    "data",
+    "enum",
+    "fun",
+    "import",
+    "init",
+    "interface",
+    "internal",
+    "object",
+    "open",
+    "override",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "sealed",
+    "suspend",
+    "val",
+    "var",
+    "}",
+    ";",
+}
+
+
 def _function_ranges(tokens):
-    """Return the declaration span of every `fun` declaration in ``tokens``."""
+    """Return the declaration span of every `fun` declaration with a body in ``tokens``.
+
+    A declaration without a body (for example an interface or abstract method)
+    ends at the next declaration boundary or enclosing brace, so it never yields
+    a range that swallows the declarations that follow it.
+    """
     functions = []
     for index in range(len(tokens) - 1):
         if tokens[index].kind != "symbol" or tokens[index].value != "fun":
@@ -448,6 +487,9 @@ def _function_ranges(tokens):
             close = _matching_delimiter(tokens, scan)
             scan = close + 1 if close is not None else len(tokens)
         while scan < len(tokens) and tokens[scan].value not in {"{", "="}:
+            if tokens[scan].value in _DECLARATION_BOUNDARIES:
+                scan = len(tokens)
+                break
             scan += 1
         if scan >= len(tokens):
             continue
@@ -469,27 +511,74 @@ def _function_ranges(tokens):
     return functions
 
 
-def _dead_function_spans(tokens):
-    """Return declaration spans of private functions that nothing in the file can reach.
+def _property_end(tokens, start):
+    """Return the last token index of a property declaration starting at ``start``."""
+    depth = 0
+    end = start
+    for index in range(start, len(tokens)):
+        token = tokens[index]
+        value = token.value
+        if value in "([{":
+            depth += 1
+        elif value in ")]}":
+            if depth == 0:
+                return end
+            depth -= 1
+        elif depth == 0 and index > start:
+            if value in {";", "@"}:
+                return end
+            if token.line > tokens[end].line and value in _DECLARATION_BOUNDARIES:
+                return end
+        end = index
+    return end
 
-    A function is a root when it is not `private` (other files may call it) or when
-    its name appears outside every function declaration.  Reachability then spreads
-    through the symbols each function mentions, so a `private` helper that is only
-    called by other unreachable `private` helpers stays dead.
+
+def _property_ranges(tokens):
+    """Return the declaration span of every `private val`/`private var` property."""
+    properties = []
+    for index in range(len(tokens) - 1):
+        token = tokens[index]
+        if token.kind != "symbol" or token.value not in {"val", "var"}:
+            continue
+        if "private" not in _preceding_modifiers(tokens, index):
+            continue
+        name_index = index + 1
+        if tokens[name_index].kind != "symbol":
+            continue
+        properties.append(
+            {
+                "name": tokens[name_index].value,
+                "name_index": name_index,
+                "start": index,
+                "end": _property_end(tokens, index),
+                "private": True,
+            }
+        )
+    return properties
+
+
+def _dead_declaration_spans(tokens):
+    """Return declaration spans of private functions/properties nothing can reach.
+
+    A declaration is a root when it is not `private` (other files may use it) or
+    when its name appears outside every tracked declaration.  Reachability then
+    spreads through the symbols each declaration mentions, so a `private` helper
+    or property that is only referenced by other unreachable `private`
+    declarations stays dead.
     """
-    functions = _function_ranges(tokens)
-    if not functions:
+    declarations = _function_ranges(tokens) + _property_ranges(tokens)
+    if not declarations:
         return []
-    declaration_indices = {function["name_index"] for function in functions}
+    declaration_indices = {declaration["name_index"] for declaration in declarations}
     outside = set()
-    inside = [[] for _ in functions]
+    inside = [[] for _ in declarations]
     for index, token in enumerate(tokens):
         if token.kind != "symbol" or index in declaration_indices:
             continue
         enclosing = [
             position
-            for position, function in enumerate(functions)
-            if function["start"] <= index <= function["end"]
+            for position, declaration in enumerate(declarations)
+            if declaration["start"] <= index <= declaration["end"]
         ]
         if not enclosing:
             outside.add(token.value)
@@ -498,12 +587,12 @@ def _dead_function_spans(tokens):
             inside[position].append(token.value)
     roots = {
         position
-        for position, function in enumerate(functions)
-        if not function["private"] or function["name"] in outside
+        for position, declaration in enumerate(declarations)
+        if not declaration["private"] or declaration["name"] in outside
     }
     by_name = {}
-    for position, function in enumerate(functions):
-        by_name.setdefault(function["name"], []).append(position)
+    for position, declaration in enumerate(declarations):
+        by_name.setdefault(declaration["name"], []).append(position)
     reachable = set(roots)
     queue = list(roots)
     while queue:
@@ -514,8 +603,8 @@ def _dead_function_spans(tokens):
                     reachable.add(target)
                     queue.append(target)
     return [
-        (function["start"], function["end"])
-        for position, function in enumerate(functions)
+        (declaration["start"], declaration["end"])
+        for position, declaration in enumerate(declarations)
         if position not in reachable
     ]
 
@@ -523,7 +612,7 @@ def _dead_function_spans(tokens):
 def _is_const_referenced(tokens, name):
     """Return True when ``name`` is referenced from reachable production code."""
     active = strip_dead_branches(strip_imports(tokens))
-    dead = _dead_function_spans(active)
+    dead = _dead_declaration_spans(active)
     for index, token in enumerate(active):
         if token.kind != "symbol" or token.value != name:
             continue
@@ -718,6 +807,11 @@ DEAD_SHELL_BRANCH_PATTERN = re.compile(
 )
 UNCONDITIONAL_EXIT_PATTERN = re.compile(r"^exit\s+0\s*$")
 MAVEN_LOCAL_SDK_PATH = ".m2/repository/com/aetherdesk/aether-client-sdk/0.8.4"
+PINNED_SDK_POM = f"{AETHER_SDK_ARTIFACT}-{AETHER_SDK_VERSION}.pom"
+PINNED_SDK_ARCHIVES = (
+    f"{AETHER_SDK_ARTIFACT}-{AETHER_SDK_VERSION}.aar",
+    f"{AETHER_SDK_ARTIFACT}-{AETHER_SDK_VERSION}.jar",
+)
 REQUIRED_ARTIFACTS = (
     "app-debug.apk",
     "testDebugUnitTest/index.html",
@@ -757,6 +851,25 @@ def _step_condition_problem(step, label):
     if value is None or str(value).strip() == "always()":
         return None
     return f"{label} step must not be conditional: if: {value!r}"
+
+
+def _defaults_shell_problem(defaults, label):
+    """Return a problem when `defaults.run.shell` does not keep bash errexit."""
+    if defaults is None:
+        return None
+    if not isinstance(defaults, dict):
+        return f"{label} defaults must be a mapping"
+    run_defaults = defaults.get("run")
+    if run_defaults is None:
+        return None
+    if not isinstance(run_defaults, dict):
+        return f"{label} defaults.run must be a mapping"
+    if "shell" not in run_defaults:
+        return None
+    shell = run_defaults.get("shell")
+    if not isinstance(shell, str) or shell.strip() != "bash":
+        return f"{label} defaults.run.shell must keep errexit: {shell!r}"
+    return None
 
 
 def _is_dependency_test(condition, sdk_variables):
@@ -818,6 +931,26 @@ def _preflight_guards_dependency(run):
                 if frame["dependency"] and frame["branch"] == failure_branch:
                     guarded = True
     return guarded
+
+
+def _preflight_checks_pinned_artifacts(run):
+    """Return True when the preflight tests the exact pinned artifact filenames."""
+    conditions = [
+        stripped
+        for stripped, _ in _shell_lines(run)
+        if re.match(r"^(if|elif|while|until)\s+", stripped)
+        or re.search(r"(?:^|\s)(?:test|\[\[?)\s+", stripped)
+    ]
+    existence = re.compile(r"(?:^|\s)-(?:d|e|f|s)\b|\btest\b")
+    pom_ok = any(
+        PINNED_SDK_POM in line and existence.search(line) for line in conditions
+    )
+    archive_ok = any(
+        any(archive in line for archive in PINNED_SDK_ARCHIVES)
+        and existence.search(line)
+        for line in conditions
+    )
+    return pom_ok and archive_ok
 
 
 def exit_capture_problems(run):
@@ -1085,6 +1218,8 @@ def _compare_literals(left, right, operator):
         return None
     if isinstance(left, str) != isinstance(right, str):
         return None
+    if isinstance(left, bool) and operator not in {"==", "!="}:
+        return None
     if operator == "==":
         return left == right
     if operator == "!=":
@@ -1101,6 +1236,18 @@ def _compare_literals(left, right, operator):
     return None
 
 
+def _literal_atom(atoms, index):
+    """Return (folded value, next_index) for a literal atom, or (_UNKNOWN, index)."""
+    if index >= len(atoms):
+        return _UNKNOWN, index
+    kind, value = atoms[index]
+    if kind == "symbol" and value in {"true", "false"}:
+        return value == "true", index + 1
+    if kind in _LITERAL_KINDS:
+        return _literal_value(kind, value), index + 1
+    return _UNKNOWN, index
+
+
 def _parse_primary(atoms, index):
     if index >= len(atoms):
         return None, index
@@ -1110,19 +1257,20 @@ def _parse_primary(atoms, index):
         if index >= len(atoms) or atoms[index] != ("op", ")"):
             return None, index
         return inner, index + 1
-    if kind == "symbol" and value in {"true", "false"}:
-        return value == "true", index + 1
+    left, next_index = _literal_atom(atoms, index)
+    if left is _UNKNOWN:
+        return None, index + 1
     if (
-        kind in _LITERAL_KINDS
-        and index + 2 < len(atoms)
-        and atoms[index + 1][0] == "op"
-        and atoms[index + 1][1] in _COMPARISON_OPERATORS
-        and atoms[index + 2][0] in _LITERAL_KINDS
+        next_index + 1 < len(atoms)
+        and atoms[next_index][0] == "op"
+        and atoms[next_index][1] in _COMPARISON_OPERATORS
     ):
-        left = _literal_value(kind, value)
-        right = _literal_value(atoms[index + 2][0], atoms[index + 2][1])
-        return _compare_literals(left, right, atoms[index + 1][1]), index + 3
-    return None, index + 1
+        right, after = _literal_atom(atoms, next_index + 1)
+        if right is not _UNKNOWN:
+            return _compare_literals(left, right, atoms[next_index][1]), after
+    if isinstance(left, bool):
+        return left, next_index
+    return None, next_index
 
 
 def _parse_unary(atoms, index):
@@ -2141,6 +2289,10 @@ def check_android_build(report, root):
         elif job.get("name") != job_name:
             problems.append(f"job {job_id} must be named {job_name!r}")
 
+    problem = _defaults_shell_problem(document.get("defaults"), "workflow")
+    if problem:
+        problems.append(problem)
+
     sha_pin = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
     for job_id, job in jobs.items():
         if not isinstance(job, dict):
@@ -2153,6 +2305,9 @@ def check_android_build(report, root):
             problems.append(f"job {job_id} continue-on-error must be false or absent")
         if "if" in job and _is_disabled_condition(job.get("if")):
             problems.append(f"job {job_id} must not be disabled with if: {job.get('if')!r}")
+        problem = _defaults_shell_problem(job.get("defaults"), f"job {job_id}")
+        if problem:
+            problems.append(problem)
         job_steps = job.get("steps")
         if job_steps is None:
             continue
@@ -2297,9 +2452,15 @@ def check_android_build(report, root):
             problems.append(problem)
         if not gradle_positions or preflight_index >= min(gradle_positions):
             problems.append("H1 dependency preflight must run before Gradle")
-        if not _preflight_guards_dependency(all_runs[preflight_index][1]):
+        preflight_run = all_runs[preflight_index][1]
+        if not _preflight_guards_dependency(preflight_run):
             problems.append(
                 "H1 dependency preflight must exit 1 on a failed dependency existence test"
+            )
+        if not _preflight_checks_pinned_artifacts(preflight_run):
+            problems.append(
+                "H1 dependency preflight must check exact pinned artifact files: "
+                f"{PINNED_SDK_POM}, {' or '.join(PINNED_SDK_ARCHIVES)}"
             )
 
     combined_runs = "\n".join(combined_lines)

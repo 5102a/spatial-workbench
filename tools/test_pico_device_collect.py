@@ -152,6 +152,13 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(receipt["tool_version"], "pico-cli/1.0.0 (test)")
         saved = json.loads((self.output / "receipt.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["status"], "passed")
+        self.assertEqual(saved["artifact_hash_scope"], "redacted_evidence_files")
+        self.assertEqual(receipt["artifact_hash_scope"], "redacted_evidence_files")
+        stored_receipt_hash = saved.pop("receipt_sha256")
+        recomputed_receipt_hash = collector.sha256_bytes(
+            (json.dumps(saved, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        )
+        self.assertEqual(stored_receipt_hash, recomputed_receipt_hash)
         self.assertEqual(len(saved["artifacts"]), 4)
         for artifact in saved["artifacts"]:
             path = self.output / artifact["path"]
@@ -274,6 +281,114 @@ class CollectorTests(unittest.TestCase):
                 self.assertNotEqual(code, 0)
                 self.assertEqual(receipt["status"], "failed")
                 self.assertEqual(receipt["commands"][0]["status"], "failed")
+
+    def test_failed_or_partial_top_level_status_is_never_passed(self):
+        commands = [
+            ("device-list", ["device", "list", "--format", "json"]),
+            ("device-info", ["device", "info", "--format", "json"]),
+            ("app-list", ["app", "list", "--format", "json"]),
+            ("app-info", ["app", "info", "com.example.app", "--format", "json"]),
+            ("app-logcat", ["app", "logcat", "--format", "json"]),
+            ("device-battery", ["device", "battery", "--format", "json"]),
+            ("device-props", ["device", "props", "--format", "json"]),
+            ("log-snapshot", ["log", "--lines", "5", "--format", "json"]),
+        ]
+        valid_responses = {
+            "device:list": make_proc(
+                json.dumps(
+                    {"data": {"devices": [{"id": "PICO123456", "state": "device"}]}}
+                )
+            ),
+            "device:info": make_proc(device_info_json()),
+        }
+        for status in ("failed", "FAILED", "partial", "error"):
+            with self.subTest(status=status):
+                output = Path(self.temp.name) / f"status-{status}"
+                responses = {
+                    **valid_responses,
+                    "app:list": make_proc(json.dumps({"status": status, "data": []})),
+                }
+                receipt, code = self.run_collect(
+                    FakeRunner(responses),
+                    commands=[
+                        ("device-list", ["device", "list", "--format", "json"]),
+                        ("device-info", ["device", "info", "--format", "json"]),
+                        ("app-list", ["app", "list", "--format", "json"]),
+                    ],
+                    output=output,
+                )
+                self.assertEqual(code, 1)
+                self.assertEqual(receipt["status"], "failed")
+                app_record = next(
+                    item for item in receipt["commands"] if item["name"] == "app-list"
+                )
+                self.assertEqual(app_record["status"], "failed")
+                self.assertIn("status=", app_record["reason"])
+
+        # Every non-device-list JSON query must reject a failed top-level status.
+        for command_name, argv in commands[2:]:
+            with self.subTest(command=command_name):
+                output = Path(self.temp.name) / f"status-{command_name}"
+                key = FakeRunner._command_key(["pico-cli", *argv])
+                responses = {
+                    **valid_responses,
+                    key: make_proc(json.dumps({"status": "failed", "data": []})),
+                }
+                receipt, code = self.run_collect(
+                    FakeRunner(responses), commands=[(command_name, argv)], output=output
+                )
+                self.assertEqual(code, 1)
+                self.assertEqual(receipt["status"], "failed")
+                self.assertEqual(receipt["commands"][0]["status"], "failed")
+
+    def test_empty_json_object_and_empty_data_are_failed_for_queries(self):
+        commands = [
+            ("app-list", ["app", "list", "--format", "json"]),
+            ("app-info", ["app", "info", "com.example.app", "--format", "json"]),
+            ("app-logcat", ["app", "logcat", "--format", "json"]),
+            ("device-battery", ["device", "battery", "--format", "json"]),
+            ("device-props", ["device", "props", "--format", "json"]),
+            ("log-snapshot", ["log", "--lines", "5", "--format", "json"]),
+        ]
+        payloads = {
+            "empty-object": {},
+            "empty-data-object": {"status": "SUCCESS", "data": {}},
+            "empty-data-list": {"status": "SUCCESS", "data": []},
+            "null-data": {"status": "SUCCESS", "data": None},
+        }
+        for command_name, argv in commands:
+            for case_name, payload in payloads.items():
+                with self.subTest(command=command_name, case=case_name):
+                    output = Path(self.temp.name) / f"empty-{command_name}-{case_name}"
+                    key = FakeRunner._command_key(["pico-cli", *argv])
+                    runner = FakeRunner({key: make_proc(json.dumps(payload))})
+                    receipt, code = self.run_collect(
+                        runner, commands=[(command_name, argv)], output=output
+                    )
+                    self.assertEqual(code, 1)
+                    self.assertEqual(receipt["status"], "failed")
+                    self.assertEqual(receipt["commands"][0]["status"], "failed")
+
+    def test_device_list_connected_false_is_blocked_not_passed(self):
+        listing = {
+            "tool_status": "SUCCESS",
+            "data": {
+                "devices": [
+                    {"id": "PICO123456", "state": "device", "connected": False}
+                ]
+            },
+        }
+        runner = FakeRunner(
+            {
+                "device:list": make_proc(json.dumps(listing)),
+                "device:info": make_proc(device_info_json()),
+            }
+        )
+        receipt, code = self.run_collect(runner)
+        self.assertEqual(code, 2)
+        self.assertEqual(receipt["status"], "blocked")
+        self.assertEqual(receipt["commands"][0]["status"], "blocked")
+        self.assertIn("connected=false", receipt["commands"][0]["reason"])
 
     def test_invalid_json_outputs_for_various_commands_are_failed(self):
         commands = [
@@ -446,7 +561,7 @@ class CollectorTests(unittest.TestCase):
             self.assertNotIn(forbidden, raw)
             self.assertNotIn(forbidden, json.dumps(receipt))
 
-    def test_include_serial_does_not_allow_serial_embedded_in_longer_text(self):
+    def test_include_serial_keeps_target_serial_but_redacts_credentials_in_text(self):
         text = "owner PICO123456 token=extra-token"
         redacted = collector.redact_text(
             text, include_serial=True, requested_serial="PICO123456"
@@ -488,7 +603,6 @@ class CollectorTests(unittest.TestCase):
             ("device", "props"),
             ("app", "list"),
             ("log",),
-            ("capture", "screenshot"),
         }
         forbidden = (
             "install", "uninstall", "clear", "kill", "reboot", "status",
@@ -500,6 +614,12 @@ class CollectorTests(unittest.TestCase):
             joined = " ".join(argv).lower()
             for token in forbidden:
                 self.assertNotIn(token, joined)
+        default_positions = {
+            collector.validate_command(name, argv).position
+            for name, argv in collector.DEFAULT_COMMANDS
+        }
+        self.assertNotIn(("capture", "screenshot"), default_positions)
+        self.assertNotIn(("perf", "session", "list"), default_positions)
 
     def test_output_dir_inside_git_worktree_via_cli_is_rejected_before_write(self):
         subprocess.run(["git", "init", "-q"], cwd=self.cwd, check=True)
@@ -593,6 +713,109 @@ class CollectorTests(unittest.TestCase):
         with self.assertRaises(collector.CollectorError):
             self.run_collect(FakeRunner(), commands=commands)
         self.assertFalse(outside.exists())
+
+    def test_capture_screenshot_cannot_overlap_raw_or_receipt_paths(self):
+        for supplied in ("raw/device-info.stdout", "raw/shot.png", "RAW/x.png", "receipt.json", "RECEIPT.JSON"):
+            with self.subTest(supplied=supplied):
+                output = Path(self.temp.name) / f"reserved-{supplied.replace('/', '-')}"
+                commands = [
+                    (
+                        "capture-screenshot",
+                        ["capture", "screenshot", "--format", "json", "--out", supplied],
+                    )
+                ]
+                with self.assertRaises(collector.CollectorError):
+                    self.run_collect(FakeRunner(), commands=commands, output=output)
+                self.assertFalse(output.exists())
+
+    def test_duplicate_screenshot_targets_are_rejected_before_write(self):
+        commands = [
+            (
+                "capture-one",
+                ["capture", "screenshot", "--format", "json", "--out", "artifacts/same.png"],
+            ),
+            (
+                "capture-two",
+                ["capture", "screenshot", "--format", "json", "--out", "artifacts/./same.png"],
+            ),
+        ]
+        with self.assertRaises(collector.CollectorError):
+            self.run_collect(FakeRunner(), commands=commands)
+        self.assertFalse(self.output.exists())
+
+    def test_receipt_hardlink_is_refused_without_modifying_victim(self):
+        victim = Path(self.temp.name) / "victim.txt"
+        victim.write_text("untouched victim\n", encoding="utf-8")
+        self.output.mkdir(parents=True)
+        try:
+            os.link(victim, self.output / "receipt.json")
+        except OSError as error:
+            self.skipTest(f"hard links unavailable: {error}")
+        runner = FakeRunner(
+            {
+                "device:list": make_proc(
+                    json.dumps(
+                        {"data": {"devices": [{"id": "PICO123456", "state": "device"}]}}
+                    )
+                ),
+                "device:info": make_proc(device_info_json()),
+            }
+        )
+        with self.assertRaises(collector.CollectorError):
+            self.run_collect(runner)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "untouched victim\n")
+        self.assertEqual(runner.calls, [])
+
+    def test_artifact_hardlink_is_refused_before_runner_executes(self):
+        victim = Path(self.temp.name) / "victim-artifact.txt"
+        victim.write_text("untouched artifact victim\n", encoding="utf-8")
+        raw = self.output / "raw"
+        raw.mkdir(parents=True)
+        try:
+            os.link(victim, raw / "device-list.stdout")
+        except OSError as error:
+            self.skipTest(f"hard links unavailable: {error}")
+        runner = FakeRunner()
+        with self.assertRaises(collector.CollectorError):
+            self.run_collect(runner)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "untouched artifact victim\n")
+        self.assertEqual(runner.calls, [])
+
+    def test_receipt_symlink_is_refused_if_supported(self):
+        victim = Path(self.temp.name) / "victim-symlink.txt"
+        victim.write_text("untouched symlink victim\n", encoding="utf-8")
+        self.output.mkdir(parents=True)
+        link = self.output / "receipt.json"
+        try:
+            link.symlink_to(victim)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"symlinks unavailable: {error}")
+        with self.assertRaises(collector.CollectorError):
+            self.run_collect(FakeRunner())
+        self.assertEqual(victim.read_text(encoding="utf-8"), "untouched symlink victim\n")
+        self.assertTrue(link.is_symlink())
+
+    def test_linked_output_subdirectory_is_refused_if_supported(self):
+        other_repo = Path(self.temp.name) / "other-repo"
+        other_repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=other_repo, check=True)
+        link = self.output / "linked"
+        self.output.mkdir(parents=True)
+        try:
+            link.symlink_to(other_repo, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"symlinks unavailable: {error}")
+        with self.assertRaises(collector.CollectorError):
+            self.run_collect(
+                FakeRunner(),
+                commands=[
+                    (
+                        "capture-screenshot",
+                        ["capture", "screenshot", "--format", "json", "--out", "linked/shot.png"],
+                    )
+                ],
+            )
+        self.assertFalse((other_repo / "shot.png").exists())
 
     def test_capture_screenshot_explicit_relative_out_is_normalized_inside(self):
         captured = {}
@@ -719,6 +942,48 @@ class CollectorTests(unittest.TestCase):
         self.assertTrue(
             any(item["path"] == "raw/version-error.txt" for item in receipt["artifacts"])
         )
+
+    def test_tool_version_and_error_are_redacted_by_default(self):
+        def leaky_version(argv, timeout):
+            if argv[1:] == ["--version"]:
+                return make_proc(
+                    "pico-cli/1.0.0 PICO123456 secret=abc\nsecond line PICO123456"
+                )
+            if argv[:3] == ["pico-cli", "device", "list"]:
+                return make_proc(
+                    json.dumps(
+                        {"data": {"devices": [{"id": "PICO123456", "state": "device"}]}}
+                    )
+                )
+            return make_proc(device_info_json())
+
+        receipt, code = self.run_collect(leaky_version)
+        self.assertEqual(code, 0)
+        self.assertNotIn("PICO123456", json.dumps(receipt))
+        self.assertNotIn("secret=abc", json.dumps(receipt))
+        self.assertIn("[REDACTED]", receipt["tool_version"])
+
+        def explode_version(argv, timeout):
+            if argv[1:] == ["--version"]:
+                raise OSError("runner exploded serial=PICO123456 secret=abc")
+            if argv[:3] == ["pico-cli", "device", "list"]:
+                return make_proc(
+                    json.dumps(
+                        {"data": {"devices": [{"id": "PICO123456", "state": "device"}]}}
+                    )
+                )
+            return make_proc(device_info_json())
+
+        output = Path(self.temp.name) / "version-error-redaction"
+        receipt, code = self.run_collect(
+            explode_version, output=output
+        )
+        self.assertEqual(code, 1)
+        version_error = (output / "raw/version-error.txt").read_text(encoding="utf-8")
+        self.assertNotIn("PICO123456", version_error)
+        self.assertNotIn("secret=abc", version_error)
+        self.assertNotIn("PICO123456", json.dumps(receipt))
+        self.assertNotIn("secret=abc", json.dumps(receipt))
 
     def test_missing_pico_cli_runner_oserror_is_failed(self):
         def missing(argv, timeout):
@@ -979,6 +1244,36 @@ class CollectorTests(unittest.TestCase):
             self.run_collect(FakeRunner(), output=inside)
         self.assertFalse(inside.exists())
 
+    def test_output_dir_inside_other_repo_from_outside_cwd_is_rejected(self):
+        outside = Path(self.temp.name) / "outside"
+        outside.mkdir()
+        other_repo = Path(self.temp.name) / "other-repo"
+        other_repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=other_repo, check=True)
+        target = other_repo / "nested" / "evidence"
+        with self.assertRaises(collector.CollectorError):
+            collector.validate_output_dir(target, outside)
+        with self.assertRaises(collector.CollectorError):
+            collector.collect(
+                device="PICO123456",
+                output_dir=target,
+                commands=self.commands,
+                runner=FakeRunner(),
+                cwd=outside,
+            )
+        self.assertFalse(target.exists())
+
+    def test_output_dir_inside_other_worktree_git_file_is_rejected(self):
+        outside = Path(self.temp.name) / "outside-wt"
+        outside.mkdir()
+        worktree = Path(self.temp.name) / "linked-worktree"
+        worktree.mkdir()
+        (worktree / ".git").write_text("gitdir: ../somewhere\n", encoding="utf-8")
+        target = worktree / "evidence"
+        with self.assertRaises(collector.CollectorError):
+            collector.validate_output_dir(target, outside)
+        self.assertFalse(target.exists())
+
     def test_output_dir_outside_repository_passes_validation(self):
         resolved = collector.validate_output_dir(self.output, self.cwd)
         self.assertEqual(resolved, self.output.resolve())
@@ -1058,10 +1353,19 @@ class CollectorTests(unittest.TestCase):
             ["app", "stop", "com.example"],
             ["device", "connect", "host:5555"],
             ["files", "rm", "/sdcard/x"],
+            ["perf", "session", "list"],
+            ["perf", "session", "list", "--port", "8080"],
         ):
             with self.subTest(argv=argv):
                 with self.assertRaises(collector.CollectorError):
                     collector.validate_command("unsafe", argv)
+
+    def test_perf_session_list_is_not_exposed_as_read_only(self):
+        with self.assertRaises(collector.CollectorError):
+            collector.validate_command(
+                "perf-session-list", ["perf", "session", "list"]
+            )
+        self.assertNotIn(("perf", "session", "list"), collector.ALLOWED_POSITIONS)
 
     def test_manifest_json_parsing_and_default_queries(self):
         parsed = collector.parse_command_manifest(
@@ -1070,7 +1374,7 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(parsed[0][1][0], "device")
         self.assertEqual(parsed[1][0], "apps")
         self.assertTrue(any(name == "device-info" for name, _ in collector.DEFAULT_COMMANDS))
-        self.assertTrue(any(name == "capture-screenshot" for name, _ in collector.DEFAULT_COMMANDS))
+        self.assertFalse(any(name == "capture-screenshot" for name, _ in collector.DEFAULT_COMMANDS))
         self.assertFalse(any("install" in argv or "uninstall" in argv for _, argv in collector.DEFAULT_COMMANDS))
 
     def test_cli_json_summary_returns_nonzero_on_failure(self):

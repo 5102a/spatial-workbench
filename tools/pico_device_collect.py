@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Read-only PICO device evidence collector for KR3.3 WP5 acceptance.
+"""PICO device evidence collector for KR3.3 WP5 acceptance.
 
-Only explicitly allow-listed passive ``pico-cli`` commands are executed. Raw
-stdout/stderr and screenshots are written under an external output directory,
-redacted by default, hashed with SHA-256, and summarized in receipt.json.
+By default only explicitly allow-listed passive/read-only ``pico-cli`` queries
+are executed. ``capture screenshot`` is never a default command and must be
+requested explicitly; pico-cli may implement it with host/device temporary
+writes.
+
+Files under ``raw/`` are redacted evidence files rather than byte-for-byte
+originals. Artifact SHA-256 values cover the redacted files as written to disk.
+``receipt.json`` records ``artifact_hash_scope``; its ``receipt_sha256`` is the
+SHA-256 of the serialized receipt before that hash field is embedded.
 """
 
 from __future__ import annotations
@@ -18,14 +24,17 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 from typing import Callable, Sequence
 import zlib
 
 SCRIPT_VERSION = "1.0.0"
 RECEIPT_SCHEMA_VERSION = "pico-device-evidence/v1"
+ARTIFACT_HASH_SCOPE = "redacted_evidence_files"
 
 DEFAULT_COMMANDS = (
     ("device-list", ["device", "list", "--format", "json"]),
@@ -34,11 +43,11 @@ DEFAULT_COMMANDS = (
     ("device-props", ["device", "props", "--format", "json"]),
     ("app-list", ["app", "list", "--format", "json"]),
     ("log-snapshot", ["log", "--lines", "100", "--format", "json"]),
-    ("capture-screenshot", ["capture", "screenshot", "--format", "json"]),
 )
 
-# Exact command positions, not merely top-level groups.  For example,
-# ``perf session list`` is passive, while ``perf session close`` is not.
+# Exact command positions, not merely top-level groups.  Commands whose
+# side-effect boundary cannot be established from the wrapper contract, such as
+# ``perf session list``, are intentionally excluded.
 ALLOWED_POSITIONS = {
     ("device", "battery"),
     ("device", "info"),
@@ -49,9 +58,8 @@ ALLOWED_POSITIONS = {
     ("app", "logcat"),
     ("log",),
     ("capture", "screenshot"),
-    ("perf", "session", "list"),
 }
-DEVICE_TARGETED = ALLOWED_POSITIONS - {("device", "list"), ("perf", "session", "list")}
+DEVICE_TARGETED = ALLOWED_POSITIONS - {("device", "list")}
 POSITIONAL_COUNTS = {
     ("app", "info"): (1, 1),
 }
@@ -111,7 +119,6 @@ OPTION_SPECS = {
     ("capture", "screenshot"): {
         "--device": True, "--out": True, "--format": True, "--timeout": True,
     },
-    ("perf", "session", "list"): {"--port": True},
 }
 SHORT_OPTION_SPECS = {
     ("device", "list"): {"-l": ("--long", False)},
@@ -129,7 +136,6 @@ SHORT_OPTION_SPECS = {
         "-d": ("--device", True),
         "-o": ("--out", True),
     },
-    ("perf", "session", "list"): {},
 }
 FORBIDDEN_COMMAND_TOKENS = {
     "install", "uninstall", "clear", "kill", "stop", "reboot", "connect",
@@ -193,6 +199,12 @@ WINDOWS_CMD_UNSAFE_CHARS = frozenset('%!"&|<>^\r\n\t\0')
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MAX_PNG_DIMENSION = 32768
 MAX_PNG_RAW_BYTES = 256 * 1024 * 1024
+ENVELOPE_META_KEYS = frozenset(
+    {
+        "tool_name", "toolName", "tool_status", "toolStatus", "status",
+        "success", "summary", "errors", "warnings", "duration_ms", "durationMs",
+    }
+)
 
 RUNNER = Callable[[Sequence[str], float], subprocess.CompletedProcess[str]]
 
@@ -286,29 +298,31 @@ def _git_output(args: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[s
 
 
 def _is_inside_worktree(target: Path, cwd: Path) -> bool:
-    top = _git_output(["rev-parse", "--show-toplevel"], cwd)
-    if top is not None and top.returncode == 0 and top.stdout.strip():
-        root = Path(top.stdout.strip()).resolve()
-        if target == root or root in target.parents:
+    # Check the target's own ancestors first. The caller's cwd may be outside
+    # any repository while the requested absolute output path sits in a
+    # different repository.
+    for parent in (target, *target.parents):
+        if os.path.lexists(parent / ".git"):
             return True
-    common = _git_output(["rev-parse", "--git-common-dir"], cwd)
-    if common is not None and common.returncode == 0 and common.stdout.strip():
-        git_dir = (cwd / common.stdout.strip()).resolve()
-        if target == git_dir or git_dir in target.parents:
-            return True
-    worktree_git_dir = _git_output(["rev-parse", "--git-dir"], cwd)
-    if (
-        worktree_git_dir is not None
-        and worktree_git_dir.returncode == 0
-        and worktree_git_dir.stdout.strip()
-    ):
-        git_dir = (cwd / worktree_git_dir.stdout.strip()).resolve()
-        if target == git_dir or git_dir in target.parents:
-            return True
-    current = cwd.resolve()
-    for parent in (current, *current.parents):
-        if (parent / ".git").exists():
-            if target == parent or parent in target.parents:
+
+    probe = target
+    while not os.path.lexists(probe) and probe.parent != probe:
+        probe = probe.parent
+    while not probe.is_dir() and probe.parent != probe:
+        probe = probe.parent
+    locations = {cwd.resolve(), probe.resolve()}
+    for location in locations:
+        top = _git_output(["rev-parse", "--show-toplevel"], location)
+        if top is not None and top.returncode == 0 and top.stdout.strip():
+            root = Path(top.stdout.strip()).resolve()
+            if _is_relative_to(target, root):
+                return True
+        for option in ("--git-common-dir", "--git-dir"):
+            result = _git_output(["rev-parse", option], location)
+            if result is None or result.returncode != 0 or not result.stdout.strip():
+                continue
+            git_dir = (location / result.stdout.strip()).resolve()
+            if _is_relative_to(target, git_dir):
                 return True
     return False
 
@@ -328,22 +342,163 @@ def validate_output_dir(output_dir: Path, cwd: Path | None = None) -> Path:
 
 
 def _safe_output_target(output_dir: Path, relative: str) -> Path:
-    target = output_dir / relative
+    relative_path = Path(relative)
+    if relative_path.is_absolute() or ".." in relative_path.parts:
+        raise CollectorError("output path escapes the external output directory")
+    target = output_dir / relative_path
+    _assert_safe_path_components(output_dir, target)
     resolved = target.resolve(strict=False)
     if not _is_relative_to(resolved, output_dir):
         raise CollectorError("output path escapes the external output directory")
+    _assert_safe_writable_target(target)
     return resolved
 
 
+def _is_link_or_reparse(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise CollectorError(f"cannot inspect output path {path.name}: {error}") from error
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attributes = getattr(info, "st_file_attributes", 0)
+    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def _assert_safe_path_components(output_dir: Path, target: Path) -> None:
+    try:
+        relative = target.relative_to(output_dir)
+    except ValueError as error:
+        raise CollectorError("output path escapes the external output directory") from error
+    current = output_dir
+    for part in relative.parts[:-1]:
+        current = current / part
+        if not os.path.lexists(current):
+            continue
+        if _is_link_or_reparse(current):
+            raise CollectorError(
+                f"refusing symlink, junction, or reparse point in output path: {relative}"
+            )
+        if not current.is_dir():
+            raise CollectorError(f"output path component is not a directory: {relative}")
+
+
+def _assert_safe_writable_target(target: Path) -> None:
+    try:
+        info = os.lstat(target)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise CollectorError(f"cannot inspect output target {target.name}: {error}") from error
+    if _is_link_or_reparse(target):
+        raise CollectorError(
+            f"refusing to write through symlink, junction, or reparse point: {target.name}"
+        )
+    if not stat.S_ISREG(info.st_mode):
+        raise CollectorError(f"output target is not a regular file: {target.name}")
+    if info.st_nlink != 1:
+        raise CollectorError(f"refusing to write to hard-linked output target: {target.name}")
+
+
+def _ensure_safe_directory(output_dir: Path, directory: Path) -> None:
+    try:
+        relative = directory.relative_to(output_dir)
+    except ValueError as error:
+        raise CollectorError("directory escapes the external output directory") from error
+    current = output_dir
+    for part in relative.parts:
+        current = current / part
+        if not os.path.lexists(current):
+            try:
+                current.mkdir()
+            except FileExistsError:
+                pass
+            except OSError as error:
+                raise CollectorError(
+                    f"cannot create output directory {relative}: {error}"
+                ) from error
+        if _is_link_or_reparse(current):
+            raise CollectorError(
+                f"refusing symlink, junction, or reparse point in output path: {relative}"
+            )
+        if not current.is_dir():
+            raise CollectorError(f"output path component is not a directory: {relative}")
+
+
 def _cleanup_partial_path(path: Path) -> None:
-    """Remove a stale screenshot or symlink before a command runs again."""
-    if path.is_symlink() or path.is_file():
-        try:
-            path.unlink()
-        except OSError as error:
-            raise CollectorError(f"cannot clear stale screenshot {path}: {error}") from error
-    elif path.exists():
-        raise CollectorError(f"screenshot destination is not a regular file: {path}")
+    """Remove only a unique regular stale screenshot; never follow links."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise CollectorError(f"cannot inspect screenshot destination {path.name}: {error}") from error
+    if _is_link_or_reparse(path):
+        raise CollectorError(f"refusing linked screenshot destination: {path.name}")
+    if not stat.S_ISREG(info.st_mode):
+        raise CollectorError(f"screenshot destination is not a regular file: {path.name}")
+    if info.st_nlink != 1:
+        raise CollectorError(f"refusing hard-linked screenshot destination: {path.name}")
+    try:
+        path.unlink()
+    except OSError as error:
+        raise CollectorError(f"cannot clear stale screenshot {path.name}: {error}") from error
+
+
+def _write_bytes_safely(output_dir: Path, relative: str, data: bytes) -> None:
+    target = _safe_output_target(output_dir, relative)
+    _ensure_safe_directory(output_dir, target.parent)
+    _assert_safe_path_components(output_dir, target)
+    _assert_safe_writable_target(target)
+    temp_path: Path | None = None
+    try:
+        descriptor, temp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+        )
+        temp_path = Path(temp_name)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _assert_safe_path_components(output_dir, target)
+        _assert_safe_writable_target(target)
+        os.replace(temp_path, target)
+        temp_path = None
+    except CollectorError:
+        raise
+    except OSError as error:
+        raise CollectorError(f"cannot write {relative}: {error}") from error
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+
+
+def _read_existing_artifact(output_dir: Path, target: Path) -> tuple[Path, bytes]:
+    try:
+        relative = target.relative_to(output_dir)
+    except ValueError as error:
+        raise ValueError("artifact path is outside the output directory") from error
+    try:
+        resolved = _safe_output_target(output_dir, relative.as_posix())
+        info = os.lstat(resolved)
+    except FileNotFoundError as error:
+        raise ValueError("artifact file does not exist") from error
+    except CollectorError as error:
+        raise ValueError(error.message) from error
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("artifact is not a regular file")
+    if info.st_nlink != 1:
+        raise ValueError("artifact is hard-linked and cannot be trusted")
+    try:
+        data = resolved.read_bytes()
+    except OSError as error:
+        raise ValueError(f"artifact cannot be read: {error}") from error
+    return resolved, data
 
 
 def _safe_slug(value: str, fallback: str) -> str:
@@ -560,9 +715,7 @@ def validate_command(name: str, argv: Sequence[str]) -> ParsedCommand:
             raise CollectorError(
                 f"command {name!r} contains a side-effectful positional argument"
             )
-        if position != ("perf", "session", "list") and (
-            part in {".", ".."} or "/" in part or "\\" in part
-        ):
+        if part in {".", ".."} or "/" in part or "\\" in part:
             raise CollectorError(
                 f"command {name!r} contains an unsafe argv path component"
             )
@@ -585,6 +738,16 @@ def _find_device_options(argv: Sequence[str]) -> list[tuple[int, str]]:
 
 def _is_relative_to(path: Path, parent: Path) -> bool:
     return path == parent or parent in path.parents
+
+
+def _is_reserved_evidence_path(target: Path, output_dir: Path) -> bool:
+    try:
+        relative = target.relative_to(output_dir)
+    except ValueError:
+        return True
+    if not relative.parts:
+        return True
+    return relative.parts[0].lower() in {"raw", "receipt.json"}
 
 
 def _build_invocation(
@@ -624,19 +787,26 @@ def _build_invocation(
                 raise CollectorError("capture screenshot --out value is empty")
         default_path = output_dir / "artifacts" / f"screenshot-{screenshot_index:02d}.png"
         if not outs:
-            _safe_output_target(output_dir, "artifacts")
             argv.extend(["--out", str(default_path)])
-            screenshot_path = default_path
+            screenshot_path = _safe_output_target(
+                output_dir, default_path.relative_to(output_dir).as_posix()
+            )
         else:
             supplied_index, supplied_value = outs[0]
             supplied = Path(supplied_value).expanduser()
             if not supplied.is_absolute():
                 supplied = output_dir / supplied
-            supplied = supplied.resolve(strict=False)
-            if not _is_relative_to(supplied, output_dir):
+            try:
+                supplied_relative = supplied.relative_to(output_dir)
+            except ValueError:
+                supplied_relative = None
+            if supplied_relative is None:
                 raise CollectorError(
                     "capture screenshot --out must stay inside the external output directory"
                 )
+            supplied = _safe_output_target(
+                output_dir, supplied_relative.as_posix()
+            )
             if not supplied.suffix:
                 supplied = supplied.with_suffix(".png")
             if argv[supplied_index].lower().startswith("--out="):
@@ -644,6 +814,10 @@ def _build_invocation(
             else:
                 argv[supplied_index + 1] = str(supplied)
             screenshot_path = supplied
+        if _is_reserved_evidence_path(screenshot_path, output_dir):
+            raise CollectorError(
+                "capture screenshot --out must not overlap raw evidence or receipt.json"
+            )
     return argv, screenshot_path
 
 
@@ -896,16 +1070,51 @@ def _parse_json_object(text: str) -> dict[str, object] | None:
 def _envelope_problem(payload: dict[str, object] | None) -> str:
     if payload is None:
         return ""
-    tool_status = payload.get("tool_status")
-    if isinstance(tool_status, str) and tool_status.strip():
-        normalized = tool_status.strip().upper()
-        if normalized != "SUCCESS":
-            return f"pico-cli reported tool_status={normalized}"
+    failure_statuses = {
+        "FAILED", "FAIL", "FAILURE", "ERROR", "PARTIAL", "BLOCKED",
+        "UNAVAILABLE", "TIMEOUT", "UNSUPPORTED", "CANCELLED", "CANCELED",
+    }
+    for key in ("tool_status", "toolStatus"):
+        tool_status = payload.get(key)
+        if isinstance(tool_status, str) and tool_status.strip():
+            normalized = tool_status.strip().upper()
+            if normalized != "SUCCESS":
+                return f"pico-cli reported {key}={normalized}"
+    status = payload.get("status")
+    if isinstance(status, str) and status.strip():
+        normalized_status = status.strip().upper()
+        if normalized_status in failure_statuses:
+            return f"pico-cli reported status={normalized_status}"
     if payload.get("success") is False:
         return "pico-cli reported success=false"
     errors = payload.get("errors")
     if errors:
         return "pico-cli reported errors"
+    return ""
+
+
+def _has_meaningful_value(value: object) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, (dict, list, str, bytes)):
+        return len(value) > 0
+    if isinstance(value, bool):
+        return value
+    return True
+
+
+def _empty_json_problem(payload: dict[str, object]) -> str:
+    if "data" in payload:
+        if not _has_meaningful_value(payload["data"]):
+            return "pico-cli returned empty data"
+        return ""
+    meaningful_keys = [
+        key
+        for key, value in payload.items()
+        if key not in ENVELOPE_META_KEYS and _has_meaningful_value(value)
+    ]
+    if not meaningful_keys:
+        return "pico-cli returned an empty JSON object"
     return ""
 
 
@@ -986,6 +1195,11 @@ def _device_list_problem(stdout: str, device: str) -> tuple[str, str]:
     if payload is None:
         return "failed", "device list is not valid JSON"
     data = payload.get("data")
+    if data is not None and isinstance(data, dict):
+        if data.get("connected") is False:
+            return "blocked", "device list reports connected=false"
+        if data.get("ready") is False:
+            return "blocked", "device list reports ready=false"
     devices: list[dict[str, object]] = []
     if isinstance(data, dict) and isinstance(data.get("devices"), list):
         devices = [item for item in data["devices"] if isinstance(item, dict)]
@@ -1023,6 +1237,8 @@ def _device_list_problem(stdout: str, device: str) -> tuple[str, str]:
     if selected is None:
         return "blocked", "requested device is absent from device list"
     state = str(selected.get("state", selected.get("status", ""))).strip().lower()
+    if selected.get("connected") is False:
+        return "blocked", "requested device reports connected=false"
     if selected.get("ready") is False:
         return "blocked", "requested device is not ready"
     if state in {
@@ -1077,6 +1293,9 @@ def _command_status(
         problem = _envelope_problem(payload)
         if problem:
             return "failed", problem
+        empty_problem = _empty_json_problem(payload)
+        if empty_problem:
+            return "failed", empty_problem
         if command.position == ("device", "list"):
             list_status, list_reason = _device_list_problem(stdout, device)
             return (list_status, list_reason) if list_status else ("passed", "")
@@ -1284,12 +1503,7 @@ def _screenshot_pixel_problem(data: bytes) -> str:
 
 
 def _write_artifact(output_dir: Path, relative: str, data: bytes) -> dict[str, object]:
-    target = _safe_output_target(output_dir, relative)
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-    except OSError as error:
-        raise CollectorError(f"cannot write artifact {relative}: {error}") from error
+    _write_bytes_safely(output_dir, relative, data)
     return {
         "path": relative.replace(os.sep, "/"),
         "size_bytes": len(data),
@@ -1300,12 +1514,7 @@ def _write_artifact(output_dir: Path, relative: str, data: bytes) -> dict[str, o
 def _artifact_from_existing(
     output_dir: Path, target: Path, *, kind: str
 ) -> dict[str, object]:
-    resolved = target.resolve(strict=True)
-    if not _is_relative_to(resolved, output_dir):
-        raise ValueError("artifact path is outside the output directory")
-    if not resolved.is_file():
-        raise ValueError("artifact is not a regular file")
-    data = resolved.read_bytes()
+    resolved, data = _read_existing_artifact(output_dir, target)
     if not data:
         raise ValueError("artifact is empty")
     if kind == "screenshot":
@@ -1377,10 +1586,19 @@ def collect(
     # Validate all invocations and screenshot destinations before creating anything.
     invocations: dict[str, tuple[list[str], Path | None]] = {}
     screenshot_counter = 0
+    screenshot_targets: dict[Path, str] = {}
     for command in parsed_commands:
         invocation_argv, screenshot_path = _build_invocation(
             command, device, validated_output, screenshot_counter
         )
+        if screenshot_path is not None:
+            screenshot_key = os.path.normcase(str(screenshot_path))
+            if screenshot_key in screenshot_targets:
+                raise CollectorError(
+                    "capture screenshot --out must be unique; "
+                    f"command {command.name!r} conflicts with {screenshot_targets[screenshot_key]!r}"
+                )
+            screenshot_targets[screenshot_key] = command.name
         invocations[command.name] = (invocation_argv, screenshot_path)
         if screenshot_path is not None:
             screenshot_counter += 1
@@ -1389,6 +1607,15 @@ def collect(
         validated_output.mkdir(parents=True, exist_ok=True)
     except OSError as error:
         raise CollectorError(f"cannot create output directory: {error}") from error
+    # Fail before any external command if reserved output targets are links or
+    # otherwise unsafe to replace.
+    preflight_targets = {"receipt.json", "raw/version-error.txt"}
+    for command in parsed_commands:
+        preflight_targets.add(f"raw/{command.name}.stdout")
+        preflight_targets.add(f"raw/{command.name}.stderr")
+    for relative_target in sorted(preflight_targets):
+        _safe_output_target(validated_output, relative_target)
+    artifact_directories = {"raw"}
     for _, screenshot_path in invocations.values():
         if screenshot_path is None:
             continue
@@ -1396,13 +1623,16 @@ def collect(
             raise CollectorError(
                 "capture screenshot --out must stay inside the external output directory"
             )
-        if not screenshot_path.parent.exists():
-            try:
-                screenshot_path.parent.mkdir(parents=True, exist_ok=True)
-            except OSError as error:
-                raise CollectorError(
-                    f"cannot create screenshot directory: {error}"
-                ) from error
+        relative_parent = screenshot_path.parent.relative_to(validated_output)
+        artifact_directories.add(
+            relative_parent.as_posix() if relative_parent.parts else ""
+        )
+    for relative_directory in sorted(artifact_directories):
+        if relative_directory:
+            _ensure_safe_directory(validated_output, validated_output / relative_directory)
+    for _, screenshot_path in invocations.values():
+        if screenshot_path is None:
+            continue
         _cleanup_partial_path(screenshot_path)
     started = started_at or utc_now()
     version_error = ""
@@ -1418,6 +1648,18 @@ def collect(
     tool_version = (
         version_proc.stdout.strip().splitlines()[0] if version_ok and version_proc else "unknown"
     )
+    redacted_version_error = redact_text(
+        version_error,
+        include_serial=include_serial,
+        requested_serial=device,
+    )
+    redacted_tool_version = redact_text(
+        tool_version,
+        include_serial=include_serial,
+        requested_serial=device,
+    )
+    if tool_version != "unknown" and not redacted_tool_version.strip():
+        redacted_tool_version = "unknown"
 
     artifacts: list[dict[str, object]] = []
     command_records: list[dict[str, object]] = []
@@ -1432,7 +1674,7 @@ def collect(
                 (
                     f"pico-cli --version failed with exit code "
                     f"{getattr(version_proc, 'returncode', 'unavailable')}\n"
-                    + (f"{version_error}\n" if version_error else "")
+                    + (f"{redacted_version_error}\n" if redacted_version_error else "")
                 ).encode("utf-8"),
             )
         )
@@ -1494,18 +1736,6 @@ def collect(
                 else:
                     device_info = extracted
 
-        if (
-            command.position == ("capture", "screenshot")
-            and screenshot_path is not None
-            and status == "passed"
-        ):
-            if not screenshot_path.is_file():
-                status, reason = "failed", "screenshot output file was not created"
-            elif screenshot_path.stat().st_size == 0:
-                status, reason = "failed", "screenshot output file is empty"
-            elif not _is_relative_to(screenshot_path, validated_output):
-                status, reason = "failed", "screenshot output file is outside output directory"
-
         if screenshot_path is not None and status == "passed":
             try:
                 artifacts.append(
@@ -1522,11 +1752,14 @@ def collect(
                 if _is_relative_to(screenshot_path, validated_output)
                 else ""
             )
-            if relative_path and relative_path not in existing_paths and screenshot_path.is_file():
+            if relative_path and relative_path not in existing_paths:
                 try:
-                    screenshot_bytes = screenshot_path.read_bytes()
-                except OSError as error:
-                    status, reason = "failed", f"screenshot artifact unavailable: {error}"
+                    _, screenshot_bytes = _read_existing_artifact(
+                        validated_output, screenshot_path
+                    )
+                except (OSError, ValueError) as error:
+                    if os.path.lexists(screenshot_path):
+                        status, reason = "failed", f"screenshot artifact unsafe or unreadable: {error}"
                 else:
                     artifacts.append(
                         {
@@ -1579,7 +1812,8 @@ def collect(
     receipt: dict[str, object] = {
         "schema_version": RECEIPT_SCHEMA_VERSION,
         "script_version": SCRIPT_VERSION,
-        "tool_version": tool_version,
+        "artifact_hash_scope": ARTIFACT_HASH_SCOPE,
+        "tool_version": redacted_tool_version,
         "started_at": started,
         "finished_at": utc_now(),
         "status": final_status,
@@ -1602,10 +1836,11 @@ def collect(
         },
     }
     receipt_bytes = (json.dumps(receipt, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    try:
-        (validated_output / "receipt.json").write_bytes(receipt_bytes)
-    except OSError as error:
-        raise CollectorError(f"cannot write receipt.json: {error}") from error
+    _write_bytes_safely(validated_output, "receipt.json", receipt_bytes)
+    receipt_sha256 = sha256_bytes(receipt_bytes)
+    receipt["receipt_sha256"] = receipt_sha256
+    receipt_bytes = (json.dumps(receipt, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _write_bytes_safely(validated_output, "receipt.json", receipt_bytes)
     return receipt, exit_code
 
 

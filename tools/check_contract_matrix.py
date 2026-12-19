@@ -24,7 +24,12 @@ AGENT_HUB = (
 AETHER_SDK_GROUP = "com.aetherdesk"
 AETHER_SDK_ARTIFACT = "aether-client-sdk"
 AETHER_SDK_VERSION = "0.8.4"
-ACP_PROTOCOL = "spatial-acp/1.0"
+# Explicitly bumped from spatial-acp/1.0 to spatial-acp/1.1 with caller-scoped
+# visible filtering per PR #38 (882ac39, source commit a91048e) and
+# hitl_design.md:439-441,462. spatial-acp/1.0 remains only as a wire-downgrade
+# parameter and never lowers server-side security gates.
+ACP_PROTOCOL = "spatial-acp/1.1"
+ACP_HITL_CAPABILITY = "urn:spatial-workbench:hitl:v1"
 ACP_COMMAND_COUNT = 31
 A2A_BASELINE = "0.3.0"
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -264,8 +269,8 @@ def put_method_branch(tokens, get_method, cancel_method):
     return False
 
 
-def function_overloads(tokens, name):
-    """Return ``(parameter_values, body)`` pairs for every `fun <name>` overload.
+def _function_overload_tokens(tokens, name):
+    """Return ``(parameter_tokens, body)`` pairs for every `fun <name>` overload.
 
     Both block bodies and expression bodies are included. An expression body keeps
     its trailing lambda (for example `= jsonObject { ... }`) so callers can inspect
@@ -289,7 +294,7 @@ def function_overloads(tokens, name):
             close = closing_delimiter(tokens, scan)
             if close is None:
                 break
-            parameters = [token.value for token in tokens[scan + 1 : close]]
+            parameters = tokens[scan + 1 : close]
             scan = close + 1
         opener = None
         while scan < len(tokens):
@@ -317,6 +322,14 @@ def function_overloads(tokens, name):
         else:
             index = opener + 1
     return overloads
+
+
+def function_overloads(tokens, name):
+    """Return ``(parameter_values, body)`` pairs for every `fun <name>` overload."""
+    return [
+        ([token.value for token in parameters], body)
+        for parameters, body in _function_overload_tokens(tokens, name)
+    ]
 
 
 def function_bodies(tokens, name):
@@ -2107,54 +2120,451 @@ def check_version_catalog(report, root):
     )
 
 
+def _split_parameter_tokens(parameter_tokens):
+    """Split top-level Kotlin parameter token slices while respecting generics."""
+    params = []
+    current = []
+    depth = 0
+    for index, token in enumerate(parameter_tokens):
+        value = token.value
+        if value in {"(", "[", "{", "<"}:
+            depth += 1
+        elif value in {")", "]", "}"}:
+            depth = max(0, depth - 1)
+        elif value == ">" and (index == 0 or parameter_tokens[index - 1].value != "-"):
+            depth = max(0, depth - 1)
+        elif depth == 0 and value == ",":
+            if current:
+                params.append(current)
+                current = []
+            continue
+        current.append(token)
+    if current:
+        params.append(current)
+    return params
+
+
+def _catalog_protocol_default(parameter_tokens):
+    """Return the exact string default of `protocolVersion: String = "..."`, or None."""
+    matches = []
+    for param in _split_parameter_tokens(parameter_tokens):
+        if (
+            len(param) < 2
+            or param[0].kind != "symbol"
+            or param[0].value != "protocolVersion"
+            or param[1].value != ":"
+        ):
+            continue
+        equals_index = next(
+            (i for i, token in enumerate(param[2:], 2) if token.value == "="),
+            None,
+        )
+        if equals_index is None:
+            return None
+        type_spec = tuple((t.kind, t.value) for t in param[2:equals_index])
+        if type_spec not in {
+            (("symbol", "String"),),
+            (("symbol", "kotlin"), ("punct", "."), ("symbol", "String")),
+        }:
+            return None
+        default_tokens = param[equals_index + 1 :]
+        if len(default_tokens) != 1 or default_tokens[0].kind != "string":
+            return None
+        matches.append(default_tokens[0].value)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _top_level_calls(tokens, name):
+    """Return opening-paren indices for top-level calls named `name`."""
+    results = []
+    depth = 0
+    for index in range(len(tokens) - 1):
+        token = tokens[index]
+        value = token.value
+        if value in {"(", "[", "{"}:
+            depth += 1
+            continue
+        if value in {")", "]", "}"}:
+            depth = max(0, depth - 1)
+            continue
+        if (
+            depth == 0
+            and token.kind == "symbol"
+            and token.value == name
+            and tokens[index + 1].value == "("
+        ):
+            previous = tokens[index - 1].value if index else ""
+            if previous not in {".", ":", "fun", "@"}:
+                results.append(index + 1)
+    return results
+
+
+def _returned_json_object_body(block_tokens):
+    """Return ``(pre_return, json_body)`` for the unique top-level `return jsonObject { ... }`."""
+    if not block_tokens or block_tokens[0].value != "{" or block_tokens[-1].value != "}":
+        return None
+    inner = strip_unreachable_after_throw(strip_dead_branches(block_tokens[1:-1]))
+    matches = []
+    depth = 0
+    for index in range(len(inner) - 2):
+        value = inner[index].value
+        if value in {"(", "[", "{"}:
+            depth += 1
+            continue
+        if value in {")", "]", "}"}:
+            depth = max(0, depth - 1)
+            continue
+        if (
+            depth == 0
+            and inner[index].kind == "symbol"
+            and inner[index].value == "return"
+            and inner[index + 1].kind == "symbol"
+            and inner[index + 1].value == "jsonObject"
+            and inner[index + 2].value == "{"
+        ):
+            close = _matching_delimiter(inner, index + 2, "{", "}")
+            if close is None:
+                return None
+            if close + 1 < len(inner):
+                nxt = inner[close + 1]
+                if nxt.line == inner[close].line and nxt.value not in {";", "}"}:
+                    return None
+                if nxt.value in {".", "?."}:
+                    return None
+            matches.append((inner[:index], inner[index + 3 : close]))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _is_expected_visible_filter(tokens):
+    """Match `commands.values.filter { policyEngine.isVisibleTo(ctx, it.spec.name) }` exactly."""
+    prefix = [
+        ("symbol", "commands"),
+        ("punct", "."),
+        ("symbol", "values"),
+        ("punct", "."),
+        ("symbol", "filter"),
+        ("punct", "{"),
+    ]
+    if len(tokens) < len(prefix) + 1:
+        return False
+    if [(t.kind, t.value) for t in tokens[: len(prefix)]] != prefix:
+        return False
+    if tokens[-1].value != "}":
+        return False
+    close = _matching_delimiter(tokens, len(prefix) - 1, "{", "}")
+    if close != len(tokens) - 1:
+        return False
+    body = [(t.kind, t.value) for t in tokens[len(prefix) : -1]]
+    implicit = [
+        ("symbol", "policyEngine"),
+        ("punct", "."),
+        ("symbol", "isVisibleTo"),
+        ("punct", "("),
+        ("symbol", "ctx"),
+        ("punct", ","),
+        ("symbol", "it"),
+        ("punct", "."),
+        ("symbol", "spec"),
+        ("punct", "."),
+        ("symbol", "name"),
+        ("punct", ")"),
+    ]
+    if body == implicit:
+        return True
+    if len(body) >= 3 and body[0][0] == "symbol" and body[1] == ("punct", "->"):
+        param = body[0][1]
+        explicit = [
+            ("symbol", "policyEngine"),
+            ("punct", "."),
+            ("symbol", "isVisibleTo"),
+            ("punct", "("),
+            ("symbol", "ctx"),
+            ("punct", ","),
+            ("symbol", param),
+            ("punct", "."),
+            ("symbol", "spec"),
+            ("punct", "."),
+            ("symbol", "name"),
+            ("punct", ")"),
+        ]
+        return body[2:] == explicit
+    return False
+
+
+def _has_valid_visible_decl(pre_return, json_body):
+    """Verify a unique, immutable, unshadowed `val visible = commands.values.filter { isVisibleTo(...) }`."""
+    combined = list(pre_return) + list(json_body)
+    # Reject any duplicate val/var visible declaration or reassignment anywhere in the body.
+    decls = []
+    for index, token in enumerate(combined):
+        if token.kind != "symbol" or token.value != "visible":
+            continue
+        prev = combined[index - 1] if index > 0 else None
+        nxt = combined[index + 1] if index + 1 < len(combined) else None
+        if prev is not None and prev.kind == "symbol" and prev.value in {"val", "var"}:
+            decls.append((index, prev.value))
+        elif nxt is not None and nxt.value == "=":
+            return False
+    if len(decls) != 1 or decls[0][1] != "val":
+        return False
+
+    # Must be declared at top level of pre_return (not nested or inside jsonObject).
+    depth = 0
+    found = False
+    for index in range(len(pre_return) - 2):
+        value = pre_return[index].value
+        if value in {"(", "[", "{"}:
+            depth += 1
+            continue
+        if value in {")", "]", "}"}:
+            depth = max(0, depth - 1)
+            continue
+        if (
+            depth == 0
+            and pre_return[index].kind == "symbol"
+            and pre_return[index].value == "val"
+            and pre_return[index + 1].kind == "symbol"
+            and pre_return[index + 1].value == "visible"
+            and pre_return[index + 2].value == "="
+        ):
+            rhs_start = index + 3
+            if rhs_start + 5 >= len(pre_return):
+                return False
+            brace_index = rhs_start + 5
+            if pre_return[brace_index].value != "{":
+                return False
+            close = _matching_delimiter(pre_return, brace_index, "{", "}")
+            if close is None:
+                return False
+            if close + 1 < len(pre_return):
+                nxt = pre_return[close + 1]
+                if nxt.value in {".", "?.", "+", "-", "plus", "minus"}:
+                    return False
+                if nxt.line == pre_return[close].line and nxt.value != ";":
+                    return False
+            if not _is_expected_visible_filter(pre_return[rhs_start : close + 1]):
+                return False
+            found = True
+    return found
+
+
+def _has_shadowing_or_assignment(tokens, name):
+    """Return True when `name` is redeclared with val/var or assigned in `tokens`."""
+    for index, token in enumerate(tokens):
+        if token.kind != "symbol" or token.value != name:
+            continue
+        prev = tokens[index - 1] if index > 0 else None
+        nxt = tokens[index + 1] if index + 1 < len(tokens) else None
+        if prev is not None and prev.kind == "symbol" and prev.value in {"val", "var"}:
+            return True
+        if nxt is not None and nxt.value == "=":
+            return True
+    return False
+
+
+def _matching_key_calls(tokens, function_name, key):
+    """Return argument token lists for every call `function_name(key, ...)` in `tokens`."""
+    matches = []
+    for open_index in calls_named(tokens, function_name):
+        arguments = call_arguments(tokens, open_index)
+        if (
+            arguments
+            and len(arguments) == 2
+            and len(arguments[0]) == 1
+            and arguments[0][0].kind == "string"
+            and arguments[0][0].value == key
+        ):
+            matches.append(arguments[1])
+    return matches
+
+
+def _has_capability_declaration(json_body, capability):
+    """Require a unique top-level `putStringArray("capabilities", listOf(... capability ...))`."""
+    if len(_matching_key_calls(json_body, "putStringArray", "capabilities")) != 1:
+        return False
+    cap_calls = []
+    for open_index in _top_level_calls(json_body, "putStringArray"):
+        arguments = call_arguments(json_body, open_index)
+        if (
+            arguments
+            and len(arguments) == 2
+            and len(arguments[0]) == 1
+            and arguments[0][0].kind == "string"
+            and arguments[0][0].value == "capabilities"
+        ):
+            cap_calls.append(arguments[1])
+    if len(cap_calls) != 1:
+        return False
+    value_tokens = cap_calls[0]
+    if (
+        len(value_tokens) < 3
+        or value_tokens[0].kind != "symbol"
+        or value_tokens[0].value != "listOf"
+        or value_tokens[1].value != "("
+        or _matching_delimiter(value_tokens, 1, "(", ")") != len(value_tokens) - 1
+    ):
+        return False
+    list_args = call_arguments(value_tokens, 1)
+    if not list_args:
+        return False
+    return any(
+        len(arg) == 1 and arg[0].kind == "string" and arg[0].value == capability
+        for arg in list_args
+    )
+
+
+def _check_catalog_protocol_overload(parameter_tokens, body):
+    default_proto = _catalog_protocol_default(parameter_tokens)
+    if default_proto != ACP_PROTOCOL:
+        return f'catalogJson(ctx) default protocolVersion must be "{ACP_PROTOCOL}", got {default_proto!r}'
+    returned = _returned_json_object_body(body)
+    if returned is None:
+        return "catalogJson(ctx) must return a single jsonObject { ... } block"
+    pre_return, json_body = returned
+    if _has_shadowing_or_assignment(list(pre_return) + list(json_body), "protocolVersion"):
+        return "catalogJson(ctx) must not shadow or reassign protocolVersion"
+    if len(_matching_key_calls(json_body, "put", "protocol")) != 1:
+        return 'catalogJson(ctx) must emit a single put("protocol", protocolVersion)'
+    protocol_puts = []
+    for open_index in _top_level_calls(json_body, "put"):
+        arguments = call_arguments(json_body, open_index)
+        if (
+            arguments
+            and len(arguments) == 2
+            and len(arguments[0]) == 1
+            and arguments[0][0].kind == "string"
+            and arguments[0][0].value == "protocol"
+        ):
+            protocol_puts.append(arguments[1])
+    if (
+        len(protocol_puts) != 1
+        or len(protocol_puts[0]) != 1
+        or protocol_puts[0][0].kind != "symbol"
+        or protocol_puts[0][0].value != "protocolVersion"
+    ):
+        return 'catalogJson(ctx) must emit a single put("protocol", protocolVersion)'
+    if not _has_capability_declaration(json_body, ACP_HITL_CAPABILITY):
+        return f'catalogJson(ctx) must declare capability "{ACP_HITL_CAPABILITY}"'
+    return None
+
+
+def _check_catalog_self_description_overload(body):
+    returned = _returned_json_object_body(body)
+    if returned is None:
+        return "catalogJson(ctx) must return a single jsonObject { ... } block"
+    pre_return, json_body = returned
+    if _has_shadowing_or_assignment(list(pre_return) + list(json_body), "ctx"):
+        return "catalogJson(ctx) must not shadow or reassign ctx"
+    if not _has_valid_visible_decl(pre_return, json_body):
+        return (
+            "catalogJson(ctx) must filter commands.values with "
+            "policyEngine.isVisibleTo(ctx, it.spec.name) into immutable val visible"
+        )
+    if len(_matching_key_calls(json_body, "put", "count")) != 1:
+        return 'catalogJson(ctx) must emit a single put("count", visible.size)'
+    count_puts = []
+    for open_index in _top_level_calls(json_body, "put"):
+        arguments = call_arguments(json_body, open_index)
+        if (
+            arguments
+            and len(arguments) == 2
+            and len(arguments[0]) == 1
+            and arguments[0][0].kind == "string"
+            and arguments[0][0].value == "count"
+        ):
+            count_puts.append([(t.kind, t.value) for t in arguments[1]])
+    expected_count = [("symbol", "visible"), ("punct", "."), ("symbol", "size")]
+    if count_puts != [expected_count]:
+        return 'catalogJson(ctx) must emit a single put("count", visible.size)'
+    if len(_matching_key_calls(json_body, "putArray", "tools")) != 1:
+        return 'catalogJson(ctx) must emit a single putArray("tools", visible.map { ... })'
+    tools_puts = []
+    for open_index in _top_level_calls(json_body, "putArray"):
+        arguments = call_arguments(json_body, open_index)
+        if (
+            arguments
+            and len(arguments) == 2
+            and len(arguments[0]) == 1
+            and arguments[0][0].kind == "string"
+            and arguments[0][0].value == "tools"
+        ):
+            tools_puts.append(arguments[1])
+    if len(tools_puts) != 1:
+        return 'catalogJson(ctx) must emit a single putArray("tools", visible.map { ... })'
+    tools_arg = tools_puts[0]
+    expected_prefix = [("symbol", "visible"), ("punct", "."), ("symbol", "map")]
+    if (
+        len(tools_arg) < 5
+        or [(t.kind, t.value) for t in tools_arg[:3]] != expected_prefix
+        or tools_arg[3].value != "{"
+        or _matching_delimiter(tools_arg, 3, "{", "}") != len(tools_arg) - 1
+    ):
+        return 'catalogJson(ctx) must pass visible.map { ... } directly to putArray("tools", ...)'
+    return None
+
+
 def check_acp(report, root):
     text = read_text(report, root, ACP_REGISTRY)
     if text is None:
         return None, None
     tokens = kotlin_tokens(text)
-    catalog = function_body(tokens, "catalogJson")
-    if not catalog:
+    overloads = _function_overload_tokens(tokens, "catalogJson")
+    blocks = [
+        (parameters, body)
+        for parameters, body in overloads
+        if body and body[0].value == "{"
+    ]
+    typed = [
+        (parameters, body)
+        for parameters, body in blocks
+        if _has_ctx_parameter([token.value for token in parameters], "ExecutionContext")
+    ]
+    if not overloads:
         report.add("contract.acp.catalog", "missing", "catalogJson() declaration is absent")
-    elif literal_call(catalog, "put", "protocol", ACP_PROTOCOL):
-        report.add(
-            "contract.acp.protocol",
-            "ok",
-            f'catalogJson() declares protocol "{ACP_PROTOCOL}"',
-            protocol=ACP_PROTOCOL,
-        )
-    else:
-        report.add(
-            "contract.acp.protocol",
-            "drift",
-            f'catalogJson() does not declare protocol "{ACP_PROTOCOL}"',
-        )
-
-    if not catalog:
         report.add("contract.acp.selfDescription", "missing", "catalogJson() declaration is absent")
+    elif not typed:
+        reason = "catalogJson(ctx: ExecutionContext, ...) block overload is absent"
+        report.add("contract.acp.protocol", "drift", reason)
+        report.add("contract.acp.selfDescription", "drift", reason)
     else:
-        has_count = literal_call(catalog, "put", "count", ["commands", ".", "size"])
-        has_tools = any(
-            len(arguments) == 2
-            and len(arguments[0]) == 1
-            and arguments[0][0].kind == "string"
-            and arguments[0][0].value == "tools"
-            and [token.value for token in arguments[1][:5]]
-            == ["commands", ".", "values", ".", "map"]
-            for open_index in calls_named(catalog, "putArray")
-            for arguments in [call_arguments(catalog, open_index)]
-            if arguments
-        )
-        if has_count and has_tools:
+        protocol_errors = [
+            error
+            for parameters, body in typed
+            for error in [_check_catalog_protocol_overload(parameters, body)]
+            if error is not None
+        ]
+        if not protocol_errors:
+            report.add(
+                "contract.acp.protocol",
+                "ok",
+                f'catalogJson(ctx) defaults protocolVersion to "{ACP_PROTOCOL}" with capability "{ACP_HITL_CAPABILITY}"',
+                protocol=ACP_PROTOCOL,
+                capability=ACP_HITL_CAPABILITY,
+            )
+        else:
+            report.add(
+                "contract.acp.protocol",
+                "drift",
+                protocol_errors[0],
+            )
+
+        self_desc_errors = [
+            error
+            for _, body in typed
+            for error in [_check_catalog_self_description_overload(body)]
+            if error is not None
+        ]
+        if not self_desc_errors:
             report.add(
                 "contract.acp.selfDescription",
                 "ok",
-                "catalogJson() exposes protocol, command count and tools",
+                "catalogJson(ctx) exposes protocol, visible.size count, capabilities and visible.map tools",
             )
         else:
             report.add(
                 "contract.acp.selfDescription",
                 "drift",
-                "catalogJson() must expose protocol, commands.size as count, and tools",
+                self_desc_errors[0],
             )
 
     commands, parse_error = registered_acp_commands(tokens)

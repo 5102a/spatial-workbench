@@ -1194,6 +1194,21 @@ class SpatialAgentCoordinator {}
             "bool_equality_reversed": "if (false == true) {",
             "bool_inequality": "if (true != true) {",
             "negated_bool_equality": "if (!(true == true)) {",
+            "parenthesised_bool_equality": "if ((true) == false) {",
+            "parenthesised_both_sides": "if ((true) == (false)) {",
+            "right_parenthesised": "if (true == (false)) {",
+            "chained_equality": "if (true == true == false) {",
+            "parenthesised_chained_equality": "if ((true == true) == false) {",
+            "parenthesised_conjunction": "if ((true && true) == false) {",
+            "infix_and": "if (true and false) {",
+            "infix_or_eq_false": "if (true or false == false) {",
+            "eq_infix_or_false": "if (false == true or true) {",
+            "infix_xor": "if (true xor true) {",
+            "equals_call": "if (true.equals(false)) {",
+            "not_call": "if (true.not()) {",
+            "parenthesised_equals_call": "if ((true).equals(false)) {",
+            "nested_parenthesised_negation": "if (!((true == true))) {",
+            "negated_or": "if (!(true || false)) {",
         }
         for name, condition in conditions.items():
             with self.subTest(case=name):
@@ -1223,10 +1238,20 @@ class SpatialAgentCoordinator {}
 
     def test_constant_true_conditions_keep_bridge_evidence(self):
         for condition in (
+            "if (true) {",
             "if (true && true) {",
             "if (true == true) {",
             "if (false != true) {",
             "if (!(false == true)) {",
+            "if ((true) == true) {",
+            "if ((true == true) == true) {",
+            "if ((true && true) == true) {",
+            "if (true and true) {",
+            "if (true xor false) {",
+            "if (true or false) {",
+            "if (true.equals(true)) {",
+            "if (false.not()) {",
+            "if (!(false || false)) {",
         ):
             with self.subTest(condition=condition):
                 self.write(
@@ -1545,6 +1570,26 @@ class SpatialAgentCoordinator {}
                     1,
                 ),
             ),
+            (
+                "workflow_padded_bash",
+                workflow_source().replace(
+                    "permissions:\n  contents: read\n",
+                    "permissions:\n  contents: read\n"
+                    "defaults:\n  run:\n    shell: \" bash \"\n",
+                    1,
+                ),
+            ),
+            (
+                "job_padded_bash",
+                workflow_source().replace(
+                    "  android:\n    name: Android unit tests, lint and debug APK\n"
+                    "    runs-on: ubuntu-24.04\n",
+                    "  android:\n    name: Android unit tests, lint and debug APK\n"
+                    "    runs-on: ubuntu-24.04\n"
+                    "    defaults:\n      run:\n        shell: \" bash \"\n",
+                    1,
+                ),
+            ),
         )
         for name, text in cases:
             with self.subTest(case=name):
@@ -1628,6 +1673,315 @@ class SpatialAgentCoordinator {}
                     item["problems"],
                 )
                 self.assertFalse(report.ok, name)
+
+    def test_preflight_pinned_artifact_checks_require_f_and_failure_exit(self):
+        pom_line = '          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.pom" ]]; then\n'
+        pom_block = (
+            '          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.pom" ]]; then\n'
+            '            echo "::error::Missing POM aether-client-sdk-0.8.4.pom."\n'
+            "            exit 1\n"
+            "          fi\n"
+        )
+        archive_line = (
+            '          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.aar"'
+            ' && ! -f "$sdk_dir/aether-client-sdk-0.8.4.jar" ]]; then\n'
+        )
+        archive_block = (
+            archive_line
+            + '            echo "::error::Missing AAR/JAR aether-client-sdk-0.8.4.aar or .jar."\n'
+            "            exit 1\n"
+            "          fi\n"
+        )
+        self.assertIn(pom_block, workflow_source())
+        self.assertIn(archive_block, workflow_source())
+        cases = (
+            (
+                "directory_pom",
+                pom_line,
+                '          if [[ ! -d "$sdk_dir/aether-client-sdk-0.8.4.pom" ]]; then\n',
+            ),
+            (
+                "directory_archives",
+                archive_line,
+                '          if [[ ! -d "$sdk_dir/aether-client-sdk-0.8.4.aar"'
+                ' && ! -d "$sdk_dir/aether-client-sdk-0.8.4.jar" ]]; then\n',
+            ),
+            (
+                "echo_only_pom",
+                pom_block,
+                '          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.pom" ]]; then\n'
+                '            echo "::error::Missing POM aether-client-sdk-0.8.4.pom."\n'
+                "          fi\n",
+            ),
+            (
+                "exit_after_fi_pom",
+                pom_block,
+                '          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.pom" ]]; then\n'
+                '            echo "::error::Missing POM aether-client-sdk-0.8.4.pom."\n'
+                "          fi\n"
+                "          exit 1\n",
+            ),
+            (
+                "reversed_else_pom",
+                pom_block,
+                '          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.pom" ]]; then\n'
+                '            echo "::error::Missing POM aether-client-sdk-0.8.4.pom."\n'
+                "          else\n"
+                "            exit 1\n"
+                "          fi\n",
+            ),
+        )
+        for name, old, new in cases:
+            with self.subTest(case=name):
+                text = workflow_source().replace(old, new, 1)
+                self.assertNotEqual(text, workflow_source(), name)
+                self.write(".github/workflows/android.yml", text)
+                report = build_report(self.root)
+                item = self.status(report, "contract.android.workflow")
+                self.assertEqual(item["status"], "drift", name)
+                self.assertTrue(
+                    any(
+                        "must check exact pinned artifact files" in problem
+                        for problem in item["problems"]
+                    ),
+                    f"{name}: {item['problems']!r}",
+                )
+                self.assertFalse(report.ok, name)
+        legal = workflow_source().replace(
+            pom_block,
+            '          if [[ -f "$sdk_dir/aether-client-sdk-0.8.4.pom" ]]; then\n'
+            '            echo "Found POM aether-client-sdk-0.8.4.pom."\n'
+            "          else\n"
+            '            echo "::error::Missing POM aether-client-sdk-0.8.4.pom."\n'
+            "            exit 1\n"
+            "          fi\n",
+            1,
+        )
+        self.assertNotEqual(legal, workflow_source())
+        self.write(".github/workflows/android.yml", legal)
+        report = build_report(self.root)
+        self.assertEqual(
+            self.status(report, "contract.android.workflow")["status"], "ok"
+        )
+
+    def test_padded_bash_shell_override_is_rejected(self):
+        text = workflow_source().replace(
+            "      - name: Assert expected APK and verification reports\n        run: |\n",
+            "      - name: Assert expected APK and verification reports\n"
+            '        shell: " bash "\n'
+            "        run: |\n",
+            1,
+        )
+        self.assertNotEqual(text, workflow_source())
+        self.write(".github/workflows/android.yml", text)
+        report = build_report(self.root)
+        item = self.status(report, "contract.android.workflow")
+        self.assertEqual(item["status"], "drift")
+        self.assertTrue(
+            any(
+                "step shell override must keep errexit" in problem
+                for problem in item["problems"]
+            ),
+            item["problems"],
+        )
+
+    def test_a2a_decoy_block_overload_does_not_hide_missing_method(self):
+        decoy = """\
+    fun handleA2aJsonRpc(
+        decoy: String,
+    ): String {
+        val method = decoy
+        return when (method) {
+            "message/send" -> "a"
+            "message/stream" -> "b"
+            "tasks/get" -> "c"
+            "tasks/cancel" -> "d"
+            else -> "x"
+        }
+    }
+
+"""
+        for name, prefix in (
+            ("decoy_overload", decoy),
+            ("dead_decoy_overload", "    if (false) {\n" + decoy + "    }\n"),
+        ):
+            with self.subTest(case=name):
+                source = a2a_source(
+                    [m for m in A2A_METHODS if m != "tasks/cancel"]
+                ).replace(
+                    "    fun handleA2aJsonRpc(\n",
+                    prefix + "    fun handleA2aJsonRpc(\n",
+                    1,
+                )
+                self.write(
+                    "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
+                    "agentcore/loop/PiAgentLoop.kt",
+                    source,
+                )
+                report = build_report(self.root)
+                self.assertFalse(report.ok, name)
+                item = self.status(report, "contract.a2a.jsonRpcMethods")
+                self.assertEqual(item["status"], "drift", name)
+                self.assertEqual(item["missing"], ["tasks/cancel"], name)
+
+    def test_a2a_typed_ctx_overload_is_preferred_over_decoy(self):
+        decoy = """\
+    fun handleA2aJsonRpc(
+        decoy: String,
+    ): String {
+        val method = decoy
+        return when (method) {
+            "message/send" -> "a"
+            "message/stream" -> "b"
+            "tasks/get" -> "c"
+            "tasks/cancel" -> "d"
+            else -> "x"
+        }
+    }
+
+"""
+        source = a2a_source(
+            [m for m in A2A_METHODS if m != "tasks/cancel"]
+        ).replace(
+            "        rawJsonRpc: String,\n        onEvent: (String) -> Unit = {},\n    ): String {\n",
+            "        ctx: ExecutionContext,\n"
+            "        rawJsonRpc: String,\n"
+            "        onEvent: (String) -> Unit = {},\n"
+            "    ): String {\n",
+            1,
+        ).replace(
+            "    fun handleA2aJsonRpc(\n",
+            decoy + "    fun handleA2aJsonRpc(\n",
+            1,
+        )
+        self.assertIn("ctx: ExecutionContext,", source)
+        self.write(
+            "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
+            "agentcore/loop/PiAgentLoop.kt",
+            source,
+        )
+        report = build_report(self.root)
+        self.assertFalse(report.ok)
+        item = self.status(report, "contract.a2a.jsonRpcMethods")
+        self.assertEqual(item["status"], "drift")
+        self.assertEqual(item["missing"], ["tasks/cancel"])
+
+    def test_a2a_dead_branch_and_throw_do_not_satisfy_methods(self):
+        base = a2a_source([m for m in A2A_METHODS if m != "tasks/cancel"])
+        dead_braced = base.replace(
+            '            else -> "unsupported"\n        }',
+            '            else -> "unsupported"\n        }\n'
+            "        if (false) {\n"
+            "            when (method) {\n"
+            '                "tasks/cancel" -> return "dead"\n'
+            "            }\n"
+            "        }\n",
+            1,
+        )
+        dead_unbraced = base.replace(
+            '            else -> "unsupported"\n        }',
+            '            else -> "unsupported"\n        }\n'
+            "        if (false)\n"
+            "            when (method) {\n"
+            '                "tasks/cancel" -> return "dead"\n'
+            "            }\n",
+            1,
+        )
+        throw_first = base.replace(
+            '    ): String {\n        val method = ""',
+            '    ): String {\n        throw IllegalStateException("dead")\n'
+            '        val method = ""',
+            1,
+        )
+        for name, source in (
+            ("dead_braced_when", dead_braced),
+            ("dead_unbraced_when", dead_unbraced),
+            ("throw_before_when", throw_first),
+        ):
+            with self.subTest(case=name):
+                self.assertNotEqual(source, base, name)
+                self.write(
+                    "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
+                    "agentcore/loop/PiAgentLoop.kt",
+                    source,
+                )
+                report = build_report(self.root)
+                self.assertFalse(report.ok, name)
+                item = self.status(report, "contract.a2a.jsonRpcMethods")
+                if name == "throw_before_when":
+                    self.assertEqual(item["status"], "missing", name)
+                    self.assertEqual(set(item["missing"]), set(A2A_METHODS), name)
+                else:
+                    self.assertEqual(item["status"], "drift", name)
+                    self.assertEqual(item["missing"], ["tasks/cancel"], name)
+
+    def test_a2a_nested_ctx_param_and_multiline_if_throw_are_handled(self):
+        nested_ctx_decoy = """\
+    fun handleA2aJsonRpc(
+        decoy: String,
+        onEvent: (ctx: ExecutionContext) -> Unit = {},
+    ): String {
+        return when (decoy) {
+            "message/send" -> "a"
+            "message/stream" -> "b"
+            "tasks/get" -> "c"
+            "tasks/cancel" -> "d"
+            else -> "x"
+        }
+    }
+
+"""
+        missing_source = a2a_source(
+            [m for m in A2A_METHODS if m != "tasks/cancel"]
+        ).replace(
+            "    fun handleA2aJsonRpc(\n",
+            nested_ctx_decoy + "    fun handleA2aJsonRpc(\n",
+            1,
+        )
+        self.write(
+            "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
+            "agentcore/loop/PiAgentLoop.kt",
+            missing_source,
+        )
+        report = build_report(self.root)
+        item = self.status(report, "contract.a2a.jsonRpcMethods")
+        self.assertEqual(item["status"], "drift")
+        self.assertEqual(item["missing"], ["tasks/cancel"])
+
+        guarded_throw_ok = a2a_source(A2A_METHODS).replace(
+            '    ): String {\n        val method = ""',
+            '    ): String {\n        if (false == true)\n'
+            '            throw IllegalStateException("unreachable")\n'
+            '        if (rawJsonRpc.isEmpty())\n'
+            '            throw IllegalArgumentException("empty")\n'
+            '        val method = ""',
+            1,
+        )
+        self.write(
+            "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
+            "agentcore/loop/PiAgentLoop.kt",
+            guarded_throw_ok,
+        )
+        report = build_report(self.root)
+        self.assertEqual(
+            self.status(report, "contract.a2a.jsonRpcMethods")["status"], "ok"
+        )
+
+        empty_string_expr_ok = a2a_source(A2A_METHODS).replace(
+            "    fun handleA2aJsonRpc(\n",
+            '    fun handleA2aJsonRpc(x: Int): String = handleA2aJsonRpc("")\n\n'
+            "    fun handleA2aJsonRpc(\n",
+            1,
+        )
+        self.write(
+            "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
+            "agentcore/loop/PiAgentLoop.kt",
+            empty_string_expr_ok,
+        )
+        report = build_report(self.root)
+        self.assertEqual(
+            self.status(report, "contract.a2a.jsonRpcMethods")["status"], "ok"
+        )
 
     def test_missing_files_and_android_workflow_are_reported(self):
         (self.root / "apps/agent-workbench/gradlew").unlink()

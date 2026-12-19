@@ -184,9 +184,9 @@ def call_arguments(tokens, open_index):
     current = []
     depth = 0
     for token in tokens[open_index + 1:]:
-        if token.value in "([{":
+        if token.value in {"(", "[", "{"}:
             depth += 1
-        elif token.value in ")]}":
+        elif token.value in {")", "]", "}"}:
             if depth == 0:
                 if token.value != ")":
                     return None
@@ -264,15 +264,15 @@ def put_method_branch(tokens, get_method, cancel_method):
     return False
 
 
-def function_bodies(tokens, name):
-    """Return the body token slices of every `fun <name>` overload in ``tokens``.
+def function_overloads(tokens, name):
+    """Return ``(parameter_values, body)`` pairs for every `fun <name>` overload.
 
     Both block bodies and expression bodies are included. An expression body keeps
     its trailing lambda (for example `= jsonObject { ... }`) so callers can inspect
     the calls inside it, while a default argument's `{}` never leaks into another
     overload's range.
     """
-    bodies = []
+    overloads = []
     index = 0
     while index < len(tokens) - 1:
         if (
@@ -284,10 +284,12 @@ def function_bodies(tokens, name):
             index += 1
             continue
         scan = index + 2
+        parameters = []
         if scan < len(tokens) and tokens[scan].value == "(":
             close = closing_delimiter(tokens, scan)
             if close is None:
                 break
+            parameters = [token.value for token in tokens[scan + 1 : close]]
             scan = close + 1
         opener = None
         while scan < len(tokens):
@@ -297,7 +299,7 @@ def function_bodies(tokens, name):
                 break
             if value == "=":
                 end = _expression_end(tokens, scan + 1)
-                bodies.append(tokens[scan + 1 : end + 1])
+                overloads.append((parameters, tokens[scan + 1 : end + 1]))
                 index = max(end + 1, scan + 1)
                 break
             if value in _DECLARATION_BOUNDARIES:
@@ -310,20 +312,79 @@ def function_bodies(tokens, name):
             continue
         body = function_body_like(tokens, opener)
         if body is not None:
-            bodies.append(body)
+            overloads.append((parameters, body))
             index = opener + len(body)
         else:
             index = opener + 1
-    return bodies
+    return overloads
+
+
+def function_bodies(tokens, name):
+    """Return the body token slices of every `fun <name>` overload in ``tokens``."""
+    return [body for _, body in function_overloads(tokens, name)]
+
+
+def _has_ctx_parameter(parameters, type_name=None):
+    """Return True when a top-level parameter declares `ctx` with the given type."""
+    values = list(parameters)
+    depth = 0
+    for index, value in enumerate(values):
+        if value in {"(", "[", "{", "<"}:
+            depth += 1
+            continue
+        if value in {")", "]", "}"}:
+            depth = max(0, depth - 1)
+            continue
+        if value == ">" and (index == 0 or values[index - 1] != "-"):
+            depth = max(0, depth - 1)
+            continue
+        if (
+            depth != 0
+            or value != "ctx"
+            or index + 1 >= len(values)
+            or values[index + 1] != ":"
+        ):
+            continue
+        if index > 0 and values[index - 1] != ",":
+            continue
+        if type_name is None:
+            return True
+        position = index + 2
+        type_depth = 0
+        while position < len(values):
+            token = values[position]
+            if token in {"(", "[", "{", "<"}:
+                type_depth += 1
+            elif token in {")", "]", "}"}:
+                type_depth = max(0, type_depth - 1)
+            elif token == ">" and values[position - 1] != "-":
+                type_depth = max(0, type_depth - 1)
+            elif type_depth == 0 and token in {",", "="}:
+                break
+            elif type_depth == 0 and token == type_name:
+                return True
+            position += 1
+    return False
 
 
 def function_body(tokens, name):
-    """Return a block body when present, otherwise the first expression body."""
-    bodies = function_bodies(tokens, name)
-    for body in bodies:
+    """Return a block body when present, otherwise the first expression body.
+
+    A block overload declaring `ctx: ExecutionContext` wins over any other
+    overload so an earlier decoy overload cannot shadow the real handler.
+    """
+    overloads = function_overloads(tokens, name)
+    for parameters, body in overloads:
+        if (
+            body
+            and body[0].value == "{"
+            and _has_ctx_parameter(parameters, "ExecutionContext")
+        ):
+            return body
+    for _, body in overloads:
         if body and body[0].value == "{":
             return body
-    return bodies[0] if bodies else []
+    return overloads[0][1] if overloads else []
 
 
 def function_tokens(tokens, name):
@@ -360,9 +421,9 @@ def function_tokens(tokens, name):
         for token in tokens[scan + 1:]:
             if not body and token.line > body_line:
                 body_line = token.line
-            if token.value in "([{":
+            if token.value in {"(", "[", "{"}:
                 depth += 1
-            elif token.value in ")]}":
+            elif token.value in {")", "]", "}"}:
                 if depth == 0:
                     break
                 depth -= 1
@@ -428,9 +489,9 @@ def _expression_end(tokens, start):
     continuation = {".", "?", ":", "+", "-", "*", "/", "%", "&&", "||", "=", "->"}
     for index in range(start, len(tokens)):
         token = tokens[index]
-        if token.value in "([{":
+        if token.value in {"(", "[", "{"}:
             depth += 1
-        elif token.value in ")]}":
+        elif token.value in {")", "]", "}"}:
             if depth == 0:
                 return end
             depth -= 1
@@ -536,9 +597,9 @@ def _property_end(tokens, start):
     for index in range(start, len(tokens)):
         token = tokens[index]
         value = token.value
-        if value in "([{":
+        if value in {"(", "[", "{"}:
             depth += 1
-        elif value in ")]}":
+        elif value in {")", "]", "}"}:
             if depth == 0:
                 return end
             depth -= 1
@@ -885,7 +946,7 @@ def _defaults_shell_problem(defaults, label):
     if "shell" not in run_defaults:
         return None
     shell = run_defaults.get("shell")
-    if not isinstance(shell, str) or shell.strip() != "bash":
+    if not isinstance(shell, str) or shell != "bash":
         return f"{label} defaults.run.shell must keep errexit: {shell!r}"
     return None
 
@@ -951,24 +1012,59 @@ def _preflight_guards_dependency(run):
     return guarded
 
 
+def _pinned_artifact_kinds(condition):
+    """Return pinned artifact kinds checked by an exact `-f` condition."""
+    if re.search(r"(?:^|\s)-(?:d|e|s)\b", condition):
+        return set()
+    if not re.search(r"(?:^|\s)-f\b", condition):
+        return set()
+    kinds = set()
+    if PINNED_SDK_POM in condition:
+        kinds.add("pom")
+    if any(archive in condition for archive in PINNED_SDK_ARCHIVES):
+        kinds.add("archive")
+    return kinds
+
+
 def _preflight_checks_pinned_artifacts(run):
-    """Return True when the preflight tests the exact pinned artifact filenames."""
-    conditions = [
-        stripped
-        for stripped, _ in _shell_lines(run)
-        if re.match(r"^(if|elif|while|until)\s+", stripped)
-        or re.search(r"(?:^|\s)(?:test|\[\[?)\s+", stripped)
-    ]
-    existence = re.compile(r"(?:^|\s)-(?:d|e|f|s)\b|\btest\b")
-    pom_ok = any(
-        PINNED_SDK_POM in line and existence.search(line) for line in conditions
-    )
-    archive_ok = any(
-        any(archive in line for archive in PINNED_SDK_ARCHIVES)
-        and existence.search(line)
-        for line in conditions
-    )
-    return pom_ok and archive_ok
+    """Return True when exact pinned files are tested with `-f` and guarded by `exit 1`.
+
+    Each exact artifact test must sit in a real branch whose failure path runs
+    `exit 1`, so an `echo`-only or directory (`-d`) test cannot satisfy H1.
+    """
+    lines = _shell_lines(run)
+    branch_pattern = r"^(if|elif|while|until)\s+(.+?)(?:;\s*)?then\s*$"
+    frames = []
+    guarded = set()
+    for stripped, unquoted in lines:
+        structure = re.match(branch_pattern, unquoted)
+        if structure:
+            content = re.match(branch_pattern, stripped)
+            condition = (content or structure).group(2)
+            frame = {
+                "kinds": _pinned_artifact_kinds(condition),
+                "negated": bool(re.search(r"(?:^|[\s\[\(])!\s", condition)),
+                "branch": "then",
+            }
+            if structure.group(1) == "elif" and frames:
+                frames[-1] = frame
+            else:
+                frames.append(frame)
+            continue
+        text = unquoted.strip()
+        if text == "else" and frames:
+            frames[-1]["branch"] = "else"
+            continue
+        if re.match(r"^fi\b", text):
+            if frames:
+                frames.pop()
+            continue
+        if re.match(r"^exit\s+1\b", text):
+            for frame in frames:
+                failure_branch = "then" if frame["negated"] else "else"
+                if frame["branch"] == failure_branch:
+                    guarded.update(frame["kinds"])
+    return {"pom", "archive"} <= guarded
 
 
 def exit_capture_problems(run):
@@ -1049,9 +1145,9 @@ def _brace_scope(tokens, opening):
     depth = 0
     while scan >= 0:
         value = tokens[scan].value
-        if value in ")]":
+        if value in {")", "]"}:
             depth += 1
-        elif value in "([":
+        elif value in {"(", "["}:
             if depth == 0:
                 break
             depth -= 1
@@ -1266,6 +1362,21 @@ def _literal_atom(atoms, index):
     return _UNKNOWN, index
 
 
+def _equals_literals(left, right):
+    """Fold `left.equals(right)` for known literals; return None when unknown."""
+    if left is None or right is None:
+        return None
+    if left is _UNKNOWN or right is _UNKNOWN:
+        return None
+    if isinstance(left, bool) != isinstance(right, bool):
+        return None
+    if isinstance(left, str) != isinstance(right, str):
+        return None
+    if isinstance(left, (bool, str, int, float)):
+        return left == right
+    return None
+
+
 def _parse_primary(atoms, index):
     if index >= len(atoms):
         return None, index
@@ -1274,34 +1385,100 @@ def _parse_primary(atoms, index):
         inner, index = _parse_or(atoms, index + 1)
         if index >= len(atoms) or atoms[index] != ("op", ")"):
             return None, index
-        return inner, index + 1
-    left, next_index = _literal_atom(atoms, index)
-    if left is _UNKNOWN:
-        return None, index + 1
-    if (
-        next_index + 1 < len(atoms)
-        and atoms[next_index][0] == "op"
-        and atoms[next_index][1] in _COMPARISON_OPERATORS
-    ):
-        right, after = _literal_atom(atoms, next_index + 1)
-        if right is not _UNKNOWN:
-            return _compare_literals(left, right, atoms[next_index][1]), after
-    if isinstance(left, bool):
-        return left, next_index
-    return None, next_index
+        result = inner
+        index += 1
+    else:
+        result, index = _literal_atom(atoms, index)
+        if result is _UNKNOWN:
+            return None, index + 1
+    # Postfix `.equals(...)` and `.not()` chains fold literal boolean logic.
+    while index + 2 < len(atoms) and atoms[index] == ("op", "."):
+        if (
+            atoms[index + 1] == ("symbol", "equals")
+            and atoms[index + 2] == ("op", "(")
+        ):
+            argument, after = _parse_or(atoms, index + 3)
+            if after >= len(atoms) or atoms[after] != ("op", ")"):
+                return None, after
+            result = _equals_literals(result, argument)
+            index = after + 1
+            continue
+        if (
+            atoms[index + 1] == ("symbol", "not")
+            and atoms[index + 2] == ("op", "(")
+            and index + 3 < len(atoms)
+            and atoms[index + 3] == ("op", ")")
+        ):
+            result = not result if (result is True or result is False) else None
+            index += 4
+            continue
+        break
+    return result, index
 
 
 def _parse_unary(atoms, index):
     if index < len(atoms) and atoms[index] == ("op", "!"):
         value, index = _parse_unary(atoms, index + 1)
-        return (None if value is None else not value), index
+        if value is True or value is False:
+            return not value, index
+        return None, index
     return _parse_primary(atoms, index)
 
 
-def _parse_and(atoms, index):
+def _parse_infix(atoms, index):
+    """Fold Kotlin infix `and`/`or`/`xor`, which bind tighter than `==` and `&&`."""
     value, index = _parse_unary(atoms, index)
-    while index < len(atoms) and atoms[index] == ("op", "&&"):
+    while index < len(atoms) and atoms[index] in {
+        ("symbol", "and"),
+        ("symbol", "or"),
+        ("symbol", "xor"),
+    }:
+        operator = atoms[index][1]
         right, index = _parse_unary(atoms, index + 1)
+        if operator == "xor":
+            if (value is True or value is False) and (
+                right is True or right is False
+            ):
+                value = value != right
+            else:
+                value = None
+        elif operator == "or":
+            if value is True or right is True:
+                value = True
+            elif value is False and right is False:
+                value = False
+            else:
+                value = None
+        elif value is False or right is False:
+            value = False
+        elif value is True and right is True:
+            value = True
+        else:
+            value = None
+    return value, index
+
+
+def _parse_comparison(atoms, index):
+    value, index = _parse_infix(atoms, index)
+    while (
+        index + 1 < len(atoms)
+        and atoms[index][0] == "op"
+        and atoms[index][1] in _COMPARISON_OPERATORS
+    ):
+        operator = atoms[index][1]
+        right, after = _parse_infix(atoms, index + 1)
+        index = after
+        if value is None or right is None:
+            value = None
+        else:
+            value = _compare_literals(value, right, operator)
+    return value, index
+
+
+def _parse_and(atoms, index):
+    value, index = _parse_comparison(atoms, index)
+    while index < len(atoms) and atoms[index] == ("op", "&&"):
+        right, index = _parse_comparison(atoms, index + 1)
         if value is False or right is False:
             value = False
         elif value is True and right is True:
@@ -1330,7 +1507,9 @@ def _fold_condition(tokens):
     if not atoms:
         return None
     value, index = _parse_or(atoms, 0)
-    return value if index == len(atoms) else None
+    if index != len(atoms) or not (value is True or value is False):
+        return None
+    return value
 
 
 def _constant_false_condition(tokens, open_index):
@@ -1341,12 +1520,58 @@ def _constant_false_condition(tokens, open_index):
     return _fold_condition(tokens[open_index + 1:close]) is False
 
 
+def _skip_unbraced_statement(tokens, start):
+    """Return the index just past a single unbraced statement starting at ``start``."""
+    if start >= len(tokens):
+        return start
+    index = start
+    depth = 0
+    start_line = tokens[start].line
+    while index < len(tokens):
+        token = tokens[index]
+        value = token.value
+        closing = False
+        if value in {"(", "[", "{"}:
+            depth += 1
+        elif value in {")", "]", "}"}:
+            if depth == 0:
+                return index
+            depth -= 1
+            closing = True
+        elif depth == 0 and value == ";":
+            return index + 1
+        if (
+            depth == 0
+            and index > start
+            and token.line > start_line
+            and not closing
+        ):
+            previous = tokens[index - 1].value
+            if previous not in {
+                ".",
+                "?.",
+                ":",
+                "+",
+                "-",
+                "*",
+                "/",
+                "%",
+                "&&",
+                "||",
+                "=",
+                "->",
+                ",",
+            }:
+                return index
+        index += 1
+    return index
+
+
 def strip_dead_branches(tokens):
     """Drop `if (false) { ... }` / `while (false) { ... }` branches from a token list.
 
     Constant-false branches never execute, so evidence placed inside them must
-    not satisfy a contract.  An unbraced dead branch is dropped to the end of
-    its source line.
+    not satisfy a contract.  An unbraced dead branch drops its whole statement.
     """
     result = []
     index = 0
@@ -1367,11 +1592,93 @@ def strip_dead_branches(tokens):
                         return result
                     index = end + 1
                     continue
-                line = tokens[close].line
-                index = close + 1
-                while index < len(tokens) and tokens[index].line == line:
-                    index += 1
+                index = _skip_unbraced_statement(tokens, body)
                 continue
+        result.append(token)
+        index += 1
+    return result
+
+
+_THROW_CONTINUATION = {
+    ".",
+    "?.",
+    ":",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "&&",
+    "||",
+    "=",
+    "->",
+    ",",
+    "(",
+    "[",
+    "{",
+    "?",
+    "==",
+    "!=",
+    "<",
+    ">",
+    "<=",
+    ">=",
+    "!",
+    "else",
+}
+
+
+def _is_statement_start(tokens, index):
+    if index == 0:
+        return True
+    previous = tokens[index - 1]
+    if previous.value in {"{", "}", ";"}:
+        return True
+    if tokens[index].line <= previous.line or previous.value in _THROW_CONTINUATION:
+        return False
+    if previous.value == ")":
+        depth = 0
+        for scan in range(index - 1, -1, -1):
+            value = tokens[scan].value
+            if value == ")":
+                depth += 1
+            elif value == "(":
+                depth -= 1
+                if depth == 0:
+                    if (
+                        scan > 0
+                        and tokens[scan - 1].kind == "symbol"
+                        and tokens[scan - 1].value in {"if", "while", "for"}
+                    ):
+                        return False
+                    break
+    return True
+
+
+def strip_unreachable_after_throw(tokens):
+    """Drop statements after a statement-level `throw` up to its block's end."""
+    result = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if (
+            token.kind == "symbol"
+            and token.value == "throw"
+            and _is_statement_start(tokens, index)
+        ):
+            depth = 0
+            scan = index + 1
+            while scan < len(tokens):
+                value = tokens[scan].value
+                if value in {"(", "[", "{"}:
+                    depth += 1
+                elif value in {")", "]", "}"}:
+                    if depth == 0:
+                        break
+                    depth -= 1
+                scan += 1
+            index = scan
+            continue
         result.append(token)
         index += 1
     return result
@@ -1730,9 +2037,9 @@ def closing_delimiter(tokens, open_index):
     """Return the index matching an opening bracket/parenthesis/brace, if any."""
     depth = 0
     for index in range(open_index, len(tokens)):
-        if tokens[index].value in "([{":
+        if tokens[index].value in {"(", "[", "{"}:
             depth += 1
-        elif tokens[index].value in ")]}":
+        elif tokens[index].value in {")", "]", "}"}:
             depth -= 1
             if depth == 0:
                 return index
@@ -1888,54 +2195,93 @@ def check_acp(report, root):
     return commands, tokens
 
 
+def _a2a_handler_bodies(tokens):
+    """Return reachable block bodies for the real `handleA2aJsonRpc` overloads.
+
+    Overloads taking `ctx: ExecutionContext` are the real handler; if none exist
+    (small fixtures), overloads taking any `ctx` parameter, then every block
+    overload are considered. Callers intersect the methods found in every
+    considered body so an earlier decoy overload cannot mask a missing method.
+    """
+    overloads = function_overloads(tokens, "handleA2aJsonRpc")
+    blocks = [
+        (parameters, body)
+        for parameters, body in overloads
+        if body and body[0].value == "{"
+    ]
+    typed = [
+        body
+        for parameters, body in blocks
+        if _has_ctx_parameter(parameters, "ExecutionContext")
+    ]
+    if typed:
+        return typed
+    ctx_any = [body for parameters, body in blocks if _has_ctx_parameter(parameters)]
+    if ctx_any:
+        return ctx_any
+    return [body for _, body in blocks]
+
+
 def check_a2a(report, root):
     text = read_text(report, root, A2A_RUNTIME)
     if text is None:
         return
-    tokens = kotlin_tokens(text)
-    handler = function_body(tokens, "handleA2aJsonRpc") or []
-    methods = set()
+    tokens = strip_unreachable_after_throw(
+        strip_dead_branches(kotlin_tokens(text))
+    )
+    handlers = _a2a_handler_bodies(tokens)
+    method_sets = []
     found_when = False
-    for branch_index in range(len(handler) - 1):
-        if handler[branch_index].value != "when" or handler[branch_index + 1].value != "(":
-            continue
-        found_when = True
-        depth = 0
-        body = None
-        for position in range(branch_index + 1, len(handler)):
-            if handler[position].value == "(":
-                depth += 1
-            elif handler[position].value == ")":
-                depth -= 1
-            elif depth == 0 and handler[position].value == "{":
-                body = function_body_like(handler, position)
-                break
-        if body is None:
-            continue
-        for index, token in enumerate(body):
-            if token.kind != "string" or token.value not in A2A_METHODS:
-                continue
-            next_index = index + 1
-            branch_values = [token.value]
-            while not (next_index < len(body) and body[next_index].value == "->"):
-                if not (
-                    next_index < len(body)
-                    and (
-                        body[next_index].kind == "string"
-                        or body[next_index].value == ","
-                    )
-                ):
-                    branch_values = []
-                    break
-                if body[next_index].kind == "string":
-                    branch_values.append(body[next_index].value)
-                next_index += 1
+    for handler in handlers:
+        handler = strip_unreachable_after_throw(handler)
+        methods = set()
+        for branch_index in range(len(handler) - 1):
             if (
-                branch_values
-                and next_index < len(body)
-                and body[next_index].value == "->"
+                handler[branch_index].value != "when"
+                or handler[branch_index + 1].value != "("
             ):
-                methods.update(branch_values)
+                continue
+            found_when = True
+            depth = 0
+            body = None
+            for position in range(branch_index + 1, len(handler)):
+                if handler[position].value == "(":
+                    depth += 1
+                elif handler[position].value == ")":
+                    depth -= 1
+                elif depth == 0 and handler[position].value == "{":
+                    body = function_body_like(handler, position)
+                    break
+            if body is None:
+                continue
+            for index, token in enumerate(body):
+                if token.kind != "string" or token.value not in A2A_METHODS:
+                    continue
+                next_index = index + 1
+                branch_values = [token.value]
+                while not (
+                    next_index < len(body) and body[next_index].value == "->"
+                ):
+                    if not (
+                        next_index < len(body)
+                        and (
+                            body[next_index].kind == "string"
+                            or body[next_index].value == ","
+                        )
+                    ):
+                        branch_values = []
+                        break
+                    if body[next_index].kind == "string":
+                        branch_values.append(body[next_index].value)
+                    next_index += 1
+                if (
+                    branch_values
+                    and next_index < len(body)
+                    and body[next_index].value == "->"
+                ):
+                    methods.update(branch_values)
+        method_sets.append(methods)
+    methods = set.intersection(*method_sets) if method_sets else set()
     missing_methods = [method for method in A2A_METHODS if method not in methods]
     if missing_methods:
         report.add(
@@ -2345,7 +2691,9 @@ def check_android_build(report, root):
             if "continue-on-error" in step and step.get("continue-on-error") is not False:
                 problems.append(f"job {job_id} continue-on-error must be false or absent")
             shell = step.get("shell")
-            if shell is not None and str(shell).strip() != "bash":
+            if shell is not None and (
+                not isinstance(shell, str) or shell != "bash"
+            ):
                 problems.append(
                     f"job {job_id} step shell override must keep errexit: {shell!r}"
                 )

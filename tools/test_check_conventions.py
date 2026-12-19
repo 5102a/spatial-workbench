@@ -8,7 +8,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from check_conventions import check, create_branch, event_range, git, valid_branch, valid_title
+try:
+    from .check_conventions import check, create_branch, event_range, git, valid_branch, valid_title
+except ImportError:
+    from check_conventions import check, create_branch, event_range, git, valid_branch, valid_title
 
 
 class NamesTest(unittest.TestCase):

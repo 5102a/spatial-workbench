@@ -1,25 +1,41 @@
 """Offline tests for the contract matrix checker."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from check_contract_matrix import (
-    A2A_BASELINE,
-    A2A_METHODS,
-    ACP_COMMAND_COUNT,
-    ACP_COMMANDS,
-    ACP_PROTOCOL,
-    AETHER_SDK_VERSION,
-    GATEWAY_ADDRESS,
-    MCP_METHODS,
-    MCP_PROTOCOL_VERSION,
-    TUNNEL_ALPN,
-    build_report,
-)
+try:
+    from .check_contract_matrix import (
+        A2A_BASELINE,
+        A2A_METHODS,
+        ACP_COMMAND_COUNT,
+        ACP_COMMANDS,
+        ACP_PROTOCOL,
+        AETHER_SDK_VERSION,
+        GATEWAY_ADDRESS,
+        MCP_METHODS,
+        MCP_PROTOCOL_VERSION,
+        TUNNEL_ALPN,
+        build_report,
+    )
+except ImportError:
+    from check_contract_matrix import (
+        A2A_BASELINE,
+        A2A_METHODS,
+        ACP_COMMAND_COUNT,
+        ACP_COMMANDS,
+        ACP_PROTOCOL,
+        AETHER_SDK_VERSION,
+        GATEWAY_ADDRESS,
+        MCP_METHODS,
+        MCP_PROTOCOL_VERSION,
+        TUNNEL_ALPN,
+        build_report,
+    )
 
 VERSION_CATALOG_TEXT = f"""\
 [versions]
@@ -32,12 +48,34 @@ aether-client-sdk = {{ group = "com.aetherdesk", name = "aether-client-sdk", ver
 """
 
 
-def acp_source(commands, protocol=ACP_PROTOCOL):
-    registrations = "\n".join(
-        f'        register(name = "{name}", effect = AcpEffectClass.READ, '
-        f'description = "test", schema = emptySchema()) {{ }}'
-        for name in commands
-    )
+def acp_source(
+    commands,
+    protocol=ACP_PROTOCOL,
+    bridge=True,
+    bridge_style="real",
+):
+    registrations = []
+    for name in commands:
+        lambda_body = " { }"
+        if name == "a2a.discover_agents":
+            if bridge and bridge_style == "real":
+                lambda_body = " { args -> val agents = host.discoverRemoteAgents(args.str(\"skillFilter\")) }"
+            elif bridge and bridge_style == "comment":
+                lambda_body = " { // host.discoverRemoteAgents(args)\n }"
+            elif bridge and bridge_style == "string":
+                lambda_body = " { val decoy = \"host.discoverRemoteAgents(args)\" }"
+        elif name == "a2a.send_task":
+            if bridge and bridge_style == "real":
+                lambda_body = " { args -> val res = host.sendRemoteA2aTask(agentId, prompt, peerRef) }"
+            elif bridge and bridge_style == "comment":
+                lambda_body = " { /* host.sendRemoteA2aTask(...) */ }"
+        elif name == "a2a.get_or_cancel_task":
+            if bridge and bridge_style == "real":
+                lambda_body = " { args -> val res = host.queryOrCancelRemoteA2aTask(taskId, agentId, cancel, peerRef) }"
+        registrations.append(
+            f'        register(name = "{name}", effect = AcpEffectClass.READ, '
+            f'description = "test", schema = emptySchema()){lambda_body}'
+        )
     return f"""\
 package com.spatialworkbench.acp
 
@@ -57,44 +95,50 @@ class SpatialAcpRegistry {{
         effect: AcpEffectClass,
         description: String,
         schema: JsonObject,
+        handler: (JsonObject) -> Any? = {{ null }},
     ) {{ }}
 
     private fun registerAll() {{
-{registrations}
+{chr(10).join(registrations)}
     }}
 }}
 """
 
 
-def a2a_source(methods=A2A_METHODS, baseline=A2A_BASELINE):
-    branches = "\n".join(
-        f'            "{method}" -> {{ return jsonRpcOk(reqId, method) }}'
-        for method in methods
-    )
+def a2a_source(methods=A2A_METHODS, baseline=A2A_BASELINE, direct_acp=True):
+    branches = []
+    for method in methods:
+        branches.append(
+            f'            "{method}" -> {{ return jsonRpcOk(reqId, method) }}'
+        )
     baseline_line = (
-        f'    const val A2A_BASELINE = "{baseline}"\n' if baseline is not None else ""
+        f'const val A2A_BASELINE = "{baseline}"\n\n' if baseline is not None else ""
+    )
+    direct_body = (
+        '        val acpCall = data.obj("acpCall") ?: return null\n'
+        '        val tool = acpCall.str("tool")\n'
+        '        val args = acpCall.obj("args") ?: JsonObject()\n'
+        "        return tool to args\n"
+        if direct_acp
+        else "        return null\n"
     )
     return f"""\
 package com.spatialworkbench.agentcore.loop
 
-class PiAgentRuntime {{
-{baseline_line}    fun handleA2aJsonRpc(
+{baseline_line}class PiAgentRuntime {{
+    fun handleA2aJsonRpc(
         rawJsonRpc: String,
         onEvent: (String) -> Unit = {{}},
     ): String {{
         val method = ""
         return when (method) {{
-{branches}
+{chr(10).join(branches)}
             else -> "unsupported"
         }}
     }}
 
     private fun extractDirectAcpCall(parts: List<JsonValue>): Pair<String, JsonObject>? {{
-        val acpCall = data.obj("acpCall") ?: return null
-        val tool = acpCall.str("tool")
-        val args = acpCall.obj("args") ?: JsonObject()
-        return tool to args
-    }}
+{direct_body}    }}
 
     private fun jsonRpcOk(id: JsonValue, result: JsonValue): String = jsonObject {{
         put("jsonrpc", "2.0")
@@ -125,8 +169,85 @@ object SpatialMcpClient {{
 """
 
 
-def agent_hub_source():
-    return """\
+def agent_hub_source(
+    alpn=TUNNEL_ALPN,
+    gateway=GATEWAY_ADDRESS,
+    bridge=True,
+    bridge_style="real",
+    override_style="real",
+):
+    constants = []
+    if alpn is not None:
+        constants.append(f'    const val TUNNEL_ALPN = "{alpn}"')
+    if gateway is not None:
+        constants.append(f'    const val GATEWAY_ADDRESS = "{gateway}"')
+    constants_text = "\n".join(constants)
+
+    if bridge and bridge_style == "real":
+        discover_body = """\
+        val ctx = appContext ?: return emptyList()
+        val client = AetherStreamBridge.client(ctx) ?: return emptyList()
+        val target = AetherConnectTarget(hostId = paired.hostId)
+        return runBlocking {
+            AetherAgentHubClient(client.core).discoverRemoteAgents(target, skillFilter)
+        }
+"""
+        send_body = """\
+        val ctx = appContext ?: return AcpA2aTaskResult(ok = false)
+        val client = AetherStreamBridge.client(ctx) ?: return AcpA2aTaskResult(ok = false)
+        val target = AetherConnectTarget(hostId = targetHostId)
+        val body = jsonObject { put("method", "message/send") }.stringify()
+        return runBlocking {
+            AetherAgentHubClient(client.core).callRemoteAgentRpc(target, agentId, body)
+        }
+"""
+        query_body = """\
+        val ctx = appContext ?: return AcpA2aTaskResult(ok = false)
+        val client = AetherStreamBridge.client(ctx) ?: return AcpA2aTaskResult(ok = false)
+        val target = AetherConnectTarget(hostId = targetHostId)
+        val body = jsonObject { put("method", if (cancel) "tasks/cancel" else "tasks/get") }.stringify()
+        return runBlocking {
+            AetherAgentHubClient(client.core).callRemoteAgentRpc(target, agentId, body)
+        }
+"""
+    elif bridge and bridge_style == "comment":
+        discover_body = "        // AetherStreamBridge.client(ctx) AetherConnectTarget(...) discoverRemoteAgents(...)\n"
+        send_body = "        /* callRemoteAgentRpc(...) put(\"method\", \"message/send\") */\n"
+        query_body = "        // put(\"method\", if (cancel) \"tasks/cancel\" else \"tasks/get\")\n"
+    elif bridge and bridge_style == "string":
+        discover_body = '        val decoy = "AetherStreamBridge.client(ctx) AetherConnectTarget() discoverRemoteAgents()"\n'
+        send_body = '        val decoy = "callRemoteAgentRpc() message/send"\n'
+        query_body = '        val decoy = "put(method, tasks/cancel, tasks/get)"\n'
+    else:
+        discover_body = "        return emptyList()\n"
+        send_body = "        return AcpA2aTaskResult(ok = false)\n"
+        query_body = "        return AcpA2aTaskResult(ok = false)\n"
+
+    if override_style == "real":
+        overrides = """\
+        override fun discoverRemoteAgents(skillFilter: String?): List<AcpRemoteAgentSummary> =
+            discoverRemoteAgentsBlocking(skillFilter)
+
+        override fun sendRemoteA2aTask(agentId: String, prompt: String, peerRef: String?): AcpA2aTaskResult =
+            sendRemoteA2aTaskBlocking(agentId, prompt, peerRef)
+
+        override fun queryOrCancelRemoteA2aTask(
+            taskId: String,
+            agentId: String,
+            cancel: Boolean,
+            peerRef: String?,
+        ): AcpA2aTaskResult = queryOrCancelRemoteTaskBlocking(taskId, agentId, cancel, peerRef)
+"""
+    elif override_style == "comment":
+        overrides = """\
+        // override fun discoverRemoteAgents(skillFilter: String?) = discoverRemoteAgentsBlocking(skillFilter)
+        // override fun sendRemoteA2aTask(agentId: String, prompt: String, peerRef: String?) = sendRemoteA2aTaskBlocking(agentId, prompt, peerRef)
+        // override fun queryOrCancelRemoteA2aTask(taskId: String, agentId: String, cancel: Boolean, peerRef: String?) = queryOrCancelRemoteTaskBlocking(taskId, agentId, cancel, peerRef)
+"""
+    else:
+        overrides = ""
+
+    return f"""\
 package com.spatialworkbench.agentworkbench.platform
 
 import com.aetherdesk.ffi.MobileAgentHostSession
@@ -136,7 +257,8 @@ import com.aetherdesk.sdk.AetherConnectTarget
 import com.aetherdesk.sdk.AetherConnectionState
 import com.aetherdesk.sdk.AetherMouseButton
 
-class SpatialAgentCoordinator {{
+object SpatialAgentCoordinator {{
+{constants_text}
     private val hub = AetherAgentHubClient(core)
     private val host = MobileAgentHostSession()
     private val tunnel = MobileTunnelSession()
@@ -148,6 +270,25 @@ class SpatialAgentCoordinator {{
         "a2a.send_task",
         "a2a.get_or_cancel_task",
     )
+
+{overrides}
+    private fun discoverRemoteAgentsBlocking(skillFilter: String?): List<AcpRemoteAgentSummary> {{
+{discover_body}    }}
+
+    private fun sendRemoteA2aTaskBlocking(
+        agentId: String,
+        prompt: String,
+        peerRef: String?,
+    ): AcpA2aTaskResult {{
+{send_body}    }}
+
+    private fun queryOrCancelRemoteTaskBlocking(
+        taskId: String,
+        agentId: String,
+        cancel: Boolean,
+        peerRef: String?,
+    ): AcpA2aTaskResult {{
+{query_body}    }}
 }}
 """
 
@@ -155,16 +296,130 @@ class SpatialAgentCoordinator {{
 def workflow_source():
     return """\
 name: Android CI
-on: pull_request
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+env:
+  HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  MERGE_SHA: ${{ github.sha }}
+  BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || 'none' }}
+
+permissions:
+  contents: read
+
 jobs:
-  android:
+  contract-matrix:
+    name: Contract matrix
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
-      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
-      - run: ./gradlew :spatial-core:test :spatial-agent-core:test :spatial-acp:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon --console=plain
-      - run: sha256sum app-debug.apk >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Check contract matrix
+        run: |
+          set +e
+          python3 -I -B tools/check_contract_matrix.py --json > contract-matrix.json
+          code=$?
+          set -e
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          cat contract-matrix.json
+          exit "$code"
+      - name: Write summary
+        if: always()
+        run: |
+          echo "- Head SHA: \\`$HEAD_SHA\\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Merge SHA: \\`$MERGE_SHA\\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Base SHA: \\`$BASE_SHA\\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "head_sha=$HEAD_SHA merge_sha=$MERGE_SHA base_sha=$BASE_SHA exit_code=$code" > artifacts/contract-summary.txt
+      - name: Assert contract matrix report is non-empty
+        if: always()
+        run: |
+          set -euo pipefail
+          test -s artifacts/contract-matrix.json
+      - name: Upload contract report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: contract-matrix-${{ env.HEAD_SHA }}-${{ env.MERGE_SHA }}-${{ env.BASE_SHA }}-${{ github.run_id }}
+          path: artifacts/contract-matrix.json
+          if-no-files-found: error
+
+  android:
+    name: Android unit tests, lint and debug APK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Set up JDK 21
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 platform-tools"
+      - name: Preflight mavenLocal Aether SDK dependency
+        run: |
+          set -euo pipefail
+          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.6.1"
+          if [[ ! -d "$sdk_dir" ]]; then
+            echo "::error::com.aetherdesk:aether-client-sdk:0.6.1 is not available in mavenLocal."
+            exit 1
+          fi
+      - name: Run Gradle unit tests, lint and assembleDebug
+        id: gradle
+        working-directory: apps/agent-workbench
+        run: |
+          set +e
+          bash ./gradlew :spatial-core:test :spatial-agent-core:test :spatial-acp:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon --console=plain
+          code=$?
+          set -e
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit "$code"
+      - name: Assert expected APK and verification reports
+        run: |
+          set -euo pipefail
+          test -s apps/agent-workbench/app/build/outputs/apk/debug/app-debug.apk
+          test -s apps/agent-workbench/app/build/reports/tests/testDebugUnitTest/index.html
+          test -s apps/agent-workbench/app/build/reports/lint-results-debug.html
+          test -s apps/agent-workbench/app/build/reports/lint-results-debug.txt
+          test -s apps/agent-workbench/app/build/reports/lint-results-debug.xml
+          test -s packages/spatial-core/build/reports/tests/test/index.html
+          test -s packages/spatial-agent-core/build/reports/tests/test/index.html
+          test -s packages/spatial-acp/build/reports/tests/test/index.html
+      - name: Write Android CI summary
+        if: always()
+        run: |
+          echo "- Head SHA: \\`$HEAD_SHA\\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Merge SHA: \\`$MERGE_SHA\\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Base SHA: \\`$BASE_SHA\\`" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum app-debug.apk >> "$GITHUB_STEP_SUMMARY"
+          echo "head_sha=$HEAD_SHA merge_sha=$MERGE_SHA base_sha=$BASE_SHA exit_code=$code" > artifacts/build-summary.txt
+      - name: Upload debug APK
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-apk-${{ env.HEAD_SHA }}-${{ env.MERGE_SHA }}-${{ env.BASE_SHA }}-${{ github.run_id }}
+          path: apps/agent-workbench/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - name: Upload Android test and lint reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-reports-${{ env.HEAD_SHA }}-${{ env.MERGE_SHA }}-${{ env.BASE_SHA }}-${{ github.run_id }}
+          path: apps/agent-workbench/app/build/reports/lint-results-debug.html
+          if-no-files-found: error
+      - name: Upload Android build summary
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-summary-${{ env.HEAD_SHA }}-${{ env.MERGE_SHA }}-${{ env.BASE_SHA }}-${{ github.run_id }}
+          path: artifacts/build-summary.txt
+          if-no-files-found: error
 """
 
 
@@ -202,11 +457,6 @@ class ContractMatrixTest(unittest.TestCase):
             "apps/agent-workbench/app/build.gradle.kts",
         ):
             self.write(name, "")
-        self.write(
-            "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
-            "agentcore/loop/TunnelContract.kt",
-            f'const val ALPN = "{TUNNEL_ALPN}"\nconst val GATEWAY = "{GATEWAY_ADDRESS}"\n',
-        )
 
     def write(self, relative, text):
         path = self.root / relative
@@ -217,15 +467,23 @@ class ContractMatrixTest(unittest.TestCase):
     def status(self, report, item_id):
         return next(item for item in report.items if item["id"] == item_id)
 
-    def test_current_shape_passes_when_all_baselines_are_present(self):
+    def test_all_baselines_pass_and_report_17_checks(self):
         report = build_report(self.root)
         self.assertTrue(report.ok, report.errors())
+        self.assertEqual(len(report.items), 17)
         self.assertEqual(
             self.status(report, "contract.acp.commands")["count"], ACP_COMMAND_COUNT
         )
         self.assertEqual(
-            self.status(report, "contract.gradle.aetherSdk")["version"], AETHER_SDK_VERSION
+            self.status(report, "contract.gradle.aetherSdk")["version"],
+            AETHER_SDK_VERSION,
         )
+        for item_id in (
+            "contract.a2a.baselineVersion",
+            "contract.tunnel.alpn",
+            "contract.gateway.loopback",
+        ):
+            self.assertEqual(self.status(report, item_id)["status"], "ok")
 
     def test_version_and_contract_drift_are_reported(self):
         self.write(
@@ -234,12 +492,18 @@ class ContractMatrixTest(unittest.TestCase):
         )
         self.write(
             "packages/spatial-acp/src/main/kotlin/com/spatialworkbench/acp/SpatialAcpRegistry.kt",
-            acp_source([name for name in ACP_COMMANDS if name != "a2a.send_task"], protocol="spatial-acp/2.0"),
+            acp_source(
+                [name for name in ACP_COMMANDS if name != "a2a.send_task"],
+                protocol="spatial-acp/2.0",
+            ),
         )
         self.write(
             "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
             "agentcore/loop/PiAgentLoop.kt",
-            a2a_source([method for method in A2A_METHODS if method != "tasks/cancel"]),
+            a2a_source(
+                [method for method in A2A_METHODS if method != "tasks/cancel"],
+                direct_acp=False,
+            ),
         )
         self.write(
             "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/"
@@ -249,7 +513,7 @@ class ContractMatrixTest(unittest.TestCase):
         self.write(
             "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/"
             "platform/SpatialAgentCoordinator.kt",
-            agent_hub_source().replace("a2a.send_task", "a2a.send_removed"),
+            agent_hub_source(bridge=False),
         )
         report = build_report(self.root)
         self.assertFalse(report.ok)
@@ -258,6 +522,7 @@ class ContractMatrixTest(unittest.TestCase):
             ("contract.acp.protocol", "drift"),
             ("contract.acp.commands", "drift"),
             ("contract.a2a.jsonRpcMethods", "drift"),
+            ("contract.a2a.directAcp", "missing"),
             ("contract.mcp.methods", "missing"),
             ("contract.mcp.protocolVersion", "drift"),
             ("contract.agentHub.acpBridge", "missing"),
@@ -266,12 +531,15 @@ class ContractMatrixTest(unittest.TestCase):
                 self.assertEqual(self.status(report, item_id)["status"], expected)
 
     def test_missing_baseline_constants_are_not_reported_as_passed(self):
-        (self.root / "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
-         "agentcore/loop/TunnelContract.kt").unlink()
         self.write(
             "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
             "agentcore/loop/PiAgentLoop.kt",
             a2a_source(baseline=None),
+        )
+        self.write(
+            "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/"
+            "platform/SpatialAgentCoordinator.kt",
+            agent_hub_source(alpn=None, gateway=None),
         )
         report = build_report(self.root)
         self.assertFalse(report.ok)
@@ -281,40 +549,156 @@ class ContractMatrixTest(unittest.TestCase):
             "contract.gateway.loopback",
         ):
             with self.subTest(item=item_id):
-                item = self.status(report, item_id)
-                self.assertEqual(item["status"], "missing")
+                self.assertEqual(self.status(report, item_id)["status"], "missing")
         self.assertIn("0.3.0", "\n".join(report.errors()))
         self.assertIn(TUNNEL_ALPN, "\n".join(report.errors()))
         self.assertIn(GATEWAY_ADDRESS, "\n".join(report.errors()))
 
-    def test_comment_and_string_decoys_do_not_satisfy_contracts(self):
-        registry = (
-            "// register(name = \"decoy\")\n"
-            '/* put("protocol", "decoy") */\n'
-            + acp_source(ACP_COMMANDS)
+    def test_constant_drift_with_unused_file_injection_still_fails(self):
+        self.write(
+            "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
+            "agentcore/loop/PiAgentLoop.kt",
+            a2a_source(baseline="0.2.9"),
         )
         self.write(
+            "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/"
+            "platform/SpatialAgentCoordinator.kt",
+            agent_hub_source(alpn="aether-tunnel/0", gateway="127.0.0.1:17861"),
+        )
+        self.write(
+            "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
+            "agentcore/loop/UnusedDecoy.kt",
+            f'const val A2A_BASELINE = "{A2A_BASELINE}"\n'
+            f'const val TUNNEL_ALPN = "{TUNNEL_ALPN}"\n'
+            f'const val GATEWAY_ADDRESS = "{GATEWAY_ADDRESS}"\n',
+        )
+        self.write(
+            "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/"
+            "platform/UnusedDecoy.kt",
+            f'const val TUNNEL_ALPN = "{TUNNEL_ALPN}"\n'
+            f'const val GATEWAY_ADDRESS = "{GATEWAY_ADDRESS}"\n',
+        )
+        report = build_report(self.root)
+        self.assertFalse(report.ok)
+        for item_id, actual in (
+            ("contract.a2a.baselineVersion", "0.2.9"),
+            ("contract.tunnel.alpn", "aether-tunnel/0"),
+            ("contract.gateway.loopback", "127.0.0.1:17861"),
+        ):
+            with self.subTest(item=item_id):
+                item = self.status(report, item_id)
+                self.assertEqual(item["status"], "drift")
+                self.assertEqual(item["actual"], actual)
+
+    def test_comment_and_string_decoys_do_not_satisfy_contracts(self):
+        self.write(
             "packages/spatial-acp/src/main/kotlin/com/spatialworkbench/acp/SpatialAcpRegistry.kt",
-            registry,
+            '// register(name = "decoy")\n'
+            '/* put("protocol", "decoy") */\n'
+            + acp_source(ACP_COMMANDS, bridge_style="comment"),
         )
         self.write(
             "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
             "agentcore/loop/PiAgentLoop.kt",
-            "// tasks/cancel message/send\n" + a2a_source([]),
+            '// tasks/cancel message/send\n'
+            '// const val A2A_BASELINE = "0.3.0"\n'
+            + a2a_source([], baseline=None),
         )
         self.write(
-            "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
-            "agentcore/loop/TunnelContract.kt",
-            '// "aether-tunnel/1" "127.0.0.1:17860"\n',
+            "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/"
+            "platform/SpatialAgentCoordinator.kt",
+            '// const val TUNNEL_ALPN = "aether-tunnel/1"\n'
+            + agent_hub_source(alpn=None, gateway=None, bridge_style="comment"),
         )
         report = build_report(self.root)
         self.assertFalse(report.ok)
         self.assertEqual(self.status(report, "contract.acp.commands")["status"], "ok")
         self.assertEqual(self.status(report, "contract.a2a.jsonRpcMethods")["status"], "missing")
+        self.assertEqual(self.status(report, "contract.agentHub.acpBridge")["status"], "missing")
+        self.assertEqual(self.status(report, "contract.tunnel.alpn")["status"], "missing")
+        self.assertEqual(self.status(report, "contract.gateway.loopback")["status"], "missing")
+        self.assertEqual(self.status(report, "contract.a2a.baselineVersion")["status"], "missing")
+
+    def test_string_decoys_do_not_satisfy_bridge_or_constants(self):
+        self.write(
+            "packages/spatial-acp/src/main/kotlin/com/spatialworkbench/acp/SpatialAcpRegistry.kt",
+            acp_source(ACP_COMMANDS, bridge_style="string"),
+        )
+        self.write(
+            "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/"
+            "platform/SpatialAgentCoordinator.kt",
+            'val decoy = "const val TUNNEL_ALPN = \\"aether-tunnel/1\\""\n'
+            + agent_hub_source(alpn=None, gateway=None, bridge_style="string"),
+        )
+        report = build_report(self.root)
+        self.assertFalse(report.ok)
+        self.assertEqual(self.status(report, "contract.agentHub.acpBridge")["status"], "missing")
         self.assertEqual(self.status(report, "contract.tunnel.alpn")["status"], "missing")
         self.assertEqual(self.status(report, "contract.gateway.loopback")["status"], "missing")
 
-    def test_dead_imports_and_workflow_error_swallowing_are_rejected(self):
+    def test_same_file_class_and_function_decoys_do_not_satisfy_constants(self):
+        self.write(
+            "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
+            "agentcore/loop/PiAgentLoop.kt",
+            a2a_source(baseline=None)
+            + '\nclass UnusedDecoy {\n    const val A2A_BASELINE = "0.3.0"\n}\n'
+            + '\nfun unusedDecoy() {\n    const val A2A_BASELINE = "0.3.0"\n}\n',
+        )
+        self.write(
+            "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/"
+            "platform/SpatialAgentCoordinator.kt",
+            agent_hub_source(alpn=None, gateway=None)
+            + '\nclass UnusedDecoy {\n'
+            '    const val TUNNEL_ALPN = "aether-tunnel/1"\n'
+            '    const val GATEWAY_ADDRESS = "127.0.0.1:17860"\n'
+            '}\n'
+            + '\nfun unusedDecoy() {\n'
+            '    const val TUNNEL_ALPN = "aether-tunnel/1"\n'
+            '    const val GATEWAY_ADDRESS = "127.0.0.1:17860"\n'
+            '}\n',
+        )
+        report = build_report(self.root)
+        self.assertFalse(report.ok)
+        for item_id in (
+            "contract.a2a.baselineVersion",
+            "contract.tunnel.alpn",
+            "contract.gateway.loopback",
+        ):
+            with self.subTest(item=item_id):
+                self.assertEqual(self.status(report, item_id)["status"], "missing")
+
+    def test_anonymous_object_and_unrelated_companion_decoys_are_rejected(self):
+        self.write(
+            "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
+            "agentcore/loop/PiAgentLoop.kt",
+            a2a_source(baseline=None)
+            + '\nval anonymous = object { const val A2A_BASELINE = "0.3.0" }\n'
+            + '\nclass UnusedDecoy { companion object { const val A2A_BASELINE = "0.3.0" } }\n',
+        )
+        self.write(
+            "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/"
+            "platform/SpatialAgentCoordinator.kt",
+            agent_hub_source(alpn=None, gateway=None)
+            + '\nval anonymous = object {\n'
+            '    const val TUNNEL_ALPN = "aether-tunnel/1"\n'
+            '    const val GATEWAY_ADDRESS = "127.0.0.1:17860"\n'
+            '}\n'
+            + '\nclass UnusedDecoy { companion object {\n'
+            '    const val TUNNEL_ALPN = "aether-tunnel/1"\n'
+            '    const val GATEWAY_ADDRESS = "127.0.0.1:17860"\n'
+            '} }\n',
+        )
+        report = build_report(self.root)
+        self.assertFalse(report.ok)
+        for item_id in (
+            "contract.a2a.baselineVersion",
+            "contract.tunnel.alpn",
+            "contract.gateway.loopback",
+        ):
+            with self.subTest(item=item_id):
+                self.assertEqual(self.status(report, item_id)["status"], "missing")
+
+    def test_dead_imports_and_missing_public_overrides_are_rejected(self):
         dead_import_hub = """\
 package com.spatialworkbench.agentworkbench.platform
 
@@ -332,28 +716,195 @@ class SpatialAgentCoordinator {}
             "platform/SpatialAgentCoordinator.kt",
             dead_import_hub,
         )
-        self.write(
-            ".github/workflows/android.yml",
-            workflow_source() + "      - run: ./gradlew lintDebug || true\n",
-        )
         report = build_report(self.root)
-        self.assertFalse(report.ok)
         self.assertEqual(
             self.status(report, "contract.agentHub.sdkDeclarations")["status"], "missing"
         )
-        self.assertEqual(self.status(report, "contract.android.workflow")["status"], "drift")
+        self.assertEqual(self.status(report, "contract.agentHub.acpBridge")["status"], "missing")
+
+        self.write(
+            "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/"
+            "platform/SpatialAgentCoordinator.kt",
+            agent_hub_source(override_style="comment"),
+        )
+        report = build_report(self.root)
+        self.assertEqual(self.status(report, "contract.agentHub.acpBridge")["status"], "missing")
+        self.assertIn(
+            "discoverRemoteAgents->discoverRemoteAgentsBlocking()",
+            self.status(report, "contract.agentHub.acpBridge")["missing"],
+        )
+
+    def test_workflow_action_pins_and_error_swallowing_are_rejected(self):
+        variants = {
+            "unpinned_main": workflow_source().replace(
+                "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0",
+                "actions/checkout@main",
+                1,
+            ),
+            "unpinned_tag": workflow_source().replace(
+                "actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0",
+                "actions/setup-java@v5",
+                1,
+            ),
+            "or_colon": workflow_source().replace(
+                "exit \"$code\"",
+                "exit \"$code\" || :",
+                1,
+            ),
+            "or_true": workflow_source().replace(
+                "bash ./gradlew :spatial-core:test",
+                "bash ./gradlew :spatial-core:test || true",
+                1,
+            ),
+            "semicolon_true": workflow_source().replace(
+                "python3 -I -B tools/check_contract_matrix.py --json > contract-matrix.json",
+                "python3 -I -B tools/check_contract_matrix.py --json > contract-matrix.json; true",
+                1,
+            ),
+            "semicolon_colon": workflow_source().replace(
+                "python3 -I -B tools/check_contract_matrix.py --json > contract-matrix.json",
+                "python3 -I -B tools/check_contract_matrix.py --json > contract-matrix.json; :",
+                1,
+            ),
+            "or_exit_zero": workflow_source().replace(
+                "exit \"$code\"",
+                "exit \"$code\" || exit 0",
+                1,
+            ),
+            "semicolon_exit_zero": workflow_source().replace(
+                "exit \"$code\"",
+                "exit \"$code\"; exit 0",
+                1,
+            ),
+            "capture_after_other_command": workflow_source().replace(
+                "          python3 -I -B tools/check_contract_matrix.py --json > contract-matrix.json\n"
+                "          code=$?",
+                "          python3 -I -B tools/check_contract_matrix.py --json > contract-matrix.json\n"
+                "          echo injected\n"
+                "          code=$?",
+                1,
+            ),
+            "missing_set_e_restore": workflow_source().replace(
+                "          code=$?\n"
+                "          set -e",
+                "          code=$?",
+                1,
+            ),
+            "status_reassigned_before_exit": workflow_source().replace(
+                '          echo "exit_code=$code" >> "$GITHUB_OUTPUT"',
+                '          echo "exit_code=$code" >> "$GITHUB_OUTPUT"\n'
+                "          code=0",
+                1,
+            ),
+            "extra_command_before_exit": workflow_source().replace(
+                '          echo "exit_code=$code" >> "$GITHUB_OUTPUT"',
+                '          echo "exit_code=$code" >> "$GITHUB_OUTPUT"\n'
+                "          true",
+                1,
+            ),
+            "extra_job_unpinned": workflow_source().replace(
+                "\n  android:\n",
+                "\n  extra:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                "      - uses: actions/checkout@main\n\n  android:\n",
+                1,
+            ),
+            "extra_job_continue_on_error": workflow_source().replace(
+                "\n  android:\n",
+                "\n  extra:\n    runs-on: ubuntu-24.04\n"
+                "    continue-on-error: true\n    steps: []\n\n  android:\n",
+                1,
+            ),
+            "missing_contract_json_assertion": workflow_source().replace(
+                "      - name: Assert contract matrix report is non-empty\n"
+                "        if: always()\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                "          test -s artifacts/contract-matrix.json\n",
+                "",
+                1,
+            ),
+            "contract_upload_omits_json": workflow_source().replace(
+                "          path: artifacts/contract-matrix.json\n",
+                "          path: artifacts/contract-summary.txt\n",
+                1,
+            ),
+            "step_continue_on_error": workflow_source().replace(
+                "      - name: Run Gradle unit tests, lint and assembleDebug",
+                "      - name: Run Gradle unit tests, lint and assembleDebug\n"
+                "        continue-on-error: true",
+                1,
+            ),
+            "job_continue_on_error": workflow_source().replace(
+                "  android:\n    name:",
+                "  android:\n    continue-on-error: true\n    name:",
+                1,
+            ),
+            "direct_gradlew": workflow_source().replace(
+                "bash ./gradlew",
+                "./gradlew",
+                1,
+            ),
+            "echo_gradlew": workflow_source().replace(
+                "bash ./gradlew :spatial-core:test",
+                "echo bash ./gradlew :spatial-core:test",
+                1,
+            ),
+            "artifact_warn": workflow_source().replace(
+                "          if-no-files-found: error",
+                "          if-no-files-found: warn",
+                1,
+            ),
+            "missing_apk_assertion": workflow_source().replace(
+                "          test -s apps/agent-workbench/app/build/outputs/apk/debug/app-debug.apk\n",
+                "",
+                1,
+            ),
+            "missing_jdk21": workflow_source().replace(
+                'java-version: "21"',
+                'java-version: "17"',
+                1,
+            ),
+            "missing_preflight": workflow_source().replace(
+                "      - name: Preflight mavenLocal Aether SDK dependency\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.6.1"\n'
+                '          if [[ ! -d "$sdk_dir" ]]; then\n'
+                '            echo "::error::com.aetherdesk:aether-client-sdk:0.6.1 is not available in mavenLocal."\n'
+                "            exit 1\n"
+                "          fi\n",
+                "",
+                1,
+            ),
+        }
+        for name, text in variants.items():
+            with self.subTest(case=name):
+                self.assertNotEqual(text, workflow_source())
+                self.write(".github/workflows/android.yml", text)
+                report = build_report(self.root)
+                self.assertFalse(report.ok, name)
+                self.assertEqual(
+                    self.status(report, "contract.android.workflow")["status"],
+                    "drift",
+                    name,
+                )
 
     def test_missing_files_and_android_workflow_are_reported(self):
         (self.root / "apps/agent-workbench/gradlew").unlink()
         (self.root / ".github/workflows/android.yml").unlink()
         report = build_report(self.root)
-        self.assertEqual(self.status(report, "contract.android.buildEntrypoints")["status"], "missing")
-        self.assertIn("gradlew", self.status(report, "contract.android.buildEntrypoints")["detail"])
+        self.assertEqual(
+            self.status(report, "contract.android.buildEntrypoints")["status"], "missing"
+        )
+        self.assertIn(
+            "gradlew",
+            self.status(report, "contract.android.buildEntrypoints")["detail"],
+        )
         self.assertFalse(report.ok)
 
     def test_cli_json_returns_zero_when_all_baselines_pass(self):
-        os_env = dict(__import__("os").environ)
-        os_env.pop("PYTHONPATH", None)
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
         result = subprocess.run(
             [
                 sys.executable,
@@ -366,19 +917,22 @@ class SpatialAgentCoordinator {}
             ],
             capture_output=True,
             text=True,
-            env=os_env,
+            env=env,
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         payload = json.loads(result.stdout)
         self.assertTrue(payload["ok"])
-        self.assertTrue(payload["checks"])
+        self.assertEqual(len(payload["checks"]), 17)
 
     def test_cli_json_returns_nonzero_when_baseline_is_missing(self):
-        (self.root / "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
-         "agentcore/loop/TunnelContract.kt").unlink()
-        os_env = dict(__import__("os").environ)
-        os_env.pop("PYTHONPATH", None)
+        self.write(
+            "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
+            "agentcore/loop/PiAgentLoop.kt",
+            a2a_source(baseline=None),
+        )
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
         result = subprocess.run(
             [
                 sys.executable,
@@ -391,13 +945,41 @@ class SpatialAgentCoordinator {}
             ],
             capture_output=True,
             text=True,
-            env=os_env,
+            env=env,
             check=False,
         )
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         payload = json.loads(result.stdout)
         self.assertFalse(payload["ok"])
-        self.assertTrue(payload["checks"])
+        self.assertEqual(len(payload["checks"]), 17)
+        missing = [item for item in payload["checks"] if item["status"] != "ok"]
+        self.assertEqual(
+            [item["id"] for item in missing],
+            ["contract.a2a.baselineVersion"],
+        )
+
+    def test_repository_reports_14_ok_and_3_missing(self):
+        repo = Path(__file__).resolve().parents[1]
+        report = build_report(repo)
+        statuses = {item["id"]: item["status"] for item in report.items}
+        self.assertEqual(len(report.items), 17)
+        self.assertEqual(
+            sorted(item_id for item_id, status in statuses.items() if status == "ok"),
+            sorted(
+                set(statuses) - {
+                    "contract.a2a.baselineVersion",
+                    "contract.tunnel.alpn",
+                    "contract.gateway.loopback",
+                }
+            ),
+        )
+        for item_id in (
+            "contract.a2a.baselineVersion",
+            "contract.tunnel.alpn",
+            "contract.gateway.loopback",
+        ):
+            self.assertEqual(statuses[item_id], "missing")
+        self.assertEqual(sum(status == "ok" for status in statuses.values()), 14)
 
 
 if __name__ == "__main__":

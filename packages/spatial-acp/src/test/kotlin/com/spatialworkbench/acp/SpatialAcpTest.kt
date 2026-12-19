@@ -1,5 +1,7 @@
 package com.spatialworkbench.acp
 
+import com.spatialworkbench.acp.security.ApprovalTransitionResult
+import com.spatialworkbench.agentcore.json.JsonObject
 import com.spatialworkbench.agentcore.json.jsonObject
 import com.spatialworkbench.agentworkbench.spatialkit.CenterDeckModule
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
@@ -81,14 +83,42 @@ class SpatialAcpTest {
             if (skillId == "web-research-brief") AcpSkillDocument(skillId, "Web Research Brief", "1. Search\n2. Summarize") else null
     }
 
+    private fun approveAndExecute(
+        registry: SpatialAcpRegistry,
+        ctx: ExecutionContext,
+        toolName: String,
+        args: JsonObject = JsonObject(),
+    ): AcpExecutionEnvelope {
+        val pending = registry.execute(ctx, toolName, args)
+        if (pending.status != "awaiting_approval") return pending
+        val req = registry.approvalBroker.get(pending.approvalId!!)!!
+        val res = registry.approvalBroker.submitDecision(
+            ApprovalDecision(
+                approvalId = req.approvalId,
+                nonce = req.nonce,
+                decision = ApprovalDecisionValue.APPROVE_ONCE,
+                approverSessionProof = registry.approvalBroker.hostUiSessionToken(),
+                channel = ApprovalChannel.PHYSICAL_INPUT,
+            ),
+        )
+        assertTrue("Expected approval transition to succeed: $res", res is ApprovalTransitionResult.Updated)
+        return registry.execute(ctx.copy(presentedGrantId = req.approvalId), toolName, args)
+    }
+
     @Test
     fun acpRegistryControlsWorkspaceAndSupportsUndo() {
         val host = FakeAcpHost()
         val registry = SpatialAcpRegistry(host)
+        val localCtx = ExecutionContext.localAgent()
 
-        assertTrue(registry.listToolSpecs().size >= 18)
+        assertEquals(31, registry.listToolSpecs().size)
+
+        val noCtxDenied = registry.execute("layout.apply_topology", jsonObject { put("topology", "STREAM_WORKSTATION") })
+        assertFalse(noCtxDenied.ok)
+        assertEquals("CALLER_CONTEXT_MISSING", noCtxDenied.error)
 
         val layoutRes = registry.execute(
+            localCtx,
             "layout.apply_topology",
             jsonObject { put("topology", "STREAM_WORKSTATION") },
         )
@@ -97,6 +127,7 @@ class SpatialAcpTest {
         assertEquals(CenterDeckModule.PC_STREAM_FULL, host.currentState.centerDeckModule)
 
         val wingRes = registry.execute(
+            localCtx,
             "layout.configure_wing",
             jsonObject {
                 put("side", "RIGHT")
@@ -110,11 +141,12 @@ class SpatialAcpTest {
         assertEquals(WingSlotModule.TELEMETRY_SUMMARY, host.currentState.rightWingModule)
         assertEquals(28f, host.currentState.effectiveWingCurveDegrees, 0.01f)
 
-        val undoRes = registry.execute("workspace.undo")
+        val undoRes = registry.execute(localCtx, "workspace.undo")
         assertTrue(undoRes.ok)
         assertTrue(host.currentState.rightWingVisible)
 
         val themeRes = registry.execute(
+            localCtx,
             "theme.set_ui_skin",
             jsonObject { put("skin", "CYBER_HUD") },
         )
@@ -122,6 +154,7 @@ class SpatialAcpTest {
         assertEquals(SpatialUiThemeId.CYBER_HUD, host.currentState.effectiveUiTheme)
 
         val inputRes = registry.execute(
+            localCtx,
             "input.configure",
             jsonObject {
                 put("controlMode", "hand_laser_precision")
@@ -138,8 +171,23 @@ class SpatialAcpTest {
         val host = FakeAcpHost()
         var remoteAllowed = false
         val registry = SpatialAcpRegistry(host, allowRemoteControl = { remoteAllowed })
+        val localCtx = ExecutionContext.localAgent()
+
+        // Default SpatialAcpRegistry constructor must be fail-closed (allowRemoteControl=false).
+        val defaultRegistry = SpatialAcpRegistry(host)
+        val defaultDenied = defaultRegistry.execute(
+            localCtx,
+            "a2a.send_task",
+            jsonObject {
+                put("agentId", "codex")
+                put("prompt", "run tests")
+            },
+        )
+        assertFalse(defaultDenied.ok)
+        assertEquals("REMOTE_CONTROL_DISABLED", defaultDenied.error)
 
         val denied = registry.execute(
+            localCtx,
             "a2a.send_task",
             jsonObject {
                 put("agentId", "codex")
@@ -150,38 +198,41 @@ class SpatialAcpTest {
         assertEquals("REMOTE_CONTROL_DISABLED", denied.error)
 
         remoteAllowed = true
-        val discovered = registry.execute("a2a.discover_agents")
+        val discovered = registry.execute(localCtx, "a2a.discover_agents")
         assertTrue(discovered.ok)
         assertEquals(1, discovered.result.int("count"))
 
-        val sent = registry.execute(
-            "a2a.send_task",
-            jsonObject {
-                put("agentId", "codex")
-                put("prompt", "run tests")
-            },
-        )
+        val a2aArgs = jsonObject {
+            put("agentId", "codex")
+            put("prompt", "run tests")
+        }
+        val awaiting = registry.execute(localCtx, "a2a.send_task", a2aArgs)
+        assertFalse(awaiting.ok)
+        assertEquals("awaiting_approval", awaiting.status)
+        assertEquals("APPROVAL_REQUIRED", awaiting.error)
+
+        val sent = approveAndExecute(registry, localCtx, "a2a.send_task", a2aArgs)
         assertTrue(sent.ok)
         assertEquals("task_remote_1", sent.result.str("taskId"))
         assertEquals(listOf("codex" to "run tests"), host.remoteTasks)
 
-        val badTool = registry.execute("does.not.exist")
+        val badTool = registry.execute(localCtx, "does.not.exist")
         assertFalse(badTool.ok)
         assertTrue(badTool.fixHint!!.contains("acp.catalog"))
 
         // stream.control(command="status") must succeed even when allowRemoteControl=false.
         remoteAllowed = false
-        val statusRes = registry.execute("stream.control", jsonObject { put("command", "status") })
+        val statusRes = registry.execute(localCtx, "stream.control", jsonObject { put("command", "status") })
         assertTrue(statusRes.ok)
 
         // Underscore wire name alias (`workspace__get_state`) resolves cleanly.
-        val aliasRes = registry.execute("workspace__get_state")
+        val aliasRes = registry.execute(localCtx, "workspace__get_state")
         assertTrue(aliasRes.ok)
 
         // Invalid/empty environment.switch must fail and NOT pollute undo stack.
-        val emptyEnv = registry.execute("environment.switch", jsonObject { put("target", "") })
+        val emptyEnv = registry.execute(localCtx, "environment.switch", jsonObject { put("target", "") })
         assertFalse(emptyEnv.ok)
-        val noUndo = registry.execute("workspace.undo")
+        val noUndo = registry.execute(localCtx, "workspace.undo")
         assertFalse(noUndo.ok)
     }
 
@@ -190,14 +241,16 @@ class SpatialAcpTest {
         val host = FakeAcpHost()
         var remoteAllowed = false
         val registry = SpatialAcpRegistry(host, allowRemoteControl = { remoteAllowed })
+        val localCtx = ExecutionContext.localAgent()
 
         assertTrue(registry.listToolSpecs().size >= 26)
 
-        val search = registry.execute("web.search", jsonObject { put("query", "DeepSeek V4.1") })
+        val search = registry.execute(localCtx, "web.search", jsonObject { put("query", "DeepSeek V4.1") })
         assertTrue(search.ok)
         assertEquals(1, search.result.int("count"))
 
         val sub = registry.execute(
+            localCtx,
             "agent.spawn_subagent",
             jsonObject {
                 put("role", "Researcher")
@@ -207,23 +260,24 @@ class SpatialAcpTest {
         assertTrue(sub.ok)
         assertEquals(1, sub.result.int("count"))
 
-        val mcpList = registry.execute("mcp.list_servers")
+        val mcpList = registry.execute(localCtx, "mcp.list_servers")
         assertTrue(mcpList.ok)
         assertEquals(1, mcpList.result.int("count"))
 
-        val mcpDenied = registry.execute("mcp.call_tool", jsonObject { put("server", "local-mcp"); put("tool", "notes.list") })
+        val mcpArgs = jsonObject { put("server", "local-mcp"); put("tool", "notes.list") }
+        val mcpDenied = registry.execute(localCtx, "mcp.call_tool", mcpArgs)
         assertFalse(mcpDenied.ok)
         assertEquals("REMOTE_CONTROL_DISABLED", mcpDenied.error)
 
         remoteAllowed = true
-        val mcpOk = registry.execute("mcp.call_tool", jsonObject { put("server", "local-mcp"); put("tool", "notes.list") })
+        val mcpOk = approveAndExecute(registry, localCtx, "mcp.call_tool", mcpArgs)
         assertTrue(mcpOk.ok)
 
-        val skList = registry.execute("skills.list")
+        val skList = registry.execute(localCtx, "skills.list")
         assertTrue(skList.ok)
         assertEquals(1, skList.result.int("count"))
 
-        val skDoc = registry.execute("skills.load", jsonObject { put("skillId", "web-research-brief") })
+        val skDoc = registry.execute(localCtx, "skills.load", jsonObject { put("skillId", "web-research-brief") })
         assertTrue(skDoc.ok)
         assertTrue(skDoc.result.str("instructions")!!.contains("Search"))
     }

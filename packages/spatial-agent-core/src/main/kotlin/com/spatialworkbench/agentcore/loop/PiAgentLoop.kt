@@ -11,6 +11,11 @@ import com.spatialworkbench.agentcore.json.JsonObject
 import com.spatialworkbench.agentcore.json.JsonValue
 import com.spatialworkbench.agentcore.json.MiniJson
 import com.spatialworkbench.agentcore.json.jsonObject
+import com.spatialworkbench.agentcore.security.A2aHitlErrorCodes
+import com.spatialworkbench.agentcore.security.AcpToolNameNormalizer
+import com.spatialworkbench.agentcore.security.CallerKind
+import com.spatialworkbench.agentcore.security.ExecutionContext
+import com.spatialworkbench.agentcore.security.SensitiveRedactor
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -93,7 +98,18 @@ class PiAgentRuntime(
     initialConfig: PiAgentConfig = PiAgentConfig(),
     private val aiClient: PiAiClient = HttpPiAiClient(),
     private val toolProvider: () -> List<PiAgentTool>,
+    private val acpExecutor: ((ExecutionContext, String, JsonObject) -> PiToolOutput)? = null,
+    private val visibleToolsProvider: ((ExecutionContext) -> List<PiAgentTool>)? = null,
+    private val onTaskCanceled: ((String) -> Unit)? = null,
+    private val taintSourceTools: Set<String> = DEFAULT_TAINT_SOURCE_TOOLS,
 ) {
+    private data class RecordedA2aTask(
+        val ownerPeerId: String,
+        val ownerAgentId: String,
+        val ownerUnverified: Boolean,
+        val taskObj: JsonObject,
+    )
+
     @Volatile
     private var config: PiAgentConfig = initialConfig
 
@@ -104,7 +120,7 @@ class PiAgentRuntime(
     private val runningFlag = AtomicBoolean(false)
 
     private val tasksLock = Any()
-    private val recordedTasks = LinkedHashMap<String, JsonObject>()
+    private val recordedTasks = LinkedHashMap<String, RecordedA2aTask>()
     private val activeA2aAbortFlags = ConcurrentHashMap<String, AtomicBoolean>()
 
     fun currentConfig(): PiAgentConfig = config
@@ -144,6 +160,7 @@ class PiAgentRuntime(
      */
     fun runTurn(
         userInput: String,
+        ctx: ExecutionContext = ExecutionContext.localAgent(callerAgentId = config.agentId),
         onEvent: (PiAgentEvent) -> Unit = {},
     ): PiAgentEvent {
         val prompt = userInput.trim()
@@ -175,6 +192,7 @@ class PiAgentRuntime(
                 useHistoryLock = true,
                 runAbortFlag = abortFlag,
                 allowSteering = true,
+                initialCtx = ctx,
                 onEvent = onEvent,
             )
         } finally {
@@ -183,14 +201,43 @@ class PiAgentRuntime(
     }
 
     /**
-     * Handle an inbound A2A JSON-RPC 2.0 request (`message/send`, `message/stream`, `tasks/get`,
-     * `tasks/cancel`) received from AetherDesk A2A Hub.
-     *
-     * Runs inbound natural-language tasks in an isolated turn history so remote callers never
-     * collide with or steer an active local voice session, and registers `"working"` tasks before
-     * execution so `tasks/get` and scoped `tasks/cancel` work while running.
+     * Convenience overload preserving 2-arg call shape `runTurn(prompt) { event -> ... }`.
+     */
+    fun runTurn(
+        userInput: String,
+        onEvent: (PiAgentEvent) -> Unit,
+    ): PiAgentEvent = runTurn(
+        userInput = userInput,
+        ctx = ExecutionContext.localAgent(callerAgentId = config.agentId),
+        onEvent = onEvent,
+    )
+
+    /**
+     * Fail-closed legacy entrypoint for callers that have not yet wired verified peer metadata.
+     * Always treats the caller as [ExecutionContext.unverifiedRemotePeer] (read-only T0 only).
      */
     fun handleA2aJsonRpc(
+        rawJsonRpc: String,
+        onEvent: (PiAgentEvent) -> Unit = {},
+    ): String = handleA2aJsonRpc(
+        ctx = ExecutionContext.unverifiedRemotePeer(),
+        rawJsonRpc = rawJsonRpc,
+        onEvent = onEvent,
+    )
+
+    /**
+     * Handle an inbound A2A JSON-RPC 2.0 request (`message/send`, `message/stream`, `tasks/get`,
+     * `tasks/cancel`) received from AetherDesk A2A Hub under a server-constructed [ctx].
+     *
+     * Security guarantees:
+     * - Direct `data.acpCall` NEVER bypasses the PEP (`acpExecutor`); fails closed if unset.
+     * - Every recorded task is bound to `ownerPeerId` / `ownerAgentId`; cross-owner `tasks/get`
+     *   and `tasks/cancel` are rejected with `-32003`.
+     * - `tasks/cancel` notifies [onTaskCanceled] so linked pending/approved HITL requests are canceled.
+     * - `awaiting_approval` envelopes map to A2A task state `"input-required"` with secrets stripped.
+     */
+    fun handleA2aJsonRpc(
+        ctx: ExecutionContext,
         rawJsonRpc: String,
         onEvent: (PiAgentEvent) -> Unit = {},
     ): String {
@@ -205,25 +252,38 @@ class PiAgentRuntime(
             "tasks/get" -> {
                 val tid = params.str("id") ?: params.str("taskId").orEmpty()
                 val found = synchronized(tasksLock) { recordedTasks[tid] }
-                if (found != null) jsonRpcOk(reqId, found)
-                else jsonRpcError(reqId, -32002, "Task '$tid' not found")
+                    ?: return jsonRpcError(reqId, -32002, "Task '$tid' not found")
+                if (!isAuthorizedForTask(ctx, found)) {
+                    return jsonRpcError(reqId, A2aHitlErrorCodes.FORBIDDEN, "Access denied for task '$tid'")
+                }
+                jsonRpcOk(reqId, found.taskObj)
             }
             "tasks/cancel" -> {
                 val tid = params.str("id") ?: params.str("taskId").orEmpty()
                 val existing = synchronized(tasksLock) { recordedTasks[tid] }
                     ?: return jsonRpcError(reqId, -32002, "Task '$tid' not found")
+                if (!isAuthorizedForTask(ctx, existing)) {
+                    return jsonRpcError(reqId, A2aHitlErrorCodes.FORBIDDEN, "Access denied for task '$tid'")
+                }
                 // Only abort this specific A2A task (never kill an active local voice run or sibling A2A task).
                 activeA2aAbortFlags[tid]?.let { taskAbort ->
                     taskAbort.set(true)
                     aiClient.abortRequest(taskAbort)
                 }
+                onTaskCanceled?.invoke(tid)
                 val canceled = buildA2aTaskObject(
                     taskId = tid,
-                    contextId = existing.str("contextId").orEmpty(),
+                    contextId = existing.taskObj.str("contextId").orEmpty(),
                     state = "canceled",
-                    agentText = "Task canceled by remote caller",
+                    agentText = "Task canceled by caller",
                 )
-                storeTask(tid, canceled)
+                storeTask(
+                    taskId = tid,
+                    ownerPeerId = existing.ownerPeerId,
+                    ownerAgentId = existing.ownerAgentId,
+                    ownerUnverified = existing.ownerUnverified,
+                    taskObj = canceled,
+                )
                 jsonRpcOk(reqId, canceled)
             }
             "message/send", "message/stream" -> {
@@ -238,44 +298,85 @@ class PiAgentRuntime(
                     ?: params.str("contextId")
                     ?: "ctx_${taskId.takeLast(8)}"
 
+                // Prevent callers from overwriting another peer's existing task by reusing its taskId.
+                val colliding = synchronized(tasksLock) { recordedTasks[taskId] }
+                if (colliding != null && !isAuthorizedForTask(ctx, colliding)) {
+                    return jsonRpcError(reqId, A2aHitlErrorCodes.FORBIDDEN, "Task ID '$taskId' belongs to another caller")
+                }
+                val taskCtx = ctx.copy(taskId = taskId, contextId = contextId)
+
                 // Fast path: direct structured ACP call (`kind: "data"`, `data.acpCall`).
+                // MUST ALWAYS flow through `acpExecutor` (the PEP); never call tool.execute() directly.
                 val directAcpCall = extractDirectAcpCall(parts)
                 if (directAcpCall != null) {
-                    val (toolName, toolArgs) = directAcpCall
-                    storeTask(taskId, buildA2aTaskObject(taskId, contextId, "working", "Executing ACP $toolName..."))
-                    val tool = toolProvider().firstOrNull {
-                        it.spec.name.equals(toolName, ignoreCase = true) ||
-                            it.spec.name.replace(".", "__").equals(toolName, ignoreCase = true)
-                    }
-                    val output = if (tool == null) {
+                    val (rawToolName, toolArgs) = directAcpCall
+                    val canonicalTool = AcpToolNameNormalizer.normalize(rawToolName)
+                        ?: return jsonRpcError(
+                            reqId,
+                            A2aHitlErrorCodes.APPROVAL_BYPASS_REJECTED,
+                            "Invalid ACP tool name",
+                        )
+                    val executor = acpExecutor
+                        ?: return jsonRpcError(
+                            reqId,
+                            A2aHitlErrorCodes.APPROVAL_BYPASS_REJECTED,
+                            "ACP_EXECUTOR_NOT_CONFIGURED",
+                        )
+                    storeTask(
+                        taskId = taskId,
+                        ownerPeerId = taskCtx.callerPeerId,
+                        ownerAgentId = taskCtx.callerAgentId,
+                        ownerUnverified = taskCtx.isUnverifiedPeer,
+                        taskObj = buildA2aTaskObject(taskId, contextId, "working", "Executing ACP $canonicalTool..."),
+                    )
+                    val output = runCatching { executor(taskCtx, canonicalTool, toolArgs) }.getOrElse { err ->
+                        val safeErr = SensitiveRedactor.redactText(err.message ?: err.javaClass.simpleName, 256)
                         PiToolOutput(
                             contentJson = jsonObject {
                                 put("ok", false)
-                                put("error", "Unknown ACP tool '$toolName'")
+                                put("status", "error")
+                                put("error", safeErr)
                             }.stringify(),
-                            summary = "Unknown ACP tool '$toolName'",
+                            summary = "ACP tool '$canonicalTool' failed: $safeErr",
                             isError = true,
                         )
-                    } else {
-                        runCatching { tool.execute(toolArgs) }.getOrElse { err ->
-                            PiToolOutput(
-                                contentJson = jsonObject {
-                                    put("ok", false)
-                                    put("error", err.message ?: err.javaClass.simpleName)
-                                }.stringify(),
-                                summary = "ACP tool '$toolName' failed: ${err.message}",
-                                isError = true,
-                            )
-                        }
                     }
+                    val parsedData = runCatching { MiniJson.parse(output.contentJson) }.getOrNull()
+                    val parsedObj = parsedData as? JsonObject
+                    val statusField = parsedObj?.str("status").orEmpty()
+                    val safeData = parsedObj?.let { sanitizeApprovalWireData(it) } ?: parsedData
+
+                    if (statusField == "awaiting_approval") {
+                        val awaitingTask = buildA2aTaskObject(
+                            taskId = taskId,
+                            contextId = contextId,
+                            state = "input-required",
+                            agentText = SensitiveRedactor.redactText(output.summary),
+                            dataJson = safeData,
+                        )
+                        storeTask(taskId, taskCtx.callerPeerId, taskCtx.callerAgentId, taskCtx.isUnverifiedPeer, awaitingTask)
+                        return jsonRpcOk(reqId, awaitingTask)
+                    }
+
+                    val taskState = if (output.isError) "failed" else "completed"
                     val taskObj = buildA2aTaskObject(
                         taskId = taskId,
                         contextId = contextId,
-                        state = if (output.isError) "failed" else "completed",
-                        agentText = output.summary,
-                        dataJson = runCatching { MiniJson.parse(output.contentJson) }.getOrNull(),
+                        state = taskState,
+                        agentText = SensitiveRedactor.redactText(output.summary),
+                        dataJson = safeData,
                     )
-                    storeTask(taskId, taskObj)
+                    storeTask(taskId, taskCtx.callerPeerId, taskCtx.callerAgentId, taskCtx.isUnverifiedPeer, taskObj)
+                    if (output.isError) {
+                        val errCode = parsedObj?.str("error")
+                        val rpcCode = A2aHitlErrorCodes.forPolicyOrApprovalError(errCode)
+                        return jsonRpcError(
+                            id = reqId,
+                            code = rpcCode,
+                            message = SensitiveRedactor.redactText(errCode ?: output.summary, 256),
+                            data = taskObj,
+                        )
+                    }
                     return jsonRpcOk(reqId, taskObj)
                 }
 
@@ -290,9 +391,16 @@ class PiAgentRuntime(
                     return jsonRpcError(reqId, -32602, "No text or acpCall part in message")
                 }
 
-                storeTask(taskId, buildA2aTaskObject(taskId, contextId, "working", "Processing remote A2A task..."))
+                storeTask(
+                    taskId = taskId,
+                    ownerPeerId = taskCtx.callerPeerId,
+                    ownerAgentId = taskCtx.callerAgentId,
+                    ownerUnverified = taskCtx.isUnverifiedPeer,
+                    taskObj = buildA2aTaskObject(taskId, contextId, "working", "Processing remote A2A task..."),
+                )
                 val taskAbortFlag = AtomicBoolean(false)
                 activeA2aAbortFlags[taskId] = taskAbortFlag
+                val pendingApprovalsOut = ArrayList<JsonObject>()
                 val finalEvent = try {
                     val isolatedHistory = ArrayList<PiMessage>().apply {
                         add(PiMessage.User(textPrompt))
@@ -303,25 +411,36 @@ class PiAgentRuntime(
                         useHistoryLock = false,
                         runAbortFlag = taskAbortFlag,
                         allowSteering = false,
+                        initialCtx = taskCtx,
+                        onApprovalRequired = { pendingApprovalsOut += it },
                         onEvent = onEvent,
                     )
                 } finally {
                     activeA2aAbortFlags.remove(taskId, taskAbortFlag)
                 }
 
-                val (state, reply) = when (finalEvent) {
-                    is PiAgentEvent.Completed -> "completed" to finalEvent.finalText
-                    is PiAgentEvent.Aborted -> "canceled" to finalEvent.partialText.ifBlank { "Aborted" }
-                    is PiAgentEvent.Error -> "failed" to finalEvent.message
-                    else -> "completed" to "Done"
+                val (state, reply, dataJson) = when {
+                    pendingApprovalsOut.isNotEmpty() -> {
+                        val approvalPayload = jsonObject {
+                            put("status", "awaiting_approval")
+                            put("error", "APPROVAL_REQUIRED")
+                            put("approvalRequired", sanitizeApprovalWireData(pendingApprovalsOut.first()))
+                        }
+                        Triple("input-required", "Approval required on host UI", approvalPayload as JsonValue)
+                    }
+                    finalEvent is PiAgentEvent.Completed -> Triple("completed", finalEvent.finalText, null)
+                    finalEvent is PiAgentEvent.Aborted -> Triple("canceled", finalEvent.partialText.ifBlank { "Aborted" }, null)
+                    finalEvent is PiAgentEvent.Error -> Triple("failed", finalEvent.message, null)
+                    else -> Triple("completed", "Done", null)
                 }
                 val taskObj = buildA2aTaskObject(
                     taskId = taskId,
                     contextId = contextId,
                     state = state,
-                    agentText = reply,
+                    agentText = SensitiveRedactor.redactText(reply, 2_000),
+                    dataJson = dataJson,
                 )
-                storeTask(taskId, taskObj)
+                storeTask(taskId, taskCtx.callerPeerId, taskCtx.callerAgentId, taskCtx.isUnverifiedPeer, taskObj)
                 jsonRpcOk(reqId, taskObj)
             }
             else -> jsonRpcError(reqId, -32601, "Unsupported A2A method '$method'")
@@ -334,16 +453,23 @@ class PiAgentRuntime(
         useHistoryLock: Boolean,
         runAbortFlag: AtomicBoolean,
         allowSteering: Boolean,
+        initialCtx: ExecutionContext,
+        onApprovalRequired: (JsonObject) -> Unit = {},
         onEvent: (PiAgentEvent) -> Unit,
     ): PiAgentEvent {
         fun <T> withHist(block: (MutableList<PiMessage>) -> T): T =
             if (useHistoryLock) synchronized(historyLock) { block(targetHistory) } else block(targetHistory)
 
-        val allTools = toolProvider()
+        val allTools = when {
+            visibleToolsProvider != null -> visibleToolsProvider.invoke(initialCtx)
+            initialCtx.callerKind == CallerKind.REMOTE_A2A_PEER && acpExecutor == null -> emptyList()
+            else -> toolProvider()
+        }
         val toolMap = allTools.associateBy { it.spec.name }
         val toolSpecs = allTools.map { it.spec }
         val executions = ArrayList<PiToolExecutionRecord>()
         var lastText = ""
+        var sessionTainted = initialCtx.tainted
 
         try {
             val maxTurns = activeConfig.maxTurns.coerceIn(1, 20)
@@ -427,9 +553,12 @@ class PiAgentRuntime(
                         continue
                     }
 
-                    val argsJson = call.arguments.stringify()
-                    onEvent(PiAgentEvent.ToolExecutionStart(call.id, call.name, argsJson))
+                    val rawArgsJson = call.arguments.stringify()
+                    val redactedArgsJson = SensitiveRedactor.redactArgsJson(call.name, rawArgsJson)
+                    onEvent(PiAgentEvent.ToolExecutionStart(call.id, call.name, redactedArgsJson))
                     val startedMs = System.currentTimeMillis()
+                    val canonicalCallName = AcpToolNameNormalizer.normalize(call.name) ?: call.name
+                    val currentCtx = initialCtx.copy(tainted = sessionTainted)
                     val output = if (call.parseError != null) {
                         PiToolOutput(
                             contentJson = jsonObject {
@@ -439,6 +568,19 @@ class PiAgentRuntime(
                             summary = call.parseError,
                             isError = true,
                         )
+                    } else if (acpExecutor != null) {
+                        val exec = acpExecutor
+                        runCatching { exec.invoke(currentCtx, canonicalCallName, call.arguments) }.getOrElse { err ->
+                            val safeErr = SensitiveRedactor.redactText(err.message ?: err.javaClass.simpleName, 256)
+                            PiToolOutput(
+                                contentJson = jsonObject {
+                                    put("ok", false)
+                                    put("error", safeErr)
+                                }.stringify(),
+                                summary = "Tool failed: $safeErr",
+                                isError = true,
+                            )
+                        }
                     } else {
                         val tool = toolMap[call.name]
                         if (tool == null) {
@@ -452,23 +594,31 @@ class PiAgentRuntime(
                             )
                         } else {
                             runCatching { tool.execute(call.arguments) }.getOrElse { err ->
+                                val safeErr = SensitiveRedactor.redactText(err.message ?: err.javaClass.simpleName, 256)
                                 PiToolOutput(
                                     contentJson = jsonObject {
                                         put("ok", false)
-                                        put("error", err.message ?: err.javaClass.simpleName)
+                                        put("error", safeErr)
                                     }.stringify(),
-                                    summary = "Tool failed: ${err.message ?: err.javaClass.simpleName}",
+                                    summary = "Tool failed: $safeErr",
                                     isError = true,
                                 )
                             }
                         }
                     }
+                    if (!output.isError && canonicalCallName in taintSourceTools) {
+                        sessionTainted = true
+                    }
+                    val parsedOut = runCatching { MiniJson.parseObject(output.contentJson) }.getOrNull()
+                    if (parsedOut?.str("status") == "awaiting_approval") {
+                        parsedOut.obj("approvalRequired")?.let { onApprovalRequired(it) }
+                    }
                     val elapsed = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
                     val record = PiToolExecutionRecord(
                         callId = call.id,
                         toolName = call.name,
-                        argsJson = argsJson,
-                        summary = output.summary,
+                        argsJson = redactedArgsJson,
+                        summary = SensitiveRedactor.redactText(output.summary),
                         isError = output.isError,
                         durationMs = elapsed,
                     )
@@ -550,13 +700,43 @@ class PiAgentRuntime(
         }
     }
 
-    private fun storeTask(taskId: String, taskObj: JsonObject) {
+    private fun isAuthorizedForTask(ctx: ExecutionContext, record: RecordedA2aTask): Boolean {
+        if (ctx.callerKind == CallerKind.LOCAL_USER_UI) return true
+        if (ctx.isUnverifiedPeer || record.ownerUnverified) return false
+        return ctx.callerPeerId.isNotBlank() && ctx.callerPeerId == record.ownerPeerId
+    }
+
+    private fun sanitizeApprovalWireData(obj: JsonObject): JsonObject {
+        val forbidden = setOf("nonce", "bindingmac", "binding_mac", "approversessionproof", "approver_session_proof", "uisessiontoken", "ui_session_token")
+        val cleaned = LinkedHashMap<String, JsonValue>()
+        for ((k, v) in obj.fields) {
+            if (k.lowercase() in forbidden) continue
+            cleaned[k] = when (v) {
+                is JsonObject -> sanitizeApprovalWireData(v)
+                else -> v
+            }
+        }
+        return JsonObject(cleaned)
+    }
+
+    private fun storeTask(
+        taskId: String,
+        ownerPeerId: String,
+        ownerAgentId: String,
+        ownerUnverified: Boolean,
+        taskObj: JsonObject,
+    ) {
         synchronized(tasksLock) {
-            if (recordedTasks.size >= 64) {
+            if (!recordedTasks.containsKey(taskId) && recordedTasks.size >= 64) {
                 val oldest = recordedTasks.keys.firstOrNull()
                 if (oldest != null) recordedTasks.remove(oldest)
             }
-            recordedTasks[taskId] = taskObj
+            recordedTasks[taskId] = RecordedA2aTask(
+                ownerPeerId = ownerPeerId,
+                ownerAgentId = ownerAgentId,
+                ownerUnverified = ownerUnverified,
+                taskObj = taskObj,
+            )
         }
     }
 
@@ -580,9 +760,10 @@ class PiAgentRuntime(
                     put("text", agentText)
                 }
                 if (dataJson != null) {
+                    val safeData = if (dataJson is JsonObject) sanitizeApprovalWireData(dataJson) else dataJson
                     parts += jsonObject {
                         put("kind", "data")
-                        put("data", dataJson)
+                        put("data", safeData)
                     }
                 }
                 put("parts", JsonArray(parts))
@@ -596,12 +777,29 @@ class PiAgentRuntime(
         put("result", result)
     }.stringify()
 
-    private fun jsonRpcError(id: JsonValue, code: Int, message: String): String = jsonObject {
+    private fun jsonRpcError(
+        id: JsonValue,
+        code: Int,
+        message: String,
+        data: JsonValue? = null,
+    ): String = jsonObject {
         put("jsonrpc", "2.0")
         put("id", id)
         putObject("error") {
             put("code", code)
             put("message", message)
+            if (data != null) put("data", data)
         }
     }.stringify()
+
+    companion object {
+        val DEFAULT_TAINT_SOURCE_TOOLS: Set<String> = setOf(
+            "web.search",
+            "web.fetch",
+            "mcp.call_tool",
+            "skills.load",
+            "a2a.send_task",
+            "workspace.read_file",
+        )
+    }
 }

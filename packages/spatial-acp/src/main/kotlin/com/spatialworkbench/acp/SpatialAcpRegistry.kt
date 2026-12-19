@@ -1,11 +1,20 @@
 package com.spatialworkbench.acp
 
+import com.spatialworkbench.acp.security.ApprovalBroker
+import com.spatialworkbench.acp.security.ApprovalConsumeResult
+import com.spatialworkbench.acp.security.ApprovalCreateResult
+import com.spatialworkbench.acp.security.AuditEventInput
+import com.spatialworkbench.acp.security.CanonicalJsonHasher
+import com.spatialworkbench.acp.security.PolicyDecision
+import com.spatialworkbench.acp.security.SensitiveRedactor
+import com.spatialworkbench.acp.security.SpatialPolicyEngine
+import com.spatialworkbench.acp.security.TamperEvidentAuditLogger
 import com.spatialworkbench.agentcore.ai.PiToolSpec
-import com.spatialworkbench.agentcore.json.JsonArray
 import com.spatialworkbench.agentcore.json.JsonObject
 import com.spatialworkbench.agentcore.json.jsonObject
 import com.spatialworkbench.agentcore.loop.PiAgentTool
 import com.spatialworkbench.agentcore.loop.PiToolOutput
+import com.spatialworkbench.agentcore.security.AcpToolNameNormalizer
 import com.spatialworkbench.agentworkbench.i18n.AppLanguage
 import com.spatialworkbench.agentworkbench.spatialkit.CenterDeckModule
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackRegistry
@@ -26,7 +35,10 @@ import java.util.ArrayDeque
  */
 class SpatialAcpRegistry(
     private val host: SpatialAcpHost,
-    private val allowRemoteControl: () -> Boolean = { true },
+    private val allowRemoteControl: () -> Boolean = { false },
+    val auditLogger: TamperEvidentAuditLogger = TamperEvidentAuditLogger(),
+    val approvalBroker: ApprovalBroker = ApprovalBroker(auditLogger = auditLogger),
+    val policyEngine: SpatialPolicyEngine = SpatialPolicyEngine(allowRemoteControl = allowRemoteControl),
 ) {
     private val undoLock = Any()
     private val undoStack = ArrayDeque<WorkspaceState>()
@@ -34,79 +46,407 @@ class SpatialAcpRegistry(
 
     private data class RegisteredCommand(
         val effect: AcpEffectClass,
+        val staticRisk: RiskTier,
         val spec: PiToolSpec,
-        val handler: (JsonObject) -> AcpExecutionEnvelope,
+        val handler: (ExecutionContext, JsonObject) -> AcpExecutionEnvelope,
     )
 
     private val commands: LinkedHashMap<String, RegisteredCommand> = LinkedHashMap()
 
     init {
         registerAll()
+        val missingPolicies = commands.keys - SpatialPolicyEngine.COMMAND_POLICIES.keys
+        check(missingPolicies.isEmpty()) { "Missing policy metadata for ACP commands: $missingPolicies" }
     }
 
     fun listToolSpecs(): List<PiToolSpec> = commands.values.map { it.spec }
 
-    fun catalogJson(): JsonObject = jsonObject {
-        put("protocol", "spatial-acp/1.0")
-        put("count", commands.size)
-        putArray("tools", commands.values.map { cmd ->
-            jsonObject {
-                put("name", cmd.spec.name)
-                put("effect", cmd.effect.wireId)
-                put("description", cmd.spec.description)
-                put("parameters", cmd.spec.parametersSchema)
-            }
-        })
+    fun listToolSpecs(ctx: ExecutionContext): List<PiToolSpec> =
+        commands.values
+            .filter { policyEngine.isVisibleTo(ctx, it.spec.name) }
+            .map { it.spec }
+
+    /**
+     * Caller-scoped self-describing catalog (`spatial-acp/1.1` default).
+     * Filters out tools the caller is not permitted to see and annotates per-caller approval policy.
+     */
+    fun catalogJson(
+        ctx: ExecutionContext,
+        protocolVersion: String = "spatial-acp/1.1",
+    ): JsonObject {
+        val visible = commands.values.filter { policyEngine.isVisibleTo(ctx, it.spec.name) }
+        return jsonObject {
+            put("protocol", protocolVersion)
+            put("count", visible.size)
+            putStringArray("capabilities", listOf("urn:spatial-workbench:hitl:v1"))
+            putArray("tools", visible.map { cmd ->
+                jsonObject {
+                    put("name", cmd.spec.name)
+                    put("effect", cmd.effect.wireIdForProtocol(protocolVersion, cmd.spec.name))
+                    put("riskTier", cmd.staticRisk.wireId)
+                    put("approvalPolicy", policyEngine.approvalPolicyLabel(ctx, cmd.spec.name))
+                    put("requiresApprovalForCaller", policyEngine.requiresApprovalFor(ctx, cmd.spec.name))
+                    put("description", cmd.spec.description)
+                    put("parameters", cmd.spec.parametersSchema)
+                }
+            })
+        }
     }
 
+    /**
+     * Fail-closed legacy catalog projection defaulting to [ExecutionContext.unverifiedRemotePeer].
+     * Prefer [catalogJson]`(ctx)` for trusted callers.
+     */
+    fun catalogJson(): JsonObject = catalogJson(ExecutionContext.unverifiedRemotePeer())
+
+    /**
+     * Context-bound PiAgent tool projection. Every invocation routes through the single PEP
+     * `execute(ctxProvider(), name, args)` and never exposes raw command handlers.
+     */
+    fun asPiAgentTools(ctxProvider: () -> ExecutionContext): List<PiAgentTool> =
+        commands.values.map { cmd ->
+            object : PiAgentTool {
+                override val spec: PiToolSpec = cmd.spec
+                override fun execute(args: JsonObject): PiToolOutput =
+                    envelopeToToolOutput(execute(ctxProvider(), cmd.spec.name, args))
+            }
+        }
+
+    /**
+     * Context-bound and visibility-filtered PiAgent tool projection for a fixed [ctx].
+     */
+    fun asVisiblePiAgentTools(ctx: ExecutionContext): List<PiAgentTool> =
+        commands.values
+            .filter { policyEngine.isVisibleTo(ctx, it.spec.name) }
+            .map { cmd ->
+                object : PiAgentTool {
+                    override val spec: PiToolSpec = cmd.spec
+                    override fun execute(args: JsonObject): PiToolOutput =
+                        envelopeToToolOutput(execute(ctx, cmd.spec.name, args))
+                }
+            }
+
+    /**
+     * Legacy no-context projection kept strictly for P0 source compatibility with `apps/`.
+     * Always fails closed with `CALLER_CONTEXT_MISSING` and zero side effects.
+     */
     fun asPiAgentTools(): List<PiAgentTool> = commands.values.map { cmd ->
         object : PiAgentTool {
             override val spec: PiToolSpec = cmd.spec
-            override fun execute(args: JsonObject): PiToolOutput {
-                val env = execute(cmd.spec.name, args)
-                return PiToolOutput(
-                    contentJson = env.toJson().stringify(),
-                    summary = env.summary,
-                    isError = !env.ok,
-                )
-            }
+            override fun execute(args: JsonObject): PiToolOutput =
+                envelopeToToolOutput(execute(cmd.spec.name, args))
         }
     }
 
+    /**
+     * Legacy no-context execute overload kept strictly fail-closed.
+     * Uncontextualized direct execution is forbidden; always use `execute(ctx, toolName, args)`.
+     */
     fun execute(toolName: String, args: JsonObject = JsonObject()): AcpExecutionEnvelope {
-        val rawName = toolName.trim()
-        val cmd = commands[rawName]
-            ?: commands[rawName.replace("__", ".")]
-            ?: return AcpExecutionEnvelope(
-                ok = false,
-                tool = toolName,
-                effect = AcpEffectClass.READ,
-                summary = "Unknown ACP command '$toolName'",
-                error = "Command '$toolName' is not registered",
-                fixHint = "Call acp.catalog to inspect valid command names.",
+        val normalized = AcpToolNameNormalizer.normalize(toolName)
+        val safeTool = normalized ?: SensitiveRedactor.redactText(toolName, 96)
+        val meta = normalized?.let { policyEngine.metaFor(it) }
+        val cleanArgs = SpatialPolicyEngine.stripSpoofedControlFields(args)
+        val argsHash = CanonicalJsonHasher.canonicalJsonSha256(cleanArgs)
+        val preview = SensitiveRedactor.redactArgsPreview(safeTool, cleanArgs)
+        val unverified = ExecutionContext.unverifiedRemotePeer()
+        auditLogger.record(
+            AuditEventInput(
+                traceId = unverified.traceId,
+                taskId = unverified.taskId,
+                contextId = unverified.contextId,
+                callerKind = unverified.callerKind,
+                callerPeerId = unverified.callerPeerId,
+                callerAgentId = unverified.callerAgentId,
+                tainted = true,
+                toolName = safeTool,
+                effect = meta?.staticEffect ?: AcpEffectClass.READ,
+                risk = meta?.staticRisk ?: RiskTier.T3_DESTRUCTIVE_OR_CONTROL,
+                decision = "POLICY_DENY",
+                reasonCode = "CALLER_CONTEXT_MISSING",
+                canonicalArgsSha256 = argsHash,
+                argsPreviewRedacted = preview,
+                outcome = "BLOCKED",
+                errorCode = "CALLER_CONTEXT_MISSING",
+            ),
+            failClosed = false,
+        )
+        return AcpExecutionEnvelope(
+            ok = false,
+            tool = safeTool,
+            effect = meta?.staticEffect ?: AcpEffectClass.READ,
+            summary = "Execution rejected: caller ExecutionContext is required",
+            error = "CALLER_CONTEXT_MISSING",
+            fixHint = "Invoke SpatialAcpRegistry.execute(ctx, toolName, args) with a server-constructed ExecutionContext.",
+            status = "denied",
+            risk = meta?.staticRisk ?: RiskTier.T3_DESTRUCTIVE_OR_CONTROL,
+            traceId = unverified.traceId,
+        )
+    }
+
+    /**
+     * Sole Policy Enforcement Point (PEP) for all ACP command executions.
+     *
+     * Mandatory non-skippable order:
+     * 1. Strict tool-name normalization & table lookup.
+     * 2. Strip untrusted client-supplied control fields (`approved`, `autoApprove`, `risk`, `callerPeer`, ...).
+     * 3. Compute canonical args SHA-256 & redacted preview.
+     * 4. Evaluate `SpatialPolicyEngine` (PDP) using server-constructed [ctx] and dynamic risk elevation.
+     * 5. For `RequireApproval`, either atomically consume a bound `APPROVED` grant or create/reuse a `PENDING` request.
+     * 6. Audit every outcome (fail-closed for T2/T3 and approval lifecycle events).
+     */
+    fun execute(
+        ctx: ExecutionContext,
+        toolName: String,
+        args: JsonObject = JsonObject(),
+    ): AcpExecutionEnvelope {
+        val startedMs = System.currentTimeMillis()
+        val normalized = AcpToolNameNormalizer.normalize(toolName)
+        val cmd = normalized?.let { commands[it] }
+        val cleanArgs = SpatialPolicyEngine.stripSpoofedControlFields(args)
+        val argsHash = CanonicalJsonHasher.canonicalJsonSha256(cleanArgs)
+        val safeToolLabel = normalized ?: SensitiveRedactor.redactText(toolName, 96)
+        val preview = SensitiveRedactor.redactArgsPreview(safeToolLabel, cleanArgs)
+
+        if (cmd == null) {
+            auditLogger.record(
+                AuditEventInput(
+                    traceId = ctx.traceId,
+                    taskId = ctx.taskId,
+                    contextId = ctx.contextId,
+                    callerKind = ctx.callerKind,
+                    callerPeerId = ctx.callerPeerId,
+                    callerAgentId = ctx.callerAgentId,
+                    tainted = ctx.tainted,
+                    toolName = safeToolLabel,
+                    effect = AcpEffectClass.READ,
+                    risk = RiskTier.T3_DESTRUCTIVE_OR_CONTROL,
+                    decision = "POLICY_DENY",
+                    reasonCode = "UNKNOWN_COMMAND",
+                    canonicalArgsSha256 = argsHash,
+                    argsPreviewRedacted = preview,
+                    outcome = "BLOCKED",
+                    errorCode = "UNKNOWN_COMMAND",
+                ),
+                failClosed = false,
             )
-        val isReadOnlySubcommand = cmd.spec.name == "stream.control" &&
-            args.str("command").orEmpty().trim().equals("status", ignoreCase = true)
-        if (cmd.effect == AcpEffectClass.REMOTE_CONTROL && !isReadOnlySubcommand && !allowRemoteControl()) {
             return AcpExecutionEnvelope(
                 ok = false,
-                tool = cmd.spec.name,
-                effect = cmd.effect,
-                summary = "Remote control tool '${cmd.spec.name}' is disabled by user policy",
-                error = "REMOTE_CONTROL_DISABLED",
-                fixHint = "Enable remote agent control in Agent settings before calling this command.",
+                tool = safeToolLabel,
+                effect = AcpEffectClass.READ,
+                summary = "Unknown ACP command '$safeToolLabel'",
+                error = "UNKNOWN_COMMAND",
+                fixHint = "Call acp.catalog to inspect valid command names.",
+                status = "denied",
+                risk = RiskTier.T3_DESTRUCTIVE_OR_CONTROL,
+                traceId = ctx.traceId,
             )
         }
-        return runCatching { cmd.handler(args) }.getOrElse { err ->
+
+        val canonicalName = cmd.spec.name
+        val decision = policyEngine.evaluate(ctx, canonicalName, cleanArgs)
+        var consumedApprovalId: String? = null
+
+        when (decision) {
+            is PolicyDecision.Deny -> {
+                val auditFailClosed = decision.effectiveRisk.level >= RiskTier.T2_EXTERNAL_OR_PERSIST.level
+                val auditRes = auditLogger.record(
+                    AuditEventInput(
+                        traceId = ctx.traceId,
+                        taskId = ctx.taskId,
+                        contextId = ctx.contextId,
+                        callerKind = ctx.callerKind,
+                        callerPeerId = ctx.callerPeerId,
+                        callerAgentId = ctx.callerAgentId,
+                        tainted = ctx.tainted,
+                        toolName = canonicalName,
+                        effect = decision.effectiveEffect,
+                        risk = decision.effectiveRisk,
+                        decision = "POLICY_DENY",
+                        reasonCode = decision.reasonCode,
+                        canonicalArgsSha256 = argsHash,
+                        argsPreviewRedacted = preview,
+                        outcome = "BLOCKED",
+                        durationMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L),
+                        errorCode = decision.reasonCode,
+                    ),
+                    failClosed = auditFailClosed,
+                )
+                val finalErr = if (auditFailClosed && auditRes.isFailure) "AUDIT_WRITE_FAILED" else decision.reasonCode
+                return AcpExecutionEnvelope(
+                    ok = false,
+                    tool = canonicalName,
+                    effect = decision.effectiveEffect,
+                    summary = decision.message,
+                    error = finalErr,
+                    fixHint = if (finalErr == "REMOTE_CONTROL_DISABLED") {
+                        "Enable remote agent control in Agent settings before calling this command."
+                    } else {
+                        null
+                    },
+                    status = "denied",
+                    risk = decision.effectiveRisk,
+                    traceId = ctx.traceId,
+                )
+            }
+            is PolicyDecision.RequireApproval -> {
+                val grantId = ctx.presentedGrantId?.takeIf { it.isNotBlank() }
+                if (grantId != null) {
+                    when (val consumed = approvalBroker.consumeForExecution(grantId, ctx, canonicalName, cleanArgs)) {
+                        is ApprovalConsumeResult.Consumed -> {
+                            consumedApprovalId = consumed.request.approvalId
+                        }
+                        is ApprovalConsumeResult.Rejected -> {
+                            return AcpExecutionEnvelope(
+                                ok = false,
+                                tool = canonicalName,
+                                effect = decision.effectiveEffect,
+                                summary = consumed.message,
+                                error = consumed.reasonCode,
+                                status = "denied",
+                                approvalId = grantId,
+                                risk = decision.effectiveRisk,
+                                traceId = ctx.traceId,
+                            )
+                        }
+                    }
+                } else {
+                    return when (
+                        val created = approvalBroker.createOrReusePending(
+                            ctx = ctx,
+                            canonicalTool = canonicalName,
+                            effect = decision.effectiveEffect,
+                            risk = decision.effectiveRisk,
+                            argsSha256 = decision.argsSha256,
+                            previewRedacted = decision.previewRedacted,
+                            summary = decision.summary,
+                        )
+                    ) {
+                        is ApprovalCreateResult.AuditFailed -> AcpExecutionEnvelope(
+                            ok = false,
+                            tool = canonicalName,
+                            effect = decision.effectiveEffect,
+                            summary = "Audit write failed; execution aborted (fail-closed)",
+                            error = "AUDIT_WRITE_FAILED",
+                            status = "denied",
+                            risk = decision.effectiveRisk,
+                            traceId = ctx.traceId,
+                        )
+                        is ApprovalCreateResult.LimitExceeded -> AcpExecutionEnvelope(
+                            ok = false,
+                            tool = canonicalName,
+                            effect = decision.effectiveEffect,
+                            summary = created.message,
+                            error = created.reasonCode,
+                            status = "denied",
+                            risk = decision.effectiveRisk,
+                            traceId = ctx.traceId,
+                        )
+                        is ApprovalCreateResult.Ready -> AcpExecutionEnvelope(
+                            ok = false,
+                            tool = canonicalName,
+                            effect = decision.effectiveEffect,
+                            summary = "Approval required on host UI before executing '$canonicalName'",
+                            error = "APPROVAL_REQUIRED",
+                            fixHint = "APPROVAL_REQUIRED_ON_HOST",
+                            status = "awaiting_approval",
+                            approvalId = created.request.approvalId,
+                            risk = decision.effectiveRisk,
+                            traceId = ctx.traceId,
+                            expiresAtUnixMs = created.request.expiresAtUnixMs,
+                            approvalRequired = created.request.toRedactedWireJson(),
+                        )
+                    }
+                }
+            }
+            is PolicyDecision.Allow -> {
+                val allowAuditFailClosed = decision.effectiveRisk.level >= RiskTier.T2_EXTERNAL_OR_PERSIST.level
+                val auditRes = auditLogger.record(
+                    AuditEventInput(
+                        traceId = ctx.traceId,
+                        taskId = ctx.taskId,
+                        contextId = ctx.contextId,
+                        callerKind = ctx.callerKind,
+                        callerPeerId = ctx.callerPeerId,
+                        callerAgentId = ctx.callerAgentId,
+                        tainted = ctx.tainted,
+                        toolName = canonicalName,
+                        effect = decision.effectiveEffect,
+                        risk = decision.effectiveRisk,
+                        decision = "POLICY_ALLOW",
+                        reasonCode = decision.reasonCode,
+                        canonicalArgsSha256 = argsHash,
+                        argsPreviewRedacted = preview,
+                        outcome = "ALLOWED",
+                    ),
+                    failClosed = allowAuditFailClosed,
+                )
+                if (allowAuditFailClosed && auditRes.isFailure) {
+                    return AcpExecutionEnvelope(
+                        ok = false,
+                        tool = canonicalName,
+                        effect = decision.effectiveEffect,
+                        summary = "Audit write failed; execution aborted (fail-closed)",
+                        error = "AUDIT_WRITE_FAILED",
+                        status = "denied",
+                        risk = decision.effectiveRisk,
+                        traceId = ctx.traceId,
+                    )
+                }
+            }
+        }
+
+        val rawEnv = runCatching { cmd.handler(ctx, cleanArgs) }.getOrElse { err ->
+            val safeMsg = SensitiveRedactor.redactText(err.message ?: err.javaClass.simpleName, 256)
             AcpExecutionEnvelope(
                 ok = false,
-                tool = cmd.spec.name,
-                effect = cmd.effect,
-                summary = "ACP command '${cmd.spec.name}' failed: ${err.message}",
-                error = err.message ?: err.javaClass.simpleName,
+                tool = canonicalName,
+                effect = decision.effectiveEffect,
+                summary = "ACP command '$canonicalName' failed: $safeMsg",
+                error = safeMsg,
             )
         }
+        val durationMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+        if (consumedApprovalId != null) {
+            approvalBroker.markExecutionOutcome(consumedApprovalId, rawEnv.ok)
+        }
+        auditLogger.record(
+            AuditEventInput(
+                traceId = ctx.traceId,
+                taskId = ctx.taskId,
+                contextId = ctx.contextId,
+                approvalId = consumedApprovalId,
+                callerKind = ctx.callerKind,
+                callerPeerId = ctx.callerPeerId,
+                callerAgentId = ctx.callerAgentId,
+                tainted = ctx.tainted,
+                toolName = canonicalName,
+                effect = decision.effectiveEffect,
+                risk = decision.effectiveRisk,
+                decision = if (rawEnv.ok) "TOOL_EXECUTED_OK" else "TOOL_EXECUTED_ERR",
+                reasonCode = if (rawEnv.ok) "EXECUTED" else "HANDLER_ERROR",
+                canonicalArgsSha256 = argsHash,
+                argsPreviewRedacted = preview,
+                outcome = if (rawEnv.ok) "OK" else "ERROR",
+                durationMs = durationMs,
+                errorCode = rawEnv.error,
+            ),
+            failClosed = false,
+        )
+        return rawEnv.copy(
+            effect = decision.effectiveEffect,
+            status = if (rawEnv.ok) "executed" else "error",
+            approvalId = consumedApprovalId,
+            risk = decision.effectiveRisk,
+            traceId = ctx.traceId,
+        )
     }
+
+    private fun envelopeToToolOutput(env: AcpExecutionEnvelope): PiToolOutput = PiToolOutput(
+        contentJson = env.toJson().stringify(),
+        summary = SensitiveRedactor.redactText(env.summary),
+        isError = !env.ok,
+    )
 
     private fun recordUndoPoint() {
         val current = host.getState()
@@ -121,10 +461,13 @@ class SpatialAcpRegistry(
         effect: AcpEffectClass,
         description: String,
         schema: JsonObject,
-        handler: (JsonObject) -> AcpExecutionEnvelope,
+        handler: (ExecutionContext, JsonObject) -> AcpExecutionEnvelope,
     ) {
+        val meta = SpatialPolicyEngine.COMMAND_POLICIES[name]
+            ?: error("Missing CommandPolicyMeta for '$name'")
         commands[name] = RegisteredCommand(
-            effect = effect,
+            effect = meta.staticEffect,
+            staticRisk = meta.staticRisk,
             spec = PiToolSpec(name = name, description = description, parametersSchema = schema),
             handler = handler,
         )
@@ -136,13 +479,14 @@ class SpatialAcpRegistry(
             effect = AcpEffectClass.READ,
             description = "Return the self-describing catalog of all available Spatial Workbench ACP commands.",
             schema = emptySchema(),
-        ) {
+        ) { ctx, _ ->
+            val cat = catalogJson(ctx)
             AcpExecutionEnvelope(
                 ok = true,
                 tool = "acp.catalog",
                 effect = AcpEffectClass.READ,
-                summary = "Listed ${commands.size} ACP commands",
-                result = catalogJson(),
+                summary = "Listed ${cat.int("count") ?: 0} ACP commands",
+                result = cat,
             )
         }
 
@@ -151,15 +495,16 @@ class SpatialAcpRegistry(
             effect = AcpEffectClass.READ,
             description = "Inspect the current workspace state: layout topology, center deck, left/right wings, UI theme, environment/MR mode, input mode, open windows, cinema playback, and stream status.",
             schema = emptySchema(),
-        ) {
+        ) { ctx, _ ->
             val s = host.getState()
             val stream = host.getStreamStatus()
+            val redactNetwork = ctx.callerKind == CallerKind.REMOTE_A2A_PEER
             AcpExecutionEnvelope(
                 ok = true,
                 tool = "workspace.get_state",
                 effect = AcpEffectClass.READ,
                 summary = "Workspace state snapshot (${s.activeWindowTopology.name}, ${s.centerDeckModule.name})",
-                result = stateSnapshotJson(s, stream),
+                result = stateSnapshotJson(s, stream, redactNetwork = redactNetwork),
             )
         }
 
@@ -168,7 +513,7 @@ class SpatialAcpRegistry(
             effect = AcpEffectClass.READ,
             description = "List all supported topologies, center decks, wing modules, UI themes, environment packs, window keys, and languages.",
             schema = emptySchema(),
-        ) {
+        ) { _, _ ->
             val s = host.getState()
             val caps = jsonObject {
                 putStringArray("topologies", WorkspaceWindowTopology.entries.map { it.name })
@@ -194,7 +539,7 @@ class SpatialAcpRegistry(
             effect = AcpEffectClass.UI_WRITE,
             description = "Undo the most recent layout, theme, wing, or environment change.",
             schema = emptySchema(),
-        ) {
+        ) { _, _ ->
             val prev = synchronized(undoLock) { if (undoStack.isEmpty()) null else undoStack.removeLast() }
             if (prev == null) {
                 AcpExecutionEnvelope(
@@ -230,7 +575,7 @@ class SpatialAcpRegistry(
                 }
                 putStringArray("required", listOf("topology"))
             },
-        ) { args ->
+        ) { _, args ->
             val raw = args.str("topology").orEmpty().trim()
             val topology = parseEnumLoose(WorkspaceWindowTopology.entries, raw)
                 ?: return@register invalidArg(
@@ -269,7 +614,7 @@ class SpatialAcpRegistry(
                 }
                 putStringArray("required", listOf("module"))
             },
-        ) { args ->
+        ) { _, args ->
             val raw = args.str("module").orEmpty().trim()
             val mod = parseEnumLoose(CenterDeckModule.entries, raw)
                 ?: return@register invalidArg(
@@ -309,7 +654,7 @@ class SpatialAcpRegistry(
                     putObject("widthDp") { put("type", "integer") }
                 }
             },
-        ) { args ->
+        ) { _, args ->
             val sideRaw = args.str("side")?.trim()
             val side = sideRaw?.let { parseEnumLoose(WingSlotSide.entries, it) }
             val visible = args.bool("visible")
@@ -371,7 +716,7 @@ class SpatialAcpRegistry(
                     putObject("expanded") { put("type", "boolean") }
                 }
             },
-        ) { args ->
+        ) { _, args ->
             val desired = args.bool("expanded")
             val current = host.getState().expandedTopDeck
             val next = if (desired == null || desired != current) {
@@ -399,7 +744,7 @@ class SpatialAcpRegistry(
                     putObject("overlay") { put("type", "boolean") }
                 }
             },
-        ) { args ->
+        ) { _, args ->
             val desired = args.bool("overlay")
             val current = host.getState().hybridOverlayMode
             val next = if (desired == null || desired != current) {
@@ -432,7 +777,7 @@ class SpatialAcpRegistry(
                 }
                 putStringArray("required", listOf("window", "open"))
             },
-        ) { args ->
+        ) { _, args ->
             val key = args.str("window").orEmpty().trim().lowercase()
             val open = args.bool("open")
                 ?: return@register invalidArg("window.set_open", AcpEffectClass.UI_WRITE, "Missing boolean 'open'", "Pass open=true or open=false")
@@ -462,7 +807,7 @@ class SpatialAcpRegistry(
                 }
                 putStringArray("required", listOf("skin"))
             },
-        ) { args ->
+        ) { _, args ->
             val raw = args.str("skin").orEmpty().trim()
             val themeId = if (raw.equals("AUTO", ignoreCase = true) || raw.isEmpty()) {
                 null
@@ -500,7 +845,7 @@ class SpatialAcpRegistry(
                 }
                 putStringArray("required", listOf("target"))
             },
-        ) { args ->
+        ) { _, args ->
             val target = args.str("target").orEmpty().trim().lowercase()
             if (target.isEmpty()) {
                 return@register invalidArg(
@@ -590,7 +935,7 @@ class SpatialAcpRegistry(
                 }
                 putStringArray("required", listOf("language"))
             },
-        ) { args ->
+        ) { _, args ->
             val raw = args.str("language").orEmpty().trim().lowercase()
             val lang = when (raw) {
                 "zh", "zh-cn", "chinese" -> AppLanguage.ZH_CN
@@ -626,7 +971,7 @@ class SpatialAcpRegistry(
                     putObject("openSystemDialog") { put("type", "boolean") }
                 }
             },
-        ) { args ->
+        ) { _, args ->
             val parsedMode = args.str("controlMode")?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
                 when (raw.lowercase()) {
                     "eye_gaze_pinch", "eye", "gaze" -> StreamControlMode.EYE_GAZE_PINCH
@@ -691,7 +1036,7 @@ class SpatialAcpRegistry(
                     putObject("audioDucking") { put("type", "boolean") }
                 }
             },
-        ) { args ->
+        ) { _, args ->
             val playing = args.bool("playing")
             val vol = args.float("volume")?.coerceIn(0f, 1f)
             val ratio = args.str("aspectRatio")?.trim()?.let { raw ->
@@ -748,16 +1093,17 @@ class SpatialAcpRegistry(
                 }
                 putStringArray("required", listOf("command"))
             },
-        ) { args ->
+        ) { ctx, args ->
             val cmd = args.str("command").orEmpty().trim().lowercase()
             if (cmd == "status") {
                 val st = host.getStreamStatus()
+                val redactNetwork = ctx.callerKind == CallerKind.REMOTE_A2A_PEER
                 return@register AcpExecutionEnvelope(
                     ok = true,
                     tool = "stream.control",
                     effect = AcpEffectClass.READ,
                     summary = if (st.connected) "PC stream connected (${st.hostName})" else "PC stream disconnected",
-                    result = streamSnapshotJson(st),
+                    result = streamSnapshotJson(st, redactNetwork = redactNetwork),
                 )
             }
             val outcome = host.controlStream(cmd, args.str("qualityPreset"))
@@ -774,7 +1120,7 @@ class SpatialAcpRegistry(
 
         register(
             name = "stream.send_input",
-            effect = AcpEffectClass.REMOTE_CONTROL,
+            effect = AcpEffectClass.DESTRUCTIVE,
             description = "Send remote input to the connected AetherDesk PC stream: action ('click', 'right_click', 'type_text', 'shortcut'), normalized x/y in [0,1], text, or shortcut ('esc', 'tab', 'ctrl_c', 'ctrl_v', 'alt_tab', 'win_d', 'task_mgr').",
             schema = jsonObject {
                 put("type", "object")
@@ -790,7 +1136,7 @@ class SpatialAcpRegistry(
                 }
                 putStringArray("required", listOf("action"))
             },
-        ) { args ->
+        ) { _, args ->
             val action = args.str("action").orEmpty().trim().lowercase()
             val outcome = host.sendStreamInput(
                 action = action,
@@ -803,7 +1149,7 @@ class SpatialAcpRegistry(
             AcpExecutionEnvelope(
                 ok = outcome.ok,
                 tool = "stream.send_input",
-                effect = AcpEffectClass.REMOTE_CONTROL,
+                effect = AcpEffectClass.DESTRUCTIVE,
                 summary = outcome.summary,
                 result = outcome.payload,
                 error = outcome.error,
@@ -821,7 +1167,7 @@ class SpatialAcpRegistry(
                     putObject("skillFilter") { put("type", "string") }
                 }
             },
-        ) { args ->
+        ) { _, args ->
             val agents = host.discoverRemoteAgents(args.str("skillFilter"))
             AcpExecutionEnvelope(
                 ok = true,
@@ -859,7 +1205,7 @@ class SpatialAcpRegistry(
                 }
                 putStringArray("required", listOf("agentId", "prompt"))
             },
-        ) { args ->
+        ) { _, args ->
             val agentId = args.str("agentId").orEmpty().trim()
             val prompt = args.str("prompt").orEmpty().trim()
             if (agentId.isEmpty() || prompt.isEmpty()) {
@@ -894,7 +1240,7 @@ class SpatialAcpRegistry(
                 }
                 putStringArray("required", listOf("taskId", "agentId"))
             },
-        ) { args ->
+        ) { _, args ->
             val taskId = args.str("taskId").orEmpty().trim()
             val agentId = args.str("agentId").orEmpty().trim()
             val cancel = args.bool("cancel") ?: false
@@ -929,7 +1275,7 @@ class SpatialAcpRegistry(
                 }
                 putStringArray("required", listOf("query"))
             },
-        ) { args ->
+        ) { _, args ->
             val query = args.str("query").orEmpty().trim()
             if (query.isEmpty()) {
                 return@register invalidArg("web.search", AcpEffectClass.READ, "Missing search query", "Pass a non-empty 'query' string.")
@@ -979,7 +1325,7 @@ class SpatialAcpRegistry(
                     }
                 }
             },
-        ) { args ->
+        ) { _, args ->
             val parsedTasks = ArrayList<AcpSubagentTaskSpec>()
             args.arr("tasks")?.items.orEmpty().forEachIndexed { idx, item ->
                 val obj = item as? JsonObject ?: return@forEachIndexed
@@ -1037,7 +1383,7 @@ class SpatialAcpRegistry(
             effect = AcpEffectClass.READ,
             description = "List configured local/remote MCP servers and discover their exposed tools via JSON-RPC 2.0 tools/list.",
             schema = emptySchema(),
-        ) {
+        ) { _, _ ->
             val servers = host.listMcpServers()
             val totalTools = servers.sumOf { it.tools.size }
             AcpExecutionEnvelope(
@@ -1050,7 +1396,7 @@ class SpatialAcpRegistry(
                     putArray("servers", servers.map { s ->
                         jsonObject {
                             put("name", s.name)
-                            put("endpointUrl", s.endpointUrl)
+                            put("endpointUrl", SensitiveRedactor.redactUrl(s.endpointUrl))
                             put("connected", s.connected)
                             if (s.error != null) put("error", s.error)
                             putArray("tools", s.tools.map { t ->
@@ -1067,7 +1413,7 @@ class SpatialAcpRegistry(
 
         register(
             name = "mcp.call_tool",
-            effect = AcpEffectClass.REMOTE_CONTROL,
+            effect = AcpEffectClass.DESTRUCTIVE,
             description = "Invoke a tool on a configured MCP server via JSON-RPC 2.0 tools/call.",
             schema = jsonObject {
                 put("type", "object")
@@ -1078,18 +1424,18 @@ class SpatialAcpRegistry(
                 }
                 putStringArray("required", listOf("server", "tool"))
             },
-        ) { args ->
+        ) { _, args ->
             val server = args.str("server").orEmpty().trim()
             val tool = args.str("tool").orEmpty().trim()
             if (server.isEmpty() || tool.isEmpty()) {
-                return@register invalidArg("mcp.call_tool", AcpEffectClass.REMOTE_CONTROL, "server and tool are required", "Call mcp.list_servers first to inspect available servers and tools.")
+                return@register invalidArg("mcp.call_tool", AcpEffectClass.DESTRUCTIVE, "server and tool are required", "Call mcp.list_servers first to inspect available servers and tools.")
             }
             val toolArgs = args.obj("arguments") ?: JsonObject()
             val outcome = host.callMcpTool(server, tool, toolArgs)
             AcpExecutionEnvelope(
                 ok = outcome.ok,
                 tool = "mcp.call_tool",
-                effect = AcpEffectClass.REMOTE_CONTROL,
+                effect = AcpEffectClass.DESTRUCTIVE,
                 summary = outcome.summary,
                 result = outcome.payload,
                 error = outcome.error,
@@ -1102,7 +1448,7 @@ class SpatialAcpRegistry(
             effect = AcpEffectClass.READ,
             description = "List all available built-in, local device, and discovered remote A2A agent skills.",
             schema = emptySchema(),
-        ) {
+        ) { _, _ ->
             val skills = host.listSkills()
             AcpExecutionEnvelope(
                 ok = true,
@@ -1134,7 +1480,7 @@ class SpatialAcpRegistry(
                 }
                 putStringArray("required", listOf("skillId"))
             },
-        ) { args ->
+        ) { _, args ->
             val id = args.str("skillId").orEmpty().trim()
             if (id.isEmpty()) {
                 return@register invalidArg("skills.load", AcpEffectClass.READ, "Missing skillId", "Call skills.list first.")
@@ -1174,7 +1520,7 @@ class SpatialAcpRegistry(
                 }
                 putStringArray("required", listOf("url"))
             },
-        ) { args ->
+        ) { _, args ->
             val url = args.str("url").orEmpty().trim()
             if (url.isEmpty()) {
                 return@register invalidArg("web.fetch", AcpEffectClass.READ, "Missing url", "Pass a public https:// URL.")
@@ -1205,7 +1551,7 @@ class SpatialAcpRegistry(
                     putObject("subDir") { put("type", "string") }
                 }
             },
-        ) { args ->
+        ) { _, args ->
             val subDir = args.str("subDir").orEmpty().trim()
             val files = host.listWorkspaceFiles(subDir)
             AcpExecutionEnvelope(
@@ -1240,7 +1586,7 @@ class SpatialAcpRegistry(
                 }
                 putStringArray("required", listOf("path"))
             },
-        ) { args ->
+        ) { _, args ->
             val path = args.str("path").orEmpty().trim()
             if (path.isEmpty()) {
                 return@register invalidArg("workspace.read_file", AcpEffectClass.READ, "Missing path", "Pass a relative path inside the workspace sandbox, e.g. 'notes/todo.md'.")
@@ -1271,7 +1617,7 @@ class SpatialAcpRegistry(
                 }
                 putStringArray("required", listOf("path", "content"))
             },
-        ) { args ->
+        ) { _, args ->
             val path = args.str("path").orEmpty().trim()
             val content = args.str("content") ?: ""
             val append = args.bool("append") ?: false
@@ -1292,7 +1638,7 @@ class SpatialAcpRegistry(
 
         register(
             name = "workspace.delete_file",
-            effect = AcpEffectClass.UI_WRITE,
+            effect = AcpEffectClass.DESTRUCTIVE,
             description = "Delete a file inside the app-private agent workspace sandbox.",
             schema = jsonObject {
                 put("type", "object")
@@ -1301,16 +1647,16 @@ class SpatialAcpRegistry(
                 }
                 putStringArray("required", listOf("path"))
             },
-        ) { args ->
+        ) { _, args ->
             val path = args.str("path").orEmpty().trim()
             if (path.isEmpty()) {
-                return@register invalidArg("workspace.delete_file", AcpEffectClass.UI_WRITE, "Missing path", "Pass a relative file path to delete.")
+                return@register invalidArg("workspace.delete_file", AcpEffectClass.DESTRUCTIVE, "Missing path", "Pass a relative file path to delete.")
             }
             val outcome = host.deleteWorkspaceFile(path)
             AcpExecutionEnvelope(
                 ok = outcome.ok,
                 tool = "workspace.delete_file",
-                effect = AcpEffectClass.UI_WRITE,
+                effect = AcpEffectClass.DESTRUCTIVE,
                 summary = outcome.summary,
                 result = outcome.payload,
                 error = outcome.error,
@@ -1346,6 +1692,7 @@ class SpatialAcpRegistry(
     private fun stateSnapshotJson(
         s: WorkspaceState,
         stream: AcpStreamStatusSnapshot,
+        redactNetwork: Boolean = false,
     ): JsonObject = jsonObject {
         put("topology", s.activeWindowTopology.name)
         put("centerDeck", s.centerDeckModule.name)
@@ -1374,14 +1721,17 @@ class SpatialAcpRegistry(
             put("theaterDimming", s.cinemaState.theaterDimming)
             put("audioDucking", s.cinemaState.audioDuckingEnabled)
         }
-        put("stream", streamSnapshotJson(stream))
+        put("stream", streamSnapshotJson(stream, redactNetwork = redactNetwork))
     }
 
-    private fun streamSnapshotJson(st: AcpStreamStatusSnapshot): JsonObject = jsonObject {
+    private fun streamSnapshotJson(
+        st: AcpStreamStatusSnapshot,
+        redactNetwork: Boolean = false,
+    ): JsonObject = jsonObject {
         put("paired", st.paired)
-        put("hostId", st.hostId)
+        put("hostId", if (redactNetwork && st.hostId.isNotBlank()) "[REDACTED]" else st.hostId)
         put("hostName", st.hostName)
-        put("directAddr", st.directAddr)
+        put("directAddr", if (redactNetwork && st.directAddr.isNotBlank()) "[REDACTED]" else st.directAddr)
         put("connected", st.connected)
         put("connecting", st.connecting)
         put("fps", st.fps)

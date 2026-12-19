@@ -2,8 +2,16 @@ package com.spatialworkbench.acp
 
 import com.spatialworkbench.agentcore.json.JsonObject
 import com.spatialworkbench.agentcore.json.jsonObject
+import com.spatialworkbench.agentcore.security.CallerKind as CoreCallerKind
+import com.spatialworkbench.agentcore.security.ExecutionContext as CoreExecutionContext
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
+
+/**
+ * Shared execution identity types re-exported under `com.spatialworkbench.acp`.
+ */
+typealias CallerKind = CoreCallerKind
+typealias ExecutionContext = CoreExecutionContext
 
 /**
  * Side-effect classification for every ACP command exposed by Spatial Workbench.
@@ -12,7 +20,140 @@ enum class AcpEffectClass(val wireId: String) {
     READ("read"),
     UI_WRITE("ui_write"),
     REMOTE_CONTROL("remote_control"),
+    DESTRUCTIVE("destructive"),
+    ;
+
+    /**
+     * Wire downgrade mapping for legacy `spatial-acp/1.0` clients only.
+     * Server-side policy evaluation always uses the true enum value and [RiskTier].
+     */
+    fun wireIdForProtocol(protocolVersion: String, toolName: String = ""): String {
+        if (this == DESTRUCTIVE && protocolVersion == "spatial-acp/1.0") {
+            return if (toolName.startsWith("workspace.")) UI_WRITE.wireId else REMOTE_CONTROL.wireId
+        }
+        return wireId
+    }
 }
+
+/**
+ * Four-tier risk model aligned with AetherDesk `ToolApprovalRisk`.
+ */
+enum class RiskTier(val level: Int, val wireId: String) {
+    T0_READ_LOCAL(0, "low"),
+    T1_REVERSIBLE_UI(1, "medium"),
+    T2_EXTERNAL_OR_PERSIST(2, "high"),
+    T3_DESTRUCTIVE_OR_CONTROL(3, "critical"),
+}
+
+/**
+ * Lifecycle state machine for server-issued HITL approvals.
+ */
+enum class ApprovalState(val wireId: String) {
+    PENDING("pending"),
+    APPROVED("approved"),
+    DENIED("denied"),
+    EXPIRED("expired"),
+    CANCELED("canceled"),
+    CONSUMED("consumed"),
+    EXECUTED_OK("executed_ok"),
+    EXECUTED_ERR("executed_err"),
+    ;
+
+    val isTerminal: Boolean
+        get() = this == DENIED || this == EXPIRED || this == CANCELED ||
+            this == EXECUTED_OK || this == EXECUTED_ERR
+}
+
+/**
+ * Allowed human decision values in v1. Strictly `approve_once` or `deny` (no session cache).
+ */
+enum class ApprovalDecisionValue(val wireId: String) {
+    APPROVE_ONCE("approve_once"),
+    DENY("deny"),
+}
+
+/**
+ * Physical channel that produced an approval decision.
+ * Decision #3: v1 requires physical button/controller input; voice is never accepted for approval.
+ */
+enum class ApprovalChannel {
+    PHYSICAL_INPUT,
+    VOICE,
+    REMOTE_A2A,
+}
+
+/**
+ * Server-issued approval request bound to exact caller identity, tool, and canonical args hash.
+ */
+data class ApprovalRequest(
+    val approvalId: String,
+    val schemaVersion: String = "1.0",
+    val traceId: String,
+    val taskId: String,
+    val contextId: String,
+    val callerKind: CallerKind,
+    val callerPeerId: String,
+    val callerAgentId: String,
+    val sourceDeviceName: String,
+    val targetDeviceName: String,
+    val toolName: String,
+    val effect: AcpEffectClass,
+    val risk: RiskTier,
+    val canonicalArgsSha256: String,
+    val argsPreviewRedacted: String,
+    val title: String,
+    val summary: String,
+    val tainted: Boolean,
+    val nonce: String,
+    val idempotencyKey: String,
+    val allowedDecisions: List<String> = listOf(
+        ApprovalDecisionValue.APPROVE_ONCE.wireId,
+        ApprovalDecisionValue.DENY.wireId,
+    ),
+    val createdAtUnixMs: Long,
+    val expiresAtUnixMs: Long,
+    val state: ApprovalState = ApprovalState.PENDING,
+    val bindingMac: String,
+) {
+    /**
+     * Safe wire projection for A2A `input-required` responses and untrusted observers.
+     * Deliberately omits [nonce] and [bindingMac].
+     */
+    fun toRedactedWireJson(): JsonObject = jsonObject {
+        put("approvalId", approvalId)
+        put("schemaVersion", schemaVersion)
+        put("traceId", traceId)
+        put("taskId", taskId)
+        put("contextId", contextId)
+        put("callerKind", callerKind.name)
+        put("callerPeerId", callerPeerId)
+        put("callerAgentId", callerAgentId)
+        put("sourceDeviceName", sourceDeviceName)
+        put("targetDeviceName", targetDeviceName)
+        put("tool", toolName)
+        put("effect", effect.wireId)
+        put("risk", risk.wireId)
+        put("argsPreview", argsPreviewRedacted)
+        put("title", title)
+        put("summary", summary)
+        put("tainted", tainted)
+        putStringArray("allowedDecisions", allowedDecisions)
+        put("createdAtUnixMs", createdAtUnixMs)
+        put("expiresAtUnixMs", expiresAtUnixMs)
+        put("state", state.wireId)
+    }
+}
+
+/**
+ * Human decision submitted exclusively by trusted host UI.
+ */
+data class ApprovalDecision(
+    val approvalId: String,
+    val nonce: String,
+    val decision: ApprovalDecisionValue,
+    val approverSessionProof: String,
+    val channel: ApprovalChannel = ApprovalChannel.PHYSICAL_INPUT,
+)
 
 data class AcpStreamStatusSnapshot(
     val paired: Boolean = false,
@@ -215,14 +356,26 @@ data class AcpExecutionEnvelope(
     val result: JsonObject = JsonObject(),
     val error: String? = null,
     val fixHint: String? = null,
+    val status: String = if (ok) "executed" else "denied",
+    val approvalId: String? = null,
+    val risk: RiskTier? = null,
+    val traceId: String? = null,
+    val expiresAtUnixMs: Long? = null,
+    val approvalRequired: JsonObject? = null,
 ) {
-    fun toJson(): JsonObject = jsonObject {
+    fun toJson(protocolVersion: String = "spatial-acp/1.1"): JsonObject = jsonObject {
         put("ok", ok)
         put("tool", tool)
-        put("effect", effect.wireId)
+        put("effect", effect.wireIdForProtocol(protocolVersion, tool))
         put("summary", summary)
         put("result", result)
         if (error != null) put("error", error)
         if (fixHint != null) put("fixHint", fixHint)
+        put("status", status)
+        if (approvalId != null) put("approvalId", approvalId)
+        if (risk != null) put("risk", risk.wireId)
+        if (traceId != null) put("traceId", traceId)
+        if (expiresAtUnixMs != null) put("expiresAtUnixMs", expiresAtUnixMs)
+        if (approvalRequired != null) put("approvalRequired", approvalRequired)
     }
 }

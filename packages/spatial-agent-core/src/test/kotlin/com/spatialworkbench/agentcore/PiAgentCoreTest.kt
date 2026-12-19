@@ -19,6 +19,8 @@ import com.spatialworkbench.agentcore.loop.PiAgentRuntime
 import com.spatialworkbench.agentcore.loop.PiAgentTool
 import com.spatialworkbench.agentcore.loop.PiToolOutput
 import com.spatialworkbench.agentcore.loop.SpokenSpeechRewriter
+import com.spatialworkbench.agentcore.security.A2aHitlErrorCodes
+import com.spatialworkbench.agentcore.security.ExecutionContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -195,21 +197,46 @@ class PiAgentCoreTest {
             }
         }
 
-        val runtime = PiAgentRuntime(
+        val runtimeWithoutExecutor = PiAgentRuntime(
             initialConfig = PiAgentConfig(llmConfig = LlmEndpointConfig(apiKey = "")),
             toolProvider = { listOf(tool) },
         )
 
         val rpc = """{"jsonrpc":"2.0","id":"rpc-1","method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"data","data":{"acpCall":{"tool":"theme.set_ui_skin","args":{"skin":"WARM_ATELIER"}}}}]}}}"""
-        val resp = MiniJson.parseObject(runtime.handleA2aJsonRpc(rpc))
+        // Without a PEP acpExecutor wired, direct data.acpCall must fail closed with zero side effects.
+        val blockedResp = MiniJson.parseObject(runtimeWithoutExecutor.handleA2aJsonRpc(rpc))
+        assertEquals(A2aHitlErrorCodes.APPROVAL_BYPASS_REJECTED, blockedResp.obj("error")?.int("code"))
+        assertEquals("", appliedSkin)
+
+        val runtime = PiAgentRuntime(
+            initialConfig = PiAgentConfig(llmConfig = LlmEndpointConfig(apiKey = "")),
+            toolProvider = { listOf(tool) },
+            acpExecutor = { _, name, args ->
+                assertEquals("theme.set_ui_skin", name)
+                tool.execute(args)
+            },
+        )
+        val localCtx = ExecutionContext.localAgent()
+        val resp = MiniJson.parseObject(runtime.handleA2aJsonRpc(localCtx, rpc))
         assertEquals("WARM_ATELIER", appliedSkin)
         assertEquals("completed", resp.obj("result")?.obj("status")?.str("state"))
 
         val taskId = resp.obj("result")?.str("id").orEmpty()
         val getResp = MiniJson.parseObject(
-            runtime.handleA2aJsonRpc("""{"jsonrpc":"2.0","id":"rpc-2","method":"tasks/get","params":{"id":"$taskId"}}"""),
+            runtime.handleA2aJsonRpc(
+                localCtx,
+                """{"jsonrpc":"2.0","id":"rpc-2","method":"tasks/get","params":{"id":"$taskId"}}""",
+            ),
         )
         assertEquals(taskId, getResp.obj("result")?.str("id"))
+
+        val otherPeerResp = MiniJson.parseObject(
+            runtime.handleA2aJsonRpc(
+                ExecutionContext.remotePeer("peer-attacker"),
+                """{"jsonrpc":"2.0","id":"rpc-3","method":"tasks/get","params":{"id":"$taskId"}}""",
+            ),
+        )
+        assertEquals(A2aHitlErrorCodes.FORBIDDEN, otherPeerResp.obj("error")?.int("code"))
 
         val errResp = MiniJson.parseObject(runtime.handleA2aJsonRpc("{bad"))
         assertEquals(-32700, errResp.obj("error")?.int("code"))

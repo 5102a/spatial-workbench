@@ -233,6 +233,7 @@ class SpatialAcpTest {
         assertEquals("smooth", statusRes.result.str("qualityPreset"))
 
         val deniedQuality = registry.execute(
+            localCtx,
             "stream.control",
             jsonObject {
                 put("command", "set_quality")
@@ -243,7 +244,9 @@ class SpatialAcpTest {
         assertEquals("REMOTE_CONTROL_DISABLED", deniedQuality.error)
 
         remoteAllowed = true
-        val codingSharp = registry.execute(
+        val codingSharp = approveAndExecute(
+            registry,
+            localCtx,
             "stream.control",
             jsonObject {
                 put("command", "set_quality")
@@ -253,7 +256,9 @@ class SpatialAcpTest {
         assertTrue(codingSharp.ok)
         assertEquals("sharp", host.lastQualityPreset)
 
-        val bandwidthSaver = registry.execute(
+        val bandwidthSaver = approveAndExecute(
+            registry,
+            localCtx,
             "stream.control",
             jsonObject {
                 put("command", "set_quality")
@@ -263,7 +268,9 @@ class SpatialAcpTest {
         assertTrue(bandwidthSaver.ok)
         assertEquals("bandwidth_saver", host.lastQualityPreset)
 
-        val medium = registry.execute(
+        val medium = approveAndExecute(
+            registry,
+            localCtx,
             "stream.control",
             jsonObject {
                 put("command", "set_quality")

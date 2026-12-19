@@ -1579,7 +1579,7 @@ class HitlSecurityGateTest {
         )
         val args = MiniJson.parseObject(preview).obj("arguments")!!
         assertEquals("[REDACTED]", args.str("jwt"))
-        assertEquals("string(len=13)", args.str("public_key"))
+        assertEquals("string(len=14)", args.str("public_key"))
         assertFalse(preview.contains("fPreviewJwt"))
     }
 

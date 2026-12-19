@@ -38,6 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.key.Key
@@ -53,11 +54,15 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.aetherdesk.sdk.AetherConnectTarget
 import com.aetherdesk.sdk.AetherConnectionState
 import com.aetherdesk.sdk.AetherMouseButton
@@ -154,11 +159,40 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
     var localCursorNorm by remember { mutableStateOf<Pair<Float, Float>?>(null) }
     var activeModality by remember { mutableStateOf(InteractionModality.Unknown) }
     val eyeTelemetry by SpatialEyeGazeMonitor.telemetry.collectAsState()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val isWindowFocused = LocalWindowInfo.current.isWindowFocused
+    var streamHasFocus by remember { mutableStateOf(false) }
+
+    // Never leave a remote mouse button or key held while the window is backgrounded or paused.
+    DisposableEffect(lifecycleOwner, aetherSlot) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                aetherSlot?.releaseHeldInputs()
+                pointerPressed = false
+                pointerHovered = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Release held remote inputs immediately when the spatial window loses focus.
+    LaunchedEffect(isWindowFocused, aetherSlot) {
+        if (!isWindowFocused) {
+            aetherSlot?.releaseHeldInputs()
+            pointerPressed = false
+            pointerHovered = false
+        }
+    }
 
     // Sync live AetherDesk connection state back to global store & auto-collapse setup bar once connected.
     LaunchedEffect(aetherState.connectionState, aetherState.hostName) {
         val isConnecting = aetherState.connectionState == AetherConnectionState.CONNECTING
         val isConnected = aetherState.connectionState == AetherConnectionState.CONNECTED
+        if (!isConnected) {
+            aetherSlot?.releaseHeldInputs()
+            pointerPressed = false
+        }
         SpatialWorkspaceStore.updateAetherHost {
             it.copy(
                 hostId = aetherState.hostId.ifBlank { hostInputDraft },
@@ -180,6 +214,8 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
         SpatialEyeGazeMonitor.acquire()
         onDispose {
             SpatialEyeGazeMonitor.release()
+            aetherSlot?.releaseHeldInputs()
+            aetherSlot?.disconnect()
             val owned = activeSurfaceRef
             if (owned != null) {
                 aetherSlot?.detachSurface(owned)
@@ -187,6 +223,14 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                 activeSurfaceRef = null
             }
         }
+    }
+
+    // Switching away from the native SDK transport must stop its QUIC session and reconnect timers.
+    DisposableEffect(transportMode) {
+        if (transportMode != StreamTransportMode.AETHERDESK_SDK) {
+            aetherSlot?.disconnect()
+        }
+        onDispose { }
     }
 
     // Companion HTTP polling loop when user switches to COMPANION_HTTP mode.
@@ -358,13 +402,22 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                         text = "AetherDesk",
                         variant = if (transportMode == StreamTransportMode.AETHERDESK_SDK) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
                         compact = true,
-                        onClick = { transportMode = StreamTransportMode.AETHERDESK_SDK },
+                        onClick = {
+                            aetherSlot?.releaseHeldInputs()
+                            pointerPressed = false
+                            transportMode = StreamTransportMode.AETHERDESK_SDK
+                        },
                     )
                     SpatialGlassButton(
                         text = "HTTP",
                         variant = if (transportMode == StreamTransportMode.COMPANION_HTTP) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
                         compact = true,
-                        onClick = { transportMode = StreamTransportMode.COMPANION_HTTP },
+                        onClick = {
+                            aetherSlot?.releaseHeldInputs()
+                            pointerPressed = false
+                            aetherSlot?.disconnect()
+                            transportMode = StreamTransportMode.COMPANION_HTTP
+                        },
                     )
                     if (transportMode == StreamTransportMode.AETHERDESK_SDK) {
                         SpatialGlassButton(
@@ -384,7 +437,11 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                                 text = if (isZh) "断开" else "Disconnect",
                                 variant = GlassButtonVariant.SECONDARY,
                                 compact = true,
-                                onClick = { aetherSlot?.disconnect() },
+                                onClick = {
+                                    aetherSlot?.releaseHeldInputs()
+                                    pointerPressed = false
+                                    aetherSlot?.disconnect()
+                                },
                             )
                         }
                     }
@@ -558,6 +615,14 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                         .clip(RoundedCornerShape(8.dp))
                         .background(Color(0xFF060912))
                         .onSizeChanged { canvasSize = it }
+                        .onFocusChanged { focusState ->
+                            if (streamHasFocus && !focusState.hasFocus) {
+                                aetherSlot?.releaseHeldInputs()
+                                pointerPressed = false
+                                pointerHovered = false
+                            }
+                            streamHasFocus = focusState.hasFocus
+                        }
                         .onPreviewKeyEvent { keyEvent ->
                             if (transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.isConnected) {
                                 val pressed = keyEvent.type == KeyEventType.KeyDown
@@ -630,6 +695,14 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                                     else -> tokens.accent.toComposeColor()
                                 },
                             )
+                            val lastErr = aetherState.lastError
+                            if (!lastErr.isNullOrBlank()) {
+                                Text(
+                                    text = lastErr,
+                                    color = Color(0xFFFCA5A5),
+                                    style = SpatialTypography.meta,
+                                )
+                            }
                             Text(
                                 text = if (isZh) {
                                     if (restoredTarget.hostId.isNotBlank()) {
@@ -706,7 +779,8 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                         modifier = Modifier
                             .fillMaxSize()
                             .pointerInput(transportMode, surface.activeButton, aetherState.isConnected, canvasSize) {
-                                awaitPointerEventScope {
+                                try {
+                                    awaitPointerEventScope {
                                     var buttonHeld = false
                                     var lastMapped = 0.5f to 0.5f
                                     while (true) {
@@ -798,6 +872,9 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                                                 if (buttonHeld && transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.isConnected) {
                                                     aetherSlot?.sendMouseButton(lastMapped.first, lastMapped.second, btn, false)
                                                 }
+                                                if (transportMode == StreamTransportMode.AETHERDESK_SDK) {
+                                                    aetherSlot?.releaseHeldInputs()
+                                                }
                                                 buttonHeld = false
                                                 pointerPressed = false
                                             }
@@ -810,6 +887,12 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                                             else -> Unit
                                         }
                                     }
+                                    }
+                                } finally {
+                                    // Covers gesture cancellation, mode switches, disconnects and window exit.
+                                    aetherSlot?.releaseHeldInputs()
+                                    pointerPressed = false
+                                    pointerHovered = false
                                 }
                             },
                     )
@@ -850,6 +933,22 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                                 .size(5.dp)
                                 .clip(CircleShape)
                                 .background(Color.White),
+                        )
+                    }
+                }
+
+                // Keep decoder/transport failures visible on top of a connected (possibly black) video surface.
+                val liveIssue = aetherState.lastError
+                val liveNotice = liveIssue ?: aetherState.hostNotice
+                if (aetherState.isConnected && !liveNotice.isNullOrBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(10.dp),
+                    ) {
+                        SpatialStatusTag(
+                            text = liveNotice,
+                            accent = if (liveIssue != null) Color(0xFFEB4752) else Color(0xFFF5A629),
                         )
                     }
                 }

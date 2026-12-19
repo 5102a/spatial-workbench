@@ -41,6 +41,7 @@ import androidx.core.content.ContextCompat
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -53,10 +54,14 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.aetherdesk.sdk.AetherConnectTarget
 import com.aetherdesk.sdk.AetherConnectionState
 import com.aetherdesk.sdk.AetherMouseButton
@@ -99,11 +104,44 @@ import com.spatialworkbench.agentworkbench.workspace.StreamControlMode
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
 import java.util.Locale
+import kotlin.coroutines.coroutineContext
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+
+internal const val LONG_PRESS_RIGHT_CLICK_DELAY_MS = 420L
+internal const val LONG_PRESS_RIGHT_CLICK_HOLD_MS = 30L
+
+/**
+ * Fires a paired right-click after [holdDelayMs] and guarantees [onRelease] runs once if
+ * [onPressDown] ran, even when cancelled during [clickHoldMs].
+ */
+internal suspend fun runLongPressRightClick(
+    isStillValid: () -> Boolean,
+    onRightFired: () -> Unit,
+    onPressDown: () -> Unit,
+    onRelease: () -> Unit,
+    holdDelayMs: Long = LONG_PRESS_RIGHT_CLICK_DELAY_MS,
+    clickHoldMs: Long = LONG_PRESS_RIGHT_CLICK_HOLD_MS,
+    delayFn: suspend (Long) -> Unit = { delay(it) },
+) {
+    delayFn(holdDelayMs)
+    if (!coroutineContext.isActive || !isStillValid()) return
+    onRightFired()
+    var downSent = false
+    try {
+        onPressDown()
+        downSent = true
+        delayFn(clickHoldMs)
+    } finally {
+        if (downSent) {
+            onRelease()
+        }
+    }
+}
 
 /**
  * Zero-overlap embedded 4K AetherDesk PC Desktop surface rendered directly inside the Center
@@ -144,6 +182,33 @@ fun EmbeddedAetherDesktopDeck(
     val isLaserMode = controlMode == StreamControlMode.HAND_LASER_PRECISION
     val longPinchRightOn = state.longPinchRightClickEnabled
     val handLaser by SpatialHandLaserController.state.collectAsState()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val isWindowFocused = LocalWindowInfo.current.isWindowFocused
+    var streamHasFocus by remember { mutableStateOf(false) }
+
+    // Never leave a remote mouse button or key held while the cockpit is backgrounded or paused.
+    DisposableEffect(lifecycleOwner, aetherSlot) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                aetherSlot?.releaseHeldInputs()
+                pointerPressed = false
+                pointerHovered = false
+                rightClickFlash = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Release held remote inputs immediately when the spatial window loses focus.
+    LaunchedEffect(isWindowFocused, aetherSlot) {
+        if (!isWindowFocused) {
+            aetherSlot?.releaseHeldInputs()
+            pointerPressed = false
+            pointerHovered = false
+            rightClickFlash = false
+        }
+    }
 
     var handPermissionGranted by remember {
         mutableStateOf(
@@ -213,14 +278,17 @@ fun EmbeddedAetherDesktopDeck(
         var pressOrigin = 0.5f to 0.5f
         var lastNorm = 0.5f to 0.5f
         var holdJob: Job? = null
+        var holdToken = 0L
         try {
             SpatialHandLaserController.state.collect { hl ->
                 if (!hl.handVisible) {
+                    holdToken += 1L
                     holdJob?.cancel()
                     holdJob = null
                     if (prevPinched && leftDownSent) {
                         aetherSlot.sendMouseButton(lastNorm.first, lastNorm.second, AetherMouseButton.LEFT, false)
                     }
+                    aetherSlot.releaseHeldInputs()
                     prevPinched = false
                     leftDownSent = false
                     rightFired = false
@@ -238,17 +306,27 @@ fun EmbeddedAetherDesktopDeck(
                     leftDownSent = false
                     rightFired = false
                     rightClickFlash = false
+                    holdToken += 1L
+                    val token = holdToken
                     holdJob?.cancel()
                     if (latestLongPinchRight.value) {
+                        val origin = pressOrigin
                         holdJob = launch {
-                            delay(420L)
-                            if (prevPinched && !leftDownSent) {
-                                rightFired = true
-                                rightClickFlash = true
-                                aetherSlot.sendMouseButton(pressOrigin.first, pressOrigin.second, AetherMouseButton.RIGHT, true)
-                                delay(30L)
-                                aetherSlot.sendMouseButton(pressOrigin.first, pressOrigin.second, AetherMouseButton.RIGHT, false)
-                            }
+                            runLongPressRightClick(
+                                isStillValid = { holdToken == token && prevPinched && !leftDownSent },
+                                onRightFired = {
+                                    rightFired = true
+                                    rightClickFlash = true
+                                },
+                                onPressDown = {
+                                    aetherSlot.sendMouseButton(origin.first, origin.second, AetherMouseButton.RIGHT, true)
+                                },
+                                onRelease = {
+                                    if (holdToken == token) {
+                                        aetherSlot.releaseMouseButtonIfHeld(origin.first, origin.second, AetherMouseButton.RIGHT)
+                                    }
+                                },
+                            )
                         }
                     } else {
                         leftDownSent = true
@@ -258,6 +336,7 @@ fun EmbeddedAetherDesktopDeck(
                     if (!leftDownSent && !rightFired) {
                         val moved = hypot(nx - pressOrigin.first, ny - pressOrigin.second)
                         if (moved > 0.014f) {
+                            holdToken += 1L
                             holdJob?.cancel()
                             holdJob = null
                             leftDownSent = true
@@ -266,11 +345,14 @@ fun EmbeddedAetherDesktopDeck(
                     }
                 } else if (!nowPinched && prevPinched) {
                     prevPinched = false
+                    holdToken += 1L
                     holdJob?.cancel()
                     holdJob = null
                     if (leftDownSent) {
                         aetherSlot.sendMouseButton(nx, ny, AetherMouseButton.LEFT, false)
-                    } else if (!rightFired) {
+                    } else if (rightFired) {
+                        aetherSlot.releaseMouseButtonIfHeld(pressOrigin.first, pressOrigin.second, AetherMouseButton.RIGHT)
+                    } else {
                         aetherSlot.sendMouseButton(nx, ny, AetherMouseButton.LEFT, true)
                         aetherSlot.sendMouseButton(nx, ny, AetherMouseButton.LEFT, false)
                     }
@@ -280,10 +362,10 @@ fun EmbeddedAetherDesktopDeck(
                 }
             }
         } finally {
+            holdToken += 1L
             holdJob?.cancel()
-            if (prevPinched && leftDownSent) {
-                aetherSlot.sendMouseButton(lastNorm.first, lastNorm.second, AetherMouseButton.LEFT, false)
-            }
+            // Covers LEFT drag, RIGHT long-press and any key held when leaving laser mode or disconnecting.
+            aetherSlot.releaseHeldInputs()
             rightClickFlash = false
         }
     }
@@ -313,6 +395,11 @@ fun EmbeddedAetherDesktopDeck(
     }
 
     LaunchedEffect(aetherState.connectionState, aetherState.hostName) {
+        if (aetherState.connectionState != AetherConnectionState.CONNECTED) {
+            aetherSlot?.releaseHeldInputs()
+            pointerPressed = false
+            rightClickFlash = false
+        }
         SpatialWorkspaceStore.updateAetherHost {
             it.copy(
                 hostId = aetherState.hostId.ifBlank { restoredTarget.hostId },
@@ -338,6 +425,8 @@ fun EmbeddedAetherDesktopDeck(
 
     DisposableEffect(slotId) {
         onDispose {
+            aetherSlot?.releaseHeldInputs()
+            aetherSlot?.disconnect()
             val ownedSurface = activeSurfaceRef
             if (ownedSurface != null) {
                 aetherSlot?.detachSurface(ownedSurface)
@@ -395,6 +484,9 @@ fun EmbeddedAetherDesktopDeck(
                     onSelect = { idx ->
                         val target = if (idx == 1) StreamControlMode.HAND_LASER_PRECISION else StreamControlMode.EYE_GAZE_PINCH
                         if (target != controlMode) {
+                            aetherSlot?.releaseHeldInputs()
+                            pointerPressed = false
+                            rightClickFlash = false
                             SpatialWorkspaceStore.dispatch(WorkspaceAction.SetStreamControlMode(target))
                         }
                     },
@@ -467,6 +559,9 @@ fun EmbeddedAetherDesktopDeck(
                         text = if (isZh) "断开" else "Disconnect",
                         compact = true,
                         onClick = {
+                            aetherSlot?.releaseHeldInputs()
+                            pointerPressed = false
+                            rightClickFlash = false
                             aetherSlot?.disconnect()
                             showOverflowControls = false
                         },
@@ -529,6 +624,15 @@ fun EmbeddedAetherDesktopDeck(
                     .clip(RoundedCornerShape(8.dp))
                     .background(Color(0xFF060912))
                     .onSizeChanged { canvasSize = it }
+                    .onFocusChanged { focusState ->
+                        if (streamHasFocus && !focusState.hasFocus) {
+                            aetherSlot?.releaseHeldInputs()
+                            pointerPressed = false
+                            pointerHovered = false
+                            rightClickFlash = false
+                        }
+                        streamHasFocus = focusState.hasFocus
+                    }
                     .pointerInput(state.surfaceState.activeButton, aetherState.isConnected, canvasSize, mouseModeOn, longPinchRightOn) {
                         if (!aetherState.isConnected) return@pointerInput
                         var held = false
@@ -538,6 +642,7 @@ fun EmbeddedAetherDesktopDeck(
                         var pressStartNorm = 0.5f to 0.5f
                         var last = 0.5f to 0.5f
                         var holdJob: Job? = null
+                        var holdToken = 0L
                         val defaultBtn = if (state.surfaceState.activeButton == PointerButton.SECONDARY) {
                             AetherMouseButton.RIGHT
                         } else {
@@ -566,6 +671,7 @@ fun EmbeddedAetherDesktopDeck(
                                                 )
                                                 if (distPx > 14f) {
                                                     // User is dragging -> cancel long-press right-click and start left drag
+                                                    holdToken += 1L
                                                     holdJob?.cancel()
                                                     leftDownSent = true
                                                     aetherSlot?.sendMouseButton(
@@ -588,27 +694,36 @@ fun EmbeddedAetherDesktopDeck(
                                             pressStartNorm = normX to normY
                                             change.consume()
                                             aetherSlot?.sendPointerMove(normX, normY)
+                                            holdToken += 1L
+                                            val token = holdToken
                                             holdJob?.cancel()
                                             if (longPinchRightOn && defaultBtn == AetherMouseButton.LEFT) {
+                                                val origin = pressStartNorm
                                                 holdJob = gestureScope.launch {
-                                                    delay(420L)
-                                                    if (held && !leftDownSent) {
-                                                        rightClickFired = true
-                                                        rightClickFlash = true
-                                                        aetherSlot?.sendMouseButton(
-                                                            pressStartNorm.first,
-                                                            pressStartNorm.second,
-                                                            AetherMouseButton.RIGHT,
-                                                            true,
-                                                        )
-                                                        delay(30L)
-                                                        aetherSlot?.sendMouseButton(
-                                                            pressStartNorm.first,
-                                                            pressStartNorm.second,
-                                                            AetherMouseButton.RIGHT,
-                                                            false,
-                                                        )
-                                                    }
+                                                    runLongPressRightClick(
+                                                        isStillValid = { holdToken == token && held && !leftDownSent },
+                                                        onRightFired = {
+                                                            rightClickFired = true
+                                                            rightClickFlash = true
+                                                        },
+                                                        onPressDown = {
+                                                            aetherSlot?.sendMouseButton(
+                                                                origin.first,
+                                                                origin.second,
+                                                                AetherMouseButton.RIGHT,
+                                                                true,
+                                                            )
+                                                        },
+                                                        onRelease = {
+                                                            if (holdToken == token) {
+                                                                aetherSlot?.releaseMouseButtonIfHeld(
+                                                                    origin.first,
+                                                                    origin.second,
+                                                                    AetherMouseButton.RIGHT,
+                                                                )
+                                                            }
+                                                        },
+                                                    )
                                                 }
                                             } else {
                                                 leftDownSent = true
@@ -616,6 +731,7 @@ fun EmbeddedAetherDesktopDeck(
                                             }
                                         }
                                         PointerEventType.Release -> {
+                                            holdToken += 1L
                                             holdJob?.cancel()
                                             pointerPressed = false
                                             rightClickFlash = false
@@ -623,7 +739,13 @@ fun EmbeddedAetherDesktopDeck(
                                             if (held) {
                                                 if (leftDownSent) {
                                                     aetherSlot?.sendMouseButton(normX, normY, defaultBtn, false)
-                                                } else if (!rightClickFired) {
+                                                } else if (rightClickFired) {
+                                                    aetherSlot?.releaseMouseButtonIfHeld(
+                                                        pressStartNorm.first,
+                                                        pressStartNorm.second,
+                                                        AetherMouseButton.RIGHT,
+                                                    )
+                                                } else {
                                                     // Quick pinch (< 420ms) -> instant Left Click
                                                     aetherSlot?.sendMouseButton(normX, normY, AetherMouseButton.LEFT, true)
                                                     aetherSlot?.sendMouseButton(normX, normY, AetherMouseButton.LEFT, false)
@@ -634,11 +756,13 @@ fun EmbeddedAetherDesktopDeck(
                                             rightClickFired = false
                                         }
                                         PointerEventType.Exit -> {
+                                            holdToken += 1L
                                             holdJob?.cancel()
                                             pointerHovered = false
                                             if (held && leftDownSent) {
                                                 aetherSlot?.sendMouseButton(last.first, last.second, defaultBtn, false)
                                             }
+                                            aetherSlot?.releaseHeldInputs()
                                             held = false
                                             leftDownSent = false
                                             rightClickFired = false
@@ -653,10 +777,10 @@ fun EmbeddedAetherDesktopDeck(
                                 }
                             }
                         } finally {
+                            holdToken += 1L
                             holdJob?.cancel()
-                            if (held && leftDownSent) {
-                                aetherSlot?.sendMouseButton(last.first, last.second, defaultBtn, false)
-                            }
+                            // Covers cancelled gestures, mode switches, disconnects and RIGHT long-press cleanup.
+                            aetherSlot?.releaseHeldInputs()
                             pointerPressed = false
                             rightClickFlash = false
                         }
@@ -722,6 +846,14 @@ fun EmbeddedAetherDesktopDeck(
                             },
                             accent = if (aetherState.connectionState == AetherConnectionState.ERROR) Color(0xFFEB4752) else tokens.accent.toComposeColor(),
                         )
+                        val lastErr = aetherState.lastError
+                        if (!lastErr.isNullOrBlank()) {
+                            Text(
+                                text = lastErr,
+                                color = Color(0xFFFCA5A5),
+                                style = SpatialTypography.meta,
+                            )
+                        }
                         if (aetherState.connectionState != AetherConnectionState.CONNECTING && restoredTarget.hostId.isNotBlank()) {
                             SpatialGlassButton(
                                 text = if (isZh) "连接 ${restoredTarget.hostName.ifBlank { "Windows PC" }}" else "Connect PC",
@@ -783,6 +915,22 @@ fun EmbeddedAetherDesktopDeck(
                                     .size(5.dp)
                                     .clip(CircleShape)
                                     .background(Color.White),
+                            )
+                        }
+                    }
+
+                    // Keep decoder/transport failures visible on top of a connected (possibly black) video surface.
+                    val liveIssue = aetherState.lastError
+                    val liveNotice = liveIssue ?: aetherState.hostNotice
+                    if (!liveNotice.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(8.dp),
+                        ) {
+                            SpatialStatusTag(
+                                text = liveNotice,
+                                accent = if (liveIssue != null) Color(0xFFEB4752) else Color(0xFFF5A629),
                             )
                         }
                     }

@@ -20,12 +20,19 @@ import com.aetherdesk.sdk.AetherConnectionState
 import com.aetherdesk.sdk.AetherMouseButton
 import com.aetherdesk.sdk.AetherStreamState
 import com.aetherdesk.sdk.AndroidKeyToHidMapper
+import com.spatialworkbench.agentworkbench.streaming.AetherReconnectPolicy
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
@@ -37,32 +44,169 @@ import kotlinx.coroutines.launch
  * Emulator's broken `c2.goldfish.hevc.decoder` (which outputs solid YUV=0 green frames on
  * `COLOR_FormatSurface`), while preserving real Qualcomm hardware decoding on physical
  * Pico Space Pro headsets.
+ *
+ * The upstream 0.8.4 SDK does not implement automatic reconnect or HEVC fallback. This slot
+ * owns bounded reconnect backoff and exposes decoder failures through [AetherStreamState.lastError]
+ * so the UI can show them instead of silently presenting a black or green surface.
  */
-class AetherSpatialVideoSlot(
-    val slotId: String,
-    private val core: AetherMobileCore,
-) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val lock = Any()
-    private val decoder = SpatialMediaCodecDecoder(onRequestKeyframe = { requestKeyframe() })
+internal interface SpatialViewerSession {
+    fun disconnect()
+    fun close()
+    fun sendPointerMove(displayId: UInt, x: Float, y: Float, dx: Short, dy: Short)
+    fun sendMouseButton(displayId: UInt, x: Float, y: Float, button: String, pressed: Boolean)
+    fun sendMouseWheel(displayId: UInt, x: Float, y: Float, deltaX: Float, deltaY: Float)
+    fun sendKey(hidUsage: UShort, pressed: Boolean)
+    fun sendShortcutSequence(hidUsages: List<UShort>)
+    fun sendSystemShortcut(name: String)
+    fun sendClipboardText(text: String)
+    fun selectDisplay(displayId: UInt)
+    fun updateQuality(qualityPreset: String, targetFps: UShort)
+    fun setViewOnly(viewOnly: Boolean)
+    fun setPrivacyScreen(enabled: Boolean)
+    fun requestKeyframe(displayId: UInt)
+    fun sendPowerAction(action: String)
+}
 
+internal interface SpatialViewerCore {
+    fun connectViewer(
+        hostId: String,
+        directAddr: String,
+        relayUrl: String,
+        relayToken: String,
+        qualityPreset: String,
+        targetFps: UShort,
+        viewOnly: Boolean,
+        callback: MobileViewerCallback,
+    ): SpatialViewerSession
+}
+
+internal interface SpatialVideoSink {
+    fun attachSurface(newSurface: Surface?, width: Int, height: Int, codecName: String): String?
+    fun detachSurface()
+    fun resetCodec()
+    fun submitFrame(codecName: String, isKeyframe: Boolean, timestampUs: Long, annexB: ByteArray): DecodeOutcome
+    fun release()
+}
+
+private class RealSpatialViewerSession(private val inner: MobileViewerSession) : SpatialViewerSession {
+    override fun disconnect() = inner.disconnect()
+    override fun close() = inner.close()
+    override fun sendPointerMove(displayId: UInt, x: Float, y: Float, dx: Short, dy: Short) =
+        inner.sendPointerMove(displayId, x, y, dx, dy)
+    override fun sendMouseButton(displayId: UInt, x: Float, y: Float, button: String, pressed: Boolean) =
+        inner.sendMouseButton(displayId, x, y, button, pressed)
+    override fun sendMouseWheel(displayId: UInt, x: Float, y: Float, deltaX: Float, deltaY: Float) =
+        inner.sendMouseWheel(displayId, x, y, deltaX, deltaY)
+    override fun sendKey(hidUsage: UShort, pressed: Boolean) = inner.sendKey(hidUsage, pressed)
+    override fun sendShortcutSequence(hidUsages: List<UShort>) = inner.sendShortcutSequence(hidUsages)
+    override fun sendSystemShortcut(name: String) = inner.sendSystemShortcut(name)
+    override fun sendClipboardText(text: String) = inner.sendClipboardText(text)
+    override fun selectDisplay(displayId: UInt) = inner.selectDisplay(displayId)
+    override fun updateQuality(qualityPreset: String, targetFps: UShort) =
+        inner.updateQuality(qualityPreset, targetFps)
+    override fun setViewOnly(viewOnly: Boolean) = inner.setViewOnly(viewOnly)
+    override fun setPrivacyScreen(enabled: Boolean) = inner.setPrivacyScreen(enabled)
+    override fun requestKeyframe(displayId: UInt) = inner.requestKeyframe(displayId)
+    override fun sendPowerAction(action: String) = inner.sendPowerAction(action)
+}
+
+private class RealSpatialViewerCore(private val core: AetherMobileCore) : SpatialViewerCore {
+    override fun connectViewer(
+        hostId: String,
+        directAddr: String,
+        relayUrl: String,
+        relayToken: String,
+        qualityPreset: String,
+        targetFps: UShort,
+        viewOnly: Boolean,
+        callback: MobileViewerCallback,
+    ): SpatialViewerSession = RealSpatialViewerSession(
+        core.connectViewer(
+            hostId = hostId,
+            directAddr = directAddr,
+            relayUrl = relayUrl,
+            relayToken = relayToken,
+            qualityPreset = qualityPreset,
+            targetFps = targetFps,
+            viewOnly = viewOnly,
+            callback = callback,
+        ),
+    )
+}
+
+private class SpatialMediaCodecDecoderSink(
+    private val inner: SpatialMediaCodecDecoder,
+) : SpatialVideoSink {
+    override fun attachSurface(newSurface: Surface?, width: Int, height: Int, codecName: String): String? =
+        inner.attachSurface(newSurface, width, height, codecName)
+    override fun detachSurface() = inner.detachSurface()
+    override fun resetCodec() = inner.resetCodec()
+    override fun submitFrame(
+        codecName: String,
+        isKeyframe: Boolean,
+        timestampUs: Long,
+        annexB: ByteArray,
+    ): DecodeOutcome = inner.submitFrame(codecName, isKeyframe, timestampUs, annexB)
+    override fun release() = inner.release()
+}
+
+class AetherSpatialVideoSlot internal constructor(
+    val slotId: String,
+    private val viewerCore: SpatialViewerCore,
+    private val decoder: SpatialVideoSink,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val delayFn: suspend (Long) -> Unit = { delay(it) },
+) {
+    constructor(
+        slotId: String,
+        core: AetherMobileCore,
+    ) : this(
+        slotId = slotId,
+        viewerCore = RealSpatialViewerCore(core),
+        decoder = SpatialMediaCodecDecoderSink(SpatialMediaCodecDecoder()),
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val lock = Any()
+
+    // Bumped only on explicit connect / disconnect / release so setting updates (copy) keep retries alive.
+    private var connectEpoch: Long = 0L
     private var currentGen: Long = 0L
     private var connectedGen: Long = 0L
     private var released: Boolean = false
-    private var session: MobileViewerSession? = null
+    private var session: SpatialViewerSession? = null
     private var attachedSurface: Surface? = null
+    private var pendingInitialDisplayId: UInt? = null
+    private var pendingSelectDisplay: Boolean = false
+    private var pendingPrivacyOverride: Boolean? = null
+    private var retryJob: Job? = null
+    private var retryAttempt: Int = 0
+    private var lastTarget: AetherConnectTarget? = null
+    private val heldMouseButtons: MutableSet<String> = mutableSetOf()
+    private val heldKeys: MutableSet<UShort> = mutableSetOf()
 
     private val _state = MutableStateFlow(AetherStreamState(slotId = slotId))
     val state: StateFlow<AetherStreamState> = _state.asStateFlow()
+
+    private val _clipboardEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val clipboardEvents: SharedFlow<String> = _clipboardEvents.asSharedFlow()
 
     fun attachSurface(surface: Surface) {
         synchronized(lock) {
             if (released) return
             val snap = _state.value
             attachedSurface = surface
-            decoder.attachSurface(surface, snap.displayWidth, snap.displayHeight, snap.codec)
-            session?.requestKeyframe(snap.activeDisplayId)
-            _state.value = snap.copy(hasAttachedSurface = true)
+            val decoderError = decoder.attachSurface(surface, snap.displayWidth, snap.displayHeight, snap.codec)
+            _state.value = snap.copy(
+                hasAttachedSurface = true,
+                lastError = decoderError ?: snap.lastError.withoutDecoderError(),
+            )
+            if (connectedGen == currentGen) {
+                session?.let { activeSession ->
+                    applyInitialSessionCommandsLocked(activeSession)
+                    runCatching { activeSession.requestKeyframe(_state.value.activeDisplayId) }
+                }
+            }
         }
     }
 
@@ -70,6 +214,7 @@ class AetherSpatialVideoSlot(
         synchronized(lock) {
             if (released) return
             if (surface != null && attachedSurface !== surface) return
+            releaseHeldInputsLocked()
             attachedSurface = null
             decoder.detachSurface()
             _state.value = _state.value.copy(hasAttachedSurface = false)
@@ -77,14 +222,36 @@ class AetherSpatialVideoSlot(
     }
 
     fun connect(target: AetherConnectTarget) {
-        if (synchronized(lock) { released }) return
-        val relayUrls = target.effectiveRelayUrlSpec()
-        val relayTokens = target.effectiveRelayTokenSpec()
-        val oldSession: MobileViewerSession?
+        val epoch = synchronized(lock) {
+            if (released) return
+            connectEpoch += 1L
+            retryAttempt = 0
+            retryJob?.cancel()
+            retryJob = null
+            lastTarget = target
+            pendingPrivacyOverride = target.privacyScreenOverride
+            pendingInitialDisplayId = target.initialDisplayId
+            pendingSelectDisplay = target.initialDisplayId != null
+            connectEpoch
+        }
+        startConnection(epoch)
+    }
+
+    private fun startConnection(expectedEpoch: Long) {
+        val launchTarget: AetherConnectTarget
+        val relayUrls: String
+        val relayTokens: String
+        val oldSession: SpatialViewerSession?
         val gen: Long
         synchronized(lock) {
-            if (released) return
+            if (released || connectEpoch != expectedEpoch) return
+            launchTarget = lastTarget ?: return
+            relayUrls = launchTarget.effectiveRelayUrlSpec()
+            relayTokens = launchTarget.effectiveRelayTokenSpec()
             oldSession = session
+            retryJob?.cancel()
+            retryJob = null
+            releaseHeldInputsLocked(oldSession)
             session = null
             currentGen += 1L
             gen = currentGen
@@ -93,11 +260,11 @@ class AetherSpatialVideoSlot(
             val prev = _state.value
             _state.value = AetherStreamState(
                 slotId = slotId,
-                hostId = target.hostId.trim(),
+                hostId = launchTarget.hostId.trim(),
                 connectionState = AetherConnectionState.CONNECTING,
-                qualityPreset = target.qualityPreset,
-                targetFps = target.targetFps,
-                viewOnly = target.viewOnly,
+                qualityPreset = launchTarget.qualityPreset,
+                targetFps = launchTarget.targetFps,
+                viewOnly = launchTarget.viewOnly,
                 hasAttachedSurface = prev.hasAttachedSurface,
             )
         }
@@ -108,14 +275,18 @@ class AetherSpatialVideoSlot(
 
         val callback = object : MobileViewerCallback {
             override fun onConnected(info: MobileViewerConnectInfo) {
-                val activeSession: MobileViewerSession?
-                val initialId: UInt
+                val activeSession: SpatialViewerSession?
                 synchronized(lock) {
-                    if (released || currentGen != gen) return
-                    initialId = info.displays.firstOrNull { it.isPrimary }?.displayId
+                    if (released || currentGen != gen || connectEpoch != expectedEpoch) return
+                    val latestTarget = lastTarget
+                    val desiredDisplayId = pendingInitialDisplayId ?: latestTarget?.initialDisplayId
+                    val initialId = desiredDisplayId
+                        ?.takeIf { wanted -> info.displays.any { it.displayId == wanted } }
+                        ?: info.displays.firstOrNull { it.isPrimary }?.displayId
                         ?: info.displays.firstOrNull()?.displayId
                         ?: 0u
                     val activeDisplay = info.displays.firstOrNull { it.displayId == initialId }
+                    val shouldSelectDisplay = desiredDisplayId != null && activeDisplay != null
                     val width = (activeDisplay?.width ?: info.displayWidth).toInt().coerceAtLeast(320)
                     val height = (activeDisplay?.height ?: info.displayHeight).toInt().coerceAtLeast(240)
                     _state.value = _state.value.copy(
@@ -128,41 +299,57 @@ class AetherSpatialVideoSlot(
                         activeDisplayId = initialId,
                         displays = info.displays,
                         connectedAtMs = System.currentTimeMillis(),
-                        lastError = null,
+                        lastError = _state.value.lastError.withoutDecoderError(),
                     )
                     connectedGen = gen
+                    retryAttempt = 0
+                    pendingInitialDisplayId = initialId
+                    pendingSelectDisplay = shouldSelectDisplay
+                    if (pendingPrivacyOverride == null) {
+                        pendingPrivacyOverride = latestTarget?.privacyScreenOverride
+                    }
                     reconfigureSurfaceLocked(width, height, info.codec)
                     activeSession = session
                 }
-                activeSession?.let { runCatching { it.requestKeyframe(initialId) } }
+                if (activeSession != null) {
+                    applyInitialSessionCommands(activeSession, gen)
+                }
             }
 
             override fun onVideoFrame(frame: MobileEncodedFrame) {
-                val active = synchronized(lock) { !released && currentGen == gen }
-                if (!active) return
-                decoder.submitFrame(
-                    codecName = frame.codec,
-                    isKeyframe = frame.isKeyframe,
-                    timestampUs = frame.timestampUs.toLong(),
-                    annexB = frame.payload,
-                )
+                val outcome = synchronized(lock) {
+                    if (released || currentGen != gen) return
+                    decoder.submitFrame(
+                        codecName = frame.codec,
+                        isKeyframe = frame.isKeyframe,
+                        timestampUs = frame.timestampUs.toLong(),
+                        annexB = frame.payload,
+                    )
+                }
+                if (outcome.requestKeyframe) requestKeyframe(gen)
+                if (outcome.error != null) updateDecoderError(gen, outcome.error)
             }
 
             override fun onDisplaysUpdated(displays: List<MobileDisplayInfo>) {
                 synchronized(lock) {
                     if (released || currentGen != gen) return
                     val cur = _state.value
-                    val activeDisp = displays.firstOrNull { it.displayId == cur.activeDisplayId } ?: displays.firstOrNull()
+                    val activeDisp = displays.firstOrNull { it.displayId == cur.activeDisplayId }
+                        ?: displays.firstOrNull()
                     val resolvedId = activeDisp?.displayId ?: cur.activeDisplayId
                     val newW = activeDisp?.width?.toInt()?.coerceAtLeast(320) ?: cur.displayWidth
                     val newH = activeDisp?.height?.toInt()?.coerceAtLeast(240) ?: cur.displayHeight
+                    val geometryChanged = resolvedId != cur.activeDisplayId ||
+                        newW != cur.displayWidth ||
+                        newH != cur.displayHeight
+                    if (geometryChanged) releaseHeldInputsLocked()
                     _state.value = cur.copy(
                         displays = displays,
                         activeDisplayId = resolvedId,
                         displayWidth = newW,
                         displayHeight = newH,
                     )
-                    if (newW != cur.displayWidth || newH != cur.displayHeight) {
+                    if (geometryChanged) {
                         reconfigureSurfaceLocked(newW, newH, cur.codec)
                         session?.requestKeyframe(resolvedId)
                     }
@@ -176,7 +363,12 @@ class AetherSpatialVideoSlot(
                 }
             }
 
-            override fun onClipboardText(text: String) = Unit
+            override fun onClipboardText(text: String) {
+                synchronized(lock) {
+                    if (released || currentGen != gen) return
+                    _clipboardEvents.tryEmit(text)
+                }
+            }
 
             override fun onPrivacyState(active: Boolean) {
                 synchronized(lock) {
@@ -193,12 +385,17 @@ class AetherSpatialVideoSlot(
             }
 
             override fun onDisconnected(reason: String) {
+                var epochToRetry = 0L
                 val old = synchronized(lock) {
-                    if (released || currentGen != gen) return
-                    currentGen += 1L
+                    if (released || currentGen != gen || connectEpoch != expectedEpoch) return
+                    epochToRetry = connectEpoch
                     val s = session
+                    releaseHeldInputsLocked(s)
+                    currentGen += 1L
                     session = null
                     connectedGen = 0L
+                    pendingInitialDisplayId = null
+                    pendingSelectDisplay = false
                     decoder.resetCodec()
                     _state.value = _state.value.copy(
                         connectionState = AetherConnectionState.DISCONNECTED,
@@ -211,60 +408,158 @@ class AetherSpatialVideoSlot(
                     runCatching { it.disconnect() }
                     runCatching { it.close() }
                 }
+                scheduleReconnect(epochToRetry)
             }
         }
 
         scope.launch {
-            if (synchronized(lock) { released || currentGen != gen }) return@launch
+            if (synchronized(lock) { released || currentGen != gen || connectEpoch != expectedEpoch }) return@launch
             try {
-                val opened = core.connectViewer(
-                    hostId = target.hostId.trim(),
-                    directAddr = target.directAddr.trim(),
+                val opened = viewerCore.connectViewer(
+                    hostId = launchTarget.hostId.trim(),
+                    directAddr = launchTarget.directAddr.trim(),
                     relayUrl = relayUrls,
                     relayToken = relayTokens,
-                    qualityPreset = target.qualityPreset,
-                    targetFps = target.targetFps.toUShort(),
-                    viewOnly = target.viewOnly,
+                    qualityPreset = launchTarget.qualityPreset,
+                    targetFps = launchTarget.targetFps.toUShort(),
+                    viewOnly = launchTarget.viewOnly,
                     callback = callback,
                 )
-                val stale = synchronized(lock) {
-                    if (released || currentGen != gen) {
-                        true
+                var stale = false
+                var shouldReplayInitial = false
+                synchronized(lock) {
+                    if (released || currentGen != gen || connectEpoch != expectedEpoch) {
+                        stale = true
                     } else {
                         session = opened
-                        if (connectedGen == gen) {
-                            runCatching { opened.requestKeyframe(_state.value.activeDisplayId) }
+                        val curState = _state.value
+                        if (curState.viewOnly != launchTarget.viewOnly) {
+                            runCatching { opened.setViewOnly(curState.viewOnly) }
                         }
-                        false
+                        if (curState.qualityPreset != launchTarget.qualityPreset ||
+                            curState.targetFps != launchTarget.targetFps
+                        ) {
+                            runCatching {
+                                opened.updateQuality(curState.qualityPreset, curState.targetFps.toUShort())
+                            }
+                        }
+                        if (connectedGen == gen) {
+                            shouldReplayInitial = true
+                        }
                     }
                 }
                 if (stale) {
                     runCatching { opened.disconnect() }
                     runCatching { opened.close() }
+                } else if (shouldReplayInitial) {
+                    applyInitialSessionCommands(opened, gen)
                 }
             } catch (e: Exception) {
-                synchronized(lock) {
-                    if (released || currentGen != gen) return@launch
+                var epochToRetry = 0L
+                val old = synchronized(lock) {
+                    if (released || currentGen != gen || connectEpoch != expectedEpoch) return@launch
+                    epochToRetry = connectEpoch
+                    val s = session
+                    releaseHeldInputsLocked(s)
                     currentGen += 1L
                     session = null
                     connectedGen = 0L
+                    pendingInitialDisplayId = null
+                    pendingSelectDisplay = false
                     decoder.resetCodec()
                     _state.value = _state.value.copy(
                         connectionState = AetherConnectionState.ERROR,
                         telemetry = null,
                         lastError = e.message ?: "Failed to connect AetherDesk host",
                     )
+                    s
+                }
+                old?.let {
+                    runCatching { it.disconnect() }
+                    runCatching { it.close() }
+                }
+                scheduleReconnect(epochToRetry)
+            }
+        }
+    }
+
+    private fun scheduleReconnect(expectedEpoch: Long) {
+        synchronized(lock) {
+            if (released || connectEpoch != expectedEpoch || lastTarget == null) return
+            val delayMs = AetherReconnectPolicy.delayForAttempt(retryAttempt)
+            if (delayMs == null) {
+                _state.value = _state.value.copy(
+                    connectionState = AetherConnectionState.ERROR,
+                    lastError = _state.value.lastError ?: "AetherDesk connection lost; retries exhausted",
+                )
+                return
+            }
+            retryAttempt += 1
+            val generation = currentGen
+            retryJob?.cancel()
+            retryJob = scope.launch {
+                delayFn(delayMs)
+                val shouldConnect = synchronized(lock) {
+                    if (!released && currentGen == generation && connectEpoch == expectedEpoch && lastTarget != null) {
+                        retryJob = null
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldConnect) {
+                    startConnection(expectedEpoch)
                 }
             }
+        }
+    }
+
+    private fun applyInitialSessionCommands(
+        activeSession: SpatialViewerSession,
+        gen: Long,
+    ) {
+        synchronized(lock) {
+            if (released || currentGen != gen || session !== activeSession) return
+            val initialId = pendingInitialDisplayId ?: _state.value.activeDisplayId
+            if (pendingSelectDisplay) {
+                runCatching { activeSession.selectDisplay(initialId) }
+                    .onSuccess { if (pendingInitialDisplayId == initialId) pendingSelectDisplay = false }
+            }
+            pendingPrivacyOverride?.let { desired ->
+                runCatching { activeSession.setPrivacyScreen(desired) }
+                    .onSuccess { if (pendingPrivacyOverride == desired) pendingPrivacyOverride = null }
+            }
+            if (session === activeSession) runCatching { activeSession.requestKeyframe(initialId) }
+        }
+    }
+
+    private fun applyInitialSessionCommandsLocked(activeSession: SpatialViewerSession) {
+        val initialId = pendingInitialDisplayId ?: return
+        if (pendingSelectDisplay) {
+            runCatching { activeSession.selectDisplay(initialId) }
+                .onSuccess { pendingSelectDisplay = false }
+        }
+        pendingPrivacyOverride?.let { desired ->
+            runCatching { activeSession.setPrivacyScreen(desired) }
+                .onSuccess { if (pendingPrivacyOverride == desired) pendingPrivacyOverride = null }
         }
     }
 
     fun disconnect() {
         val old = synchronized(lock) {
             if (released) return
+            connectEpoch += 1L
+            retryJob?.cancel()
+            retryJob = null
+            retryAttempt = 0
+            lastTarget = null
+            val s = session
+            releaseHeldInputsLocked(s)
             currentGen += 1L
             connectedGen = 0L
-            val s = session
+            pendingInitialDisplayId = null
+            pendingSelectDisplay = false
+            pendingPrivacyOverride = null
             session = null
             decoder.resetCodec()
             _state.value = _state.value.copy(
@@ -283,10 +578,18 @@ class AetherSpatialVideoSlot(
         val old = synchronized(lock) {
             if (released) return
             released = true
+            connectEpoch += 1L
+            retryJob?.cancel()
+            retryJob = null
+            lastTarget = null
+            val s = session
+            releaseHeldInputsLocked(s)
             currentGen += 1L
             connectedGen = 0L
+            pendingInitialDisplayId = null
+            pendingSelectDisplay = false
+            pendingPrivacyOverride = null
             attachedSurface = null
-            val s = session
             session = null
             decoder.release()
             s
@@ -311,8 +614,47 @@ class AetherSpatialVideoSlot(
         return pt.x.coerceIn(0f, 1f) to pt.y.coerceIn(0f, 1f)
     }
 
-    private fun activeSessionLocked(): MobileViewerSession? =
+    private fun activeSessionLocked(): SpatialViewerSession? =
         session?.takeIf { connectedGen == currentGen && !_state.value.viewOnly }
+
+    private fun releaseHeldInputsLocked(sessionOverride: SpatialViewerSession? = null) {
+        val s = sessionOverride ?: activeSessionLocked()
+        if (s != null) {
+            val snap = _state.value
+            heldMouseButtons.forEach { button ->
+                runCatching {
+                    s.sendMouseButton(snap.activeDisplayId, snap.cursorNormX, snap.cursorNormY, button, false)
+                }
+            }
+            heldKeys.forEach { hid ->
+                runCatching { s.sendKey(hid, false) }
+            }
+        }
+        heldMouseButtons.clear()
+        heldKeys.clear()
+    }
+
+    /** Releases all remote mouse buttons and keys currently held by this spatial window. */
+    fun releaseHeldInputs() {
+        synchronized(lock) { releaseHeldInputsLocked() }
+    }
+
+    /** Releases [button] only if this slot currently tracks it as pressed. */
+    fun releaseMouseButtonIfHeld(
+        normX: Float,
+        normY: Float,
+        button: AetherMouseButton,
+    ) {
+        synchronized(lock) {
+            if (!heldMouseButtons.remove(button.wireValue)) return
+            val s = activeSessionLocked() ?: return
+            val x = normX.coerceIn(0f, 1f)
+            val y = normY.coerceIn(0f, 1f)
+            runCatching {
+                s.sendMouseButton(_state.value.activeDisplayId, x, y, button.wireValue, false)
+            }
+        }
+    }
 
     fun sendPointerMove(normX: Float, normY: Float) {
         synchronized(lock) {
@@ -324,34 +666,63 @@ class AetherSpatialVideoSlot(
         }
     }
 
-    fun sendMouseButton(normX: Float, normY: Float, button: AetherMouseButton = AetherMouseButton.LEFT, pressed: Boolean) {
+    fun sendMouseButton(
+        normX: Float,
+        normY: Float,
+        button: AetherMouseButton = AetherMouseButton.LEFT,
+        pressed: Boolean,
+    ) {
         synchronized(lock) {
             val s = activeSessionLocked() ?: return
             val display = _state.value.activeDisplayId
             val x = normX.coerceIn(0f, 1f)
             val y = normY.coerceIn(0f, 1f)
             s.sendMouseButton(display, x, y, button.wireValue, pressed)
+            if (pressed) heldMouseButtons += button.wireValue else heldMouseButtons -= button.wireValue
             _state.value = _state.value.copy(cursorNormX = x, cursorNormY = y)
         }
     }
 
-    fun sendMouseClick(normX: Float, normY: Float, button: AetherMouseButton = AetherMouseButton.LEFT) {
+    fun sendMouseClick(
+        normX: Float,
+        normY: Float,
+        button: AetherMouseButton = AetherMouseButton.LEFT,
+    ) {
         synchronized(lock) {
             val s = activeSessionLocked() ?: return
             val display = _state.value.activeDisplayId
             val x = normX.coerceIn(0f, 1f)
             val y = normY.coerceIn(0f, 1f)
-            s.sendMouseButton(display, x, y, button.wireValue, true)
-            s.sendMouseButton(display, x, y, button.wireValue, false)
+            try {
+                s.sendMouseButton(display, x, y, button.wireValue, true)
+                heldMouseButtons += button.wireValue
+                if (activeSessionLocked() !== s) return
+                s.sendMouseButton(display, x, y, button.wireValue, false)
+                heldMouseButtons -= button.wireValue
+            } finally {
+                if (heldMouseButtons.remove(button.wireValue)) {
+                    runCatching { s.sendMouseButton(display, x, y, button.wireValue, false) }
+                }
+            }
             _state.value = _state.value.copy(cursorNormX = x, cursorNormY = y)
         }
     }
 
-    fun sendMouseScroll(deltaX: Float = 0f, deltaY: Float = 0f) {
+    fun sendMouseScroll(
+        deltaX: Float = 0f,
+        deltaY: Float = 0f,
+        normX: Float = _state.value.cursorNormX,
+        normY: Float = _state.value.cursorNormY,
+    ) {
         synchronized(lock) {
             val s = activeSessionLocked() ?: return
-            val cur = _state.value
-            s.sendMouseWheel(cur.activeDisplayId, cur.cursorNormX, cur.cursorNormY, deltaX, deltaY)
+            s.sendMouseWheel(
+                _state.value.activeDisplayId,
+                normX.coerceIn(0f, 1f),
+                normY.coerceIn(0f, 1f),
+                deltaX,
+                deltaY,
+            )
         }
     }
 
@@ -360,6 +731,17 @@ class AetherSpatialVideoSlot(
         synchronized(lock) {
             val s = activeSessionLocked() ?: return false
             s.sendKey(hid, pressed)
+            if (pressed) heldKeys += hid else heldKeys -= hid
+            return true
+        }
+    }
+
+    /** Sends a raw HID usage through the same held-key tracking used by Android key events. */
+    fun sendHidKey(hidUsage: UShort, pressed: Boolean): Boolean {
+        synchronized(lock) {
+            val s = activeSessionLocked() ?: return false
+            s.sendKey(hidUsage, pressed)
+            if (pressed) heldKeys += hidUsage else heldKeys -= hidUsage
             return true
         }
     }
@@ -368,36 +750,101 @@ class AetherSpatialVideoSlot(
         val s = synchronized(lock) { activeSessionLocked() } ?: return false
         val mapped = text.replace("\r\n", "\n").map { AndroidKeyToHidMapper.fromAsciiChar(it) }
         if (mapped.any { it == null }) {
-            synchronized(lock) { activeSessionLocked()?.sendClipboardText(text) }
+            synchronized(lock) {
+                if (activeSessionLocked() === s) s.sendClipboardText(text)
+            }
             return false
         }
         mapped.forEach { pair ->
             val (hid, shift) = pair!!
             synchronized(lock) {
                 val active = activeSessionLocked() ?: return false
-                if (shift) active.sendKey(AndroidKeyToHidMapper.HID_LEFT_SHIFT, true)
-                active.sendKey(hid, true)
-                active.sendKey(hid, false)
-                if (shift) active.sendKey(AndroidKeyToHidMapper.HID_LEFT_SHIFT, false)
+                if (active !== s) return false
+                var shiftDown = false
+                var keyDown = false
+                try {
+                    if (shift) {
+                        active.sendKey(AndroidKeyToHidMapper.HID_LEFT_SHIFT, true)
+                        shiftDown = true
+                        heldKeys += AndroidKeyToHidMapper.HID_LEFT_SHIFT
+                    }
+                    if (activeSessionLocked() !== s) return false
+                    active.sendKey(hid, true)
+                    keyDown = true
+                    heldKeys += hid
+                    if (activeSessionLocked() !== s) return false
+                    active.sendKey(hid, false)
+                    keyDown = false
+                    heldKeys -= hid
+                    if (activeSessionLocked() !== s) return false
+                    if (shift) {
+                        active.sendKey(AndroidKeyToHidMapper.HID_LEFT_SHIFT, false)
+                        shiftDown = false
+                        heldKeys -= AndroidKeyToHidMapper.HID_LEFT_SHIFT
+                    }
+                } finally {
+                    if (keyDown) runCatching { active.sendKey(hid, false) }
+                    if (keyDown) heldKeys -= hid
+                    if (shiftDown) runCatching { active.sendKey(AndroidKeyToHidMapper.HID_LEFT_SHIFT, false) }
+                    if (shiftDown) heldKeys -= AndroidKeyToHidMapper.HID_LEFT_SHIFT
+                }
             }
         }
         return true
     }
 
     fun sendVirtualShortcut(name: String) {
+        val s = synchronized(lock) { activeSessionLocked() } ?: return
         val seq = virtualShortcutHidSequence(name)
         if (seq.isEmpty()) return
-        synchronized(lock) { activeSessionLocked()?.sendShortcutSequence(seq) }
+        synchronized(lock) {
+            if (activeSessionLocked() === s) s.sendShortcutSequence(seq)
+        }
+    }
+
+    fun sendSystemShortcut(name: String) {
+        synchronized(lock) { activeSessionLocked()?.sendSystemShortcut(name) }
+    }
+
+    fun sendClipboardText(text: String) {
+        if (text.isNotEmpty()) synchronized(lock) { activeSessionLocked()?.sendClipboardText(text) }
+    }
+
+    fun sendPowerAction(action: String) {
+        synchronized(lock) { activeSessionLocked()?.sendPowerAction(action) }
+    }
+
+    fun setViewOnly(viewOnly: Boolean) {
+        synchronized(lock) {
+            if (released) return
+            if (viewOnly) releaseHeldInputsLocked()
+            lastTarget = lastTarget?.copy(viewOnly = viewOnly)
+            session?.setViewOnly(viewOnly)
+            _state.value = _state.value.copy(viewOnly = viewOnly)
+        }
+    }
+
+    fun setPrivacyScreen(enabled: Boolean) {
+        synchronized(lock) {
+            if (released) return
+            pendingPrivacyOverride = enabled
+            lastTarget = lastTarget?.copy(privacyScreenOverride = enabled)
+            session?.setPrivacyScreen(enabled)
+        }
     }
 
     fun selectDisplay(displayId: UInt) {
         synchronized(lock) {
             if (released) return
+            releaseHeldInputsLocked()
             val cur = _state.value
             val target = cur.displays.firstOrNull { it.displayId == displayId }
             val newW = target?.width?.toInt()?.coerceAtLeast(320) ?: cur.displayWidth
             val newH = target?.height?.toInt()?.coerceAtLeast(240) ?: cur.displayHeight
             _state.value = cur.copy(activeDisplayId = displayId, displayWidth = newW, displayHeight = newH)
+            pendingInitialDisplayId = displayId
+            pendingSelectDisplay = true
+            lastTarget = lastTarget?.copy(initialDisplayId = displayId)
             if (newW != cur.displayWidth || newH != cur.displayHeight) {
                 reconfigureSurfaceLocked(newW, newH, cur.codec)
             }
@@ -409,6 +856,7 @@ class AetherSpatialVideoSlot(
         val clamped = targetFps.coerceIn(15, 120)
         synchronized(lock) {
             if (released) return
+            lastTarget = lastTarget?.copy(qualityPreset = qualityPreset, targetFps = clamped)
             session?.updateQuality(qualityPreset, clamped.toUShort())
             _state.value = _state.value.copy(qualityPreset = qualityPreset, targetFps = clamped)
         }
@@ -418,19 +866,46 @@ class AetherSpatialVideoSlot(
         synchronized(lock) { session?.requestKeyframe(_state.value.activeDisplayId) }
     }
 
+    private fun requestKeyframe(gen: Long) {
+        synchronized(lock) {
+            if (!released && currentGen == gen) {
+                session?.requestKeyframe(_state.value.activeDisplayId)
+            }
+        }
+    }
+
+    private fun updateDecoderError(gen: Long, message: String) {
+        synchronized(lock) {
+            if (released || currentGen != gen) return
+            _state.value = _state.value.copy(lastError = message)
+        }
+    }
+
     private fun reconfigureSurfaceLocked(width: Int, height: Int, codec: String) {
         val surf = attachedSurface
         if (surf != null && surf.isValid) {
-            decoder.attachSurface(surf, width, height, codec)
+            val error = decoder.attachSurface(surf, width, height, codec)
+            if (error != null) {
+                _state.value = _state.value.copy(lastError = error)
+            } else {
+                _state.value = _state.value.copy(lastError = _state.value.lastError.withoutDecoderError())
+            }
         }
     }
 }
 
-private class SpatialMediaCodecDecoder(
-    private val onRequestKeyframe: () -> Unit,
-) {
+private fun String?.withoutDecoderError(): String? =
+    this?.takeUnless { it.startsWith("Video decoder unavailable for ") }
+
+internal data class DecodeOutcome(
+    val requestKeyframe: Boolean = false,
+    val error: String? = null,
+)
+
+private class SpatialMediaCodecDecoder {
     companion object {
         private const val TAG = "SpatialAetherDecoder"
+        private const val INIT_RETRY_COOLDOWN_MS = 2_000L
     }
 
     private val lock = Any()
@@ -441,17 +916,25 @@ private class SpatialMediaCodecDecoder(
     private var currentHeight: Int = 1080
     private var awaitingKeyframe: Boolean = true
     private var started: Boolean = false
+    private var lastInitFailureAtMs: Long = Long.MIN_VALUE
+    private var lastInitFailureMime: String? = null
+    private var lastInitFailureError: String? = null
     private val bufferInfo = MediaCodec.BufferInfo()
 
-    fun attachSurface(newSurface: Surface?, width: Int, height: Int, codecName: String) {
-        synchronized(lock) {
+    fun attachSurface(newSurface: Surface?, width: Int, height: Int, codecName: String): String? {
+        return synchronized(lock) {
             surface = newSurface
             currentWidth = width.coerceAtLeast(320)
             currentHeight = height.coerceAtLeast(240)
             currentMime = mimeFor(codecName)
+            lastInitFailureAtMs = Long.MIN_VALUE
+            lastInitFailureMime = null
+            lastInitFailureError = null
             releaseCodecLocked()
             if (newSurface != null && newSurface.isValid) {
                 initCodecLocked(newSurface)
+            } else {
+                null
             }
         }
     }
@@ -464,7 +947,12 @@ private class SpatialMediaCodecDecoder(
     }
 
     fun resetCodec() {
-        synchronized(lock) { releaseCodecLocked() }
+        synchronized(lock) {
+            lastInitFailureAtMs = Long.MIN_VALUE
+            lastInitFailureMime = null
+            lastInitFailureError = null
+            releaseCodecLocked()
+        }
     }
 
     fun release() {
@@ -474,23 +962,36 @@ private class SpatialMediaCodecDecoder(
         }
     }
 
-    fun submitFrame(codecName: String, isKeyframe: Boolean, timestampUs: Long, annexB: ByteArray) {
-        if (annexB.isEmpty()) return
-        synchronized(lock) {
-            val surf = surface ?: return
-            if (!surf.isValid) return
+    fun submitFrame(
+        codecName: String,
+        isKeyframe: Boolean,
+        timestampUs: Long,
+        annexB: ByteArray,
+    ): DecodeOutcome {
+        if (annexB.isEmpty()) return DecodeOutcome()
+        return synchronized(lock) {
+            val surf = surface ?: return DecodeOutcome()
+            if (!surf.isValid) return DecodeOutcome()
             val targetMime = mimeFor(codecName)
             if (codec == null || targetMime != currentMime) {
                 currentMime = targetMime
                 releaseCodecLocked()
-                initCodecLocked(surf)
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (lastInitFailureMime == targetMime &&
+                    now - lastInitFailureAtMs in 0 until INIT_RETRY_COOLDOWN_MS
+                ) {
+                    return DecodeOutcome(error = lastInitFailureError)
+                }
+                val initError = initCodecLocked(surf)
+                if (initError != null) return DecodeOutcome(error = initError)
             }
-            val mc = codec ?: return
-            if (!started) return
-            if (awaitingKeyframe && !isKeyframe) return
+            val mc = codec ?: return DecodeOutcome()
+            if (!started) return DecodeOutcome()
+            if (awaitingKeyframe && !isKeyframe) return DecodeOutcome()
             if (isKeyframe) awaitingKeyframe = false
 
             var needKeyframe = false
+            var error: String? = null
             try {
                 val inputIndex = mc.dequeueInputBuffer(8_000L)
                 if (inputIndex >= 0) {
@@ -512,12 +1013,15 @@ private class SpatialMediaCodecDecoder(
             } catch (e: Exception) {
                 Log.w(TAG, "Decode error, resetting codec: ${e.message}")
                 releaseCodecLocked()
-                initCodecLocked(surf)
+                error = initCodecLocked(surf)
                 needKeyframe = true
             }
-            if (needKeyframe) {
-                onRequestKeyframe()
+            if (error == null && started) {
+                lastInitFailureAtMs = Long.MIN_VALUE
+                lastInitFailureMime = null
+                lastInitFailureError = null
             }
+            DecodeOutcome(requestKeyframe = needKeyframe, error = error)
         }
     }
 
@@ -552,8 +1056,8 @@ private class SpatialMediaCodecDecoder(
         return swCodec2?.name
     }
 
-    private fun initCodecLocked(surf: Surface) {
-        try {
+    private fun initCodecLocked(surf: Surface): String? {
+        return try {
             val format = MediaFormat.createVideoFormat(currentMime, currentWidth, currentHeight)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
@@ -570,10 +1074,19 @@ private class SpatialMediaCodecDecoder(
             mc.start()
             started = true
             awaitingKeyframe = true
+            lastInitFailureAtMs = Long.MIN_VALUE
+            lastInitFailureMime = null
+            lastInitFailureError = null
             Log.i(TAG, "Started decoder=${mc.name} mime=$currentMime (${currentWidth}x${currentHeight})")
+            null
         } catch (e: Exception) {
             Log.e(TAG, "Failed starting decoder $currentMime: ${e.message}")
             releaseCodecLocked()
+            val message = "Video decoder unavailable for $currentMime: ${e.message ?: e.javaClass.simpleName}"
+            lastInitFailureAtMs = android.os.SystemClock.elapsedRealtime()
+            lastInitFailureMime = currentMime
+            lastInitFailureError = message
+            message
         }
     }
 

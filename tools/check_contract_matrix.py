@@ -264,48 +264,66 @@ def put_method_branch(tokens, get_method, cancel_method):
     return False
 
 
-def function_body(tokens, name):
-    for index in range(len(tokens) - 1):
+def function_bodies(tokens, name):
+    """Return the body token slices of every `fun <name>` overload in ``tokens``.
+
+    Both block bodies and expression bodies are included. An expression body keeps
+    its trailing lambda (for example `= jsonObject { ... }`) so callers can inspect
+    the calls inside it, while a default argument's `{}` never leaks into another
+    overload's range.
+    """
+    bodies = []
+    index = 0
+    while index < len(tokens) - 1:
         if (
             tokens[index].kind != "symbol"
             or tokens[index].value != "fun"
             or tokens[index + 1].kind != "symbol"
             or tokens[index + 1].value != name
         ):
+            index += 1
             continue
         scan = index + 2
         if scan < len(tokens) and tokens[scan].value == "(":
-            depth = 0
-            while scan < len(tokens):
-                if tokens[scan].value == "(":
-                    depth += 1
-                elif tokens[scan].value == ")":
-                    depth -= 1
-                    if depth == 0:
-                        scan += 1
-                        break
-                scan += 1
-        brace = next(
-            (
-                position
-                for position in range(scan, len(tokens))
-                if tokens[position].value == "{"
-            ),
-            None,
-        )
-        if brace is None:
-            return []
-        depth = 0
-        body = []
-        for token in tokens[brace:]:
-            body.append(token)
-            if token.value == "{":
-                depth += 1
-            elif token.value == "}":
-                depth -= 1
-                if depth == 0:
-                    return body
-    return []
+            close = closing_delimiter(tokens, scan)
+            if close is None:
+                break
+            scan = close + 1
+        opener = None
+        while scan < len(tokens):
+            value = tokens[scan].value
+            if value == "{":
+                opener = scan
+                break
+            if value == "=":
+                end = _expression_end(tokens, scan + 1)
+                bodies.append(tokens[scan + 1 : end + 1])
+                index = max(end + 1, scan + 1)
+                break
+            if value in _DECLARATION_BOUNDARIES:
+                index = scan
+                break
+            scan += 1
+        else:
+            break
+        if opener is None:
+            continue
+        body = function_body_like(tokens, opener)
+        if body is not None:
+            bodies.append(body)
+            index = opener + len(body)
+        else:
+            index = opener + 1
+    return bodies
+
+
+def function_body(tokens, name):
+    """Return a block body when present, otherwise the first expression body."""
+    bodies = function_bodies(tokens, name)
+    for body in bodies:
+        if body and body[0].value == "{":
+            return body
+    return bodies[0] if bodies else []
 
 
 def function_tokens(tokens, name):

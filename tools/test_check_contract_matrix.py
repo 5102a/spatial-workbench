@@ -1698,28 +1698,103 @@ class SpatialAgentCoordinator {}
             ["contract.a2a.baselineVersion"],
         )
 
-    def test_repository_reports_14_ok_and_3_missing(self):
+    def test_a2a_overloaded_expression_entrypoint_does_not_hide_block_body(self):
+        legacy = """\
+    fun handleA2aJsonRpc(
+        rawJsonRpc: String,
+        onEvent: (String) -> Unit = {},
+    ): String = handleA2aJsonRpc(
+        ctx = Any(),
+        rawJsonRpc = rawJsonRpc,
+        onEvent = onEvent,
+    )
+
+    fun handleA2aJsonRpc(
+        ctx: Any,
+"""
+        source = a2a_source().replace("    fun handleA2aJsonRpc(\n", legacy, 1)
+        self.write(
+            "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
+            "agentcore/loop/PiAgentLoop.kt",
+            source,
+        )
+        report = build_report(self.root)
+        self.assertTrue(report.ok)
+        item = self.status(report, "contract.a2a.jsonRpcMethods")
+        self.assertEqual(item["status"], "ok")
+        self.assertEqual(item["methods"], list(A2A_METHODS))
+
+    def test_a2a_overloaded_entrypoint_still_reports_missing_method(self):
+        legacy = """\
+    fun handleA2aJsonRpc(
+        rawJsonRpc: String,
+        onEvent: (String) -> Unit = {},
+    ): String = handleA2aJsonRpc(
+        ctx = Any(),
+        rawJsonRpc = rawJsonRpc,
+        onEvent = onEvent,
+    )
+
+    fun handleA2aJsonRpc(
+        ctx: Any,
+"""
+        source = a2a_source(
+            [method for method in A2A_METHODS if method != "tasks/cancel"]
+        ).replace("    fun handleA2aJsonRpc(\n", legacy, 1)
+        self.write(
+            "packages/spatial-agent-core/src/main/kotlin/com/spatialworkbench/"
+            "agentcore/loop/PiAgentLoop.kt",
+            source,
+        )
+        report = build_report(self.root)
+        self.assertFalse(report.ok)
+        item = self.status(report, "contract.a2a.jsonRpcMethods")
+        self.assertEqual(item["status"], "drift")
+        self.assertEqual(item["missing"], ["tasks/cancel"])
+
+    def test_repository_reports_exact_merged_status(self):
         repo = Path(__file__).resolve().parents[1]
         report = build_report(repo)
         statuses = {item["id"]: item["status"] for item in report.items}
         self.assertEqual(len(report.items), 17)
+        self.assertFalse(report.ok)
+        # PR #38 (origin/main 882ac39) changed SpatialAcpRegistry.catalogJson:
+        # default protocolVersion moved spatial-acp/1.0 -> spatial-acp/1.1 and
+        # count moved commands.size -> visible.size. These two drifts are real
+        # production changes pending baseline reconciliation, not parser gaps.
+        expected_ok = {
+            "contract.a2a.directAcp",
+            "contract.a2a.jsonRpcMethods",
+            "contract.a2a.jsonRpcVersion",
+            "contract.agentHub.acpBridge",
+            "contract.agentHub.sdkDeclarations",
+            "contract.android.workflow",
+            "contract.acp.commands",
+            "contract.gradle.aetherSdk",
+            "contract.mcp.jsonRpcVersion",
+            "contract.mcp.methods",
+            "contract.mcp.protocolVersion",
+            "contract.mcp.sessionHeader",
+        }
+        expected_non_ok = {
+            "contract.acp.protocol": "drift",
+            "contract.acp.selfDescription": "drift",
+            "contract.a2a.baselineVersion": "missing",
+            "contract.tunnel.alpn": "missing",
+            "contract.gateway.loopback": "missing",
+        }
         self.assertEqual(
-            sorted(item_id for item_id, status in statuses.items() if status == "ok"),
-            sorted(
-                set(statuses) - {
-                    "contract.a2a.baselineVersion",
-                    "contract.tunnel.alpn",
-                    "contract.gateway.loopback",
-                }
-            ),
+            {item_id for item_id, status in statuses.items() if status == "ok"},
+            expected_ok,
         )
-        for item_id in (
-            "contract.a2a.baselineVersion",
-            "contract.tunnel.alpn",
-            "contract.gateway.loopback",
-        ):
-            self.assertEqual(statuses[item_id], "missing")
-        self.assertEqual(sum(status == "ok" for status in statuses.values()), 14)
+        self.assertEqual(
+            {item_id: status for item_id, status in statuses.items() if status != "ok"},
+            expected_non_ok,
+        )
+        self.assertEqual(
+            sum(status == "ok" for status in statuses.values()),
+            len(expected_ok),
+        )
 
 
 if __name__ == "__main__":

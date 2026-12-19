@@ -1,6 +1,8 @@
 """Validate a KR3.1 P0 acceptance receipt without network access or writes."""
 
 import argparse
+import base64
+import binascii
 from datetime import datetime
 import hashlib
 import ipaddress
@@ -12,13 +14,21 @@ import sys
 SCHEMA_VERSION = "kr31-receipt/v1"
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-SIGNATURE = re.compile(
-    r"^(?:ed25519|ed25519-sha256|ecdsa|ecdsa-sha256|rsa|rsa-sha256|sigstore|cosign|gpg):"
-    r"[A-Za-z0-9+/=_-]{16,}(?::sha256:[0-9a-f]{64})?$"
-)
+SIGNATURE_ALGORITHMS = {
+    "ed25519", "ed25519-sha256", "ecdsa", "ecdsa-sha256",
+    "rsa", "rsa-sha256", "sigstore", "cosign", "gpg",
+}
+MAX_JSON_DEPTH = 64
+WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{index}" for index in range(1, 10)),
+    *(f"LPT{index}" for index in range(1, 10)),
+}
+WINDOWS_ILLEGAL_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')
 ALLOWED_RUNNERS = {"github-hosted", "local-isolated"}
 ALLOWED_RESULTS = {"passed", "failed", "blocked", "not_run"}
 ALLOWED_DECISIONS = {"CLEAN", "FINDINGS", "INCOMPLETE"}
@@ -37,7 +47,8 @@ SENSITIVE_KEY_EXACT = {
 }
 SENSITIVE_KEY_SEGMENTS = {
     "token", "cookie", "cookies", "password", "passwd", "pwd", "authorization",
-    "secret", "serial", "imei", "meid", "credential", "credentials", "email", "phone",
+    "secret", "serial", "imei", "meid", "credential", "credentials", "email",
+    "phone", "apikey",
 }
 FORBIDDEN_MARKER_KEYS = {
     "manual", "manual_pass", "manual_passed", "manual_pass_marker", "hand_filled",
@@ -56,17 +67,36 @@ PLACEHOLDER_SIGNATURES = {
     "ed25519:base64", "signature", "sig",
 }
 SHELLS = {
-    "sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "cmd.exe",
-    "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+    "sh", "bash", "zsh", "dash", "ksh", "fish", "cmd",
+    "powershell", "pwsh",
 }
-SHELL_FLAGS = {"-c", "/c", "-command", "-encodedcommand", "-enc"}
+POSIX_SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
+POWERSHELL_SHELLS = {"powershell", "pwsh"}
+POWERSHELL_COMMAND_FLAGS = {
+    "-c", "-command", "-encodedcommand", "-enc", "-e", "-ec",
+}
 SUPPRESSION = re.compile(
     r"@(?:Ignore|Disabled|Suppress(?:Warnings)?|unittest\.skip\w*)\b"
-    r"|\bpytest\.mark\.skip(?:if)?\b|\bself\.skipTest\b"
-    r"|\|\|\s*(?:true\b|:(?:\s|$))|continue-on-error\s*:\s*true\b"
-    r"|(?:^|\s)--skip(?:-tests)?\b|\bskipTests\b|\bignoreFailures\b",
+    r"|@[A-Za-z_][\w.]*\s*\([^)]*\benabled\s*=\s*false\b"
+    r"|\b(?:pytest\.mark\.(?:skip(?:if)?|xfail)|pytest\.skip|unittest\.skip\w*"
+    r"|self\.skipTest|xfail)\b"
+    r"|\b(?:it|test|describe|suite|context)\s*\.\s*skip\b"
+    r"|\bassume(?:True\s*\(\s*false\s*\)|False\s*\(\s*true\s*\))"
+    r"|\|\|\s*(?:true\b|:(?:\s|$)|\bexit\s+0\b)|continue-on-error\s*:\s*true\b"
+    r"|(?:^|\s)--skip(?:-tests)?\b|\b(?:skipTests|skip_tests|ignoreFailures|ignore_failures)\b"
+    r"|\bmaven\.test\.skip(?:Tests)?\b|(?:^|\s)-[A-Za-z]*skip[A-Za-z]*(?:=|\b)"
+    r"|(?:^|\s)-[A-Za-z]*ignore[A-Za-z]*failures[A-Za-z]*(?:=|\b)"
+    r"|(?:^|\s)-x\s+test\b",
     re.IGNORECASE,
 )
+SUPPRESSION_FLAGS = (
+    "--skip-tests",
+    "--skip-tests=true",
+    "--no-tests",
+    "--ignore-failures",
+    "--xfail",
+)
+POSIX_COMMAND_FLAG = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
 MANUAL_MARKER = re.compile(
     r"(?i)(?<![a-z0-9])(?:manual[-_ ]?pass(?:ed)?|hand[-_ ]?filled|handwritten|"
     r"fabricated|forged|fake[-_ ]?pass|mock[-_ ]?pass|synthetic[-_ ]?pass|"
@@ -278,10 +308,27 @@ def validate_relative_path(value, field, errors, allow_dot=False):
     if re.match(r"^[A-Za-z]:", value):
         add_error(errors, field, "expected a relative path, not a drive path")
         return False
+    if WINDOWS_ILLEGAL_CHARS.search(value):
+        add_error(errors, field, "contains Windows-illegal path characters")
+        return False
+    raw_parts = value.split("/")
+    if any(part == "" for part in raw_parts):
+        add_error(errors, field, "path contains an empty segment")
+        return False
+    if any(part == "." for part in raw_parts) and not (allow_dot and value == "."):
+        add_error(errors, field, "path contains a dot segment")
+        return False
     path = PurePosixPath(value)
     if path.is_absolute() or any(part == ".." for part in path.parts):
         add_error(errors, field, "path must stay within the evidence root")
         return False
+    for part in path.parts:
+        if part.endswith((" ", ".")):
+            add_error(errors, field, "path segment must not end with a space or dot")
+            return False
+        if part.split(".", 1)[0].upper() in WINDOWS_RESERVED_NAMES:
+            add_error(errors, field, "path uses a Windows reserved device name")
+            return False
     if not allow_dot and (value in {".", "./"} or not path.parts):
         add_error(errors, field, "expected a file path, not the root directory")
         return False
@@ -289,7 +336,12 @@ def validate_relative_path(value, field, errors, allow_dot=False):
 
 
 def normalize_key(key):
-    return re.sub(r"[^a-z0-9]+", "_", key.lower()).strip("_")
+    separated = re.sub(
+        r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])",
+        "_",
+        key,
+    )
+    return re.sub(r"[^a-z0-9]+", "_", separated.lower()).strip("_")
 
 
 def is_sensitive_key(normalized):
@@ -362,21 +414,31 @@ def check_string_value(value, field, errors):
 
 
 def scan_sensitive_and_markers(value, path, errors):
-    if isinstance(value, dict):
-        for key, item in value.items():
-            child = path + [key]
-            if isinstance(key, str):
-                normalized = normalize_key(key)
-                if is_sensitive_key(normalized):
-                    add_error(errors, field_path(child), "sensitive field name is not allowed")
-                if is_forbidden_marker_key(normalized):
-                    add_error(errors, field_path(child), "manual or fabricated marker is not allowed")
-            scan_sensitive_and_markers(item, child, errors)
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            scan_sensitive_and_markers(item, path + [index], errors)
-    elif isinstance(value, str):
-        check_string_value(value, field_path(path), errors)
+    stack = [(value, path, 0)]
+    while stack:
+        current, current_path, depth = stack.pop()
+        if depth > MAX_JSON_DEPTH:
+            add_error(
+                errors,
+                field_path(current_path),
+                f"JSON nesting exceeds the maximum depth of {MAX_JSON_DEPTH}",
+            )
+            continue
+        if isinstance(current, dict):
+            for key, item in reversed(list(current.items())):
+                child = current_path + [key]
+                if isinstance(key, str):
+                    normalized = normalize_key(key)
+                    if is_sensitive_key(normalized):
+                        add_error(errors, field_path(child), "sensitive field name is not allowed")
+                    if is_forbidden_marker_key(normalized):
+                        add_error(errors, field_path(child), "manual or fabricated marker is not allowed")
+                stack.append((item, child, depth + 1))
+        elif isinstance(current, list):
+            for index in range(len(current) - 1, -1, -1):
+                stack.append((current[index], current_path + [index], depth + 1))
+        elif isinstance(current, str):
+            check_string_value(current, field_path(current_path), errors)
 
 
 def validate_requirement(data, errors):
@@ -469,12 +531,38 @@ def validate_argv(argv, field, errors):
         if not is_nonempty_string(item):
             add_error(errors, f"{field}[{index}]", "expected a non-empty string argument")
     if is_nonempty_string(argv[0]):
-        executable = Path(argv[0]).name.lower()
+        executable = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if executable.endswith(".exe"):
+            executable = executable[:-4]
         if executable in SHELLS:
             for item in argv[1:]:
-                if isinstance(item, str) and item.lower() in SHELL_FLAGS:
+                if not isinstance(item, str):
+                    continue
+                lowered = item.strip().lower()
+                is_shell_flag = False
+                if executable in POSIX_SHELLS:
+                    is_shell_flag = bool(POSIX_COMMAND_FLAG.fullmatch(lowered))
+                elif executable in POWERSHELL_SHELLS:
+                    is_shell_flag = lowered in POWERSHELL_COMMAND_FLAGS or lowered.startswith(
+                        ("-command", "-encodedcommand", "-enc")
+                    )
+                elif executable == "cmd":
+                    is_shell_flag = lowered in {"/c", "/k"}
+                if is_shell_flag:
                     add_error(errors, field, "shell string concatenation is not allowed; pass argv directly")
                     break
+        for index, item in enumerate(argv):
+            if isinstance(item, str) and item.strip().lower() in SUPPRESSION_FLAGS:
+                add_error(errors, f"{field}[{index}]", "contains a test suppression marker")
+    for index, item in enumerate(argv):
+        if isinstance(item, str) and (
+            "||" in item
+            or "@test(" in item.lower()
+            or "@ignore" in item.lower()
+            or "@disabled" in item.lower()
+            or "pytest.mark" in item.lower()
+        ):
+            check_string_value(item, f"{field}[{index}]", errors)
 
 
 def validate_command(command, index, errors):
@@ -530,16 +618,29 @@ def validate_suite(suite, index, errors):
     cases_keys = [key for key in ("cases", "count", "test_count") if key in suite]
     if not cases_keys:
         add_error(errors, f"{path}.cases", "missing suite case count")
+    case_values = []
     for key in cases_keys:
         value = suite[key]
         if not is_integer(value) or value < 0:
-            add_error(errors, f"{path}.{key}", "expected an integer >= 0")
+            add_error(errors, f"{path}.{key}", "expected an integer > 0")
+        elif value == 0:
+            add_error(errors, f"{path}.{key}", "expected an integer > 0")
+        else:
+            case_values.append(value)
+    if len(cases_keys) > 1:
+        first_value = suite.get(cases_keys[0])
+        if any(suite.get(key) != first_value for key in cases_keys[1:]):
+            add_error(errors, f"{path}.cases", "case count fields must agree")
+    if len(case_values) == len(cases_keys) and len(set(case_values)) > 1:
+        add_error(errors, f"{path}.cases", "case count fields must agree")
     result = suite.get("result")
     if isinstance(result, str):
         if result.lower() in {"skipped", "ignored", "disabled", "suppressed"}:
             add_error(errors, f"{path}.result", "skipped or suppressed suites are not allowed")
         elif result not in ALLOWED_RESULTS:
             add_error(errors, f"{path}.result", "expected passed, failed, blocked or not_run")
+        elif result != "passed":
+            add_error(errors, f"{path}.result", "must be 'passed' for a passing receipt")
 
 
 def validate_tests(data, errors):
@@ -560,10 +661,17 @@ def validate_tests(data, errors):
                 "must equal passed + failed + errors + skipped "
                 f"({counts['total']} != {expected})",
             )
+        if counts["total"] <= 0:
+            add_error(errors, "tests.total", "must be greater than 0")
+        if counts["passed"] != counts["total"]:
+            add_error(errors, "tests.passed", "must equal tests.total for a passing receipt")
         if counts["flaky_first_attempt"] > counts["total"]:
             add_error(errors, "tests.flaky_first_attempt", "must not exceed tests.total")
     if counts.get("skipped", 0) not in (None, 0):
         add_error(errors, "tests.skipped", "must be 0 for a passing receipt")
+    for key in ("failed", "errors"):
+        if counts.get(key, 0) not in (None, 0):
+            add_error(errors, f"tests.{key}", "must be 0 for a passing receipt")
     if counts.get("flaky_first_attempt", 0) not in (None, 0):
         add_error(
             errors,
@@ -572,8 +680,42 @@ def validate_tests(data, errors):
         )
     suites = require_list(tests, "suites", "tests", errors)
     if suites is not None:
+        if not suites:
+            add_error(errors, "tests.suites", "must contain at least one executed suite")
         for index, suite in enumerate(suites):
             validate_suite(suite, index, errors)
+        suite_total = 0
+        suite_counts_valid = True
+        for index, suite in enumerate(suites):
+            if not isinstance(suite, dict):
+                suite_counts_valid = False
+                continue
+            suite_cases = None
+            for key in ("cases", "count", "test_count"):
+                if key in suite and is_integer(suite[key]):
+                    if suite[key] <= 0:
+                        suite_counts_valid = False
+                    elif suite_cases is None:
+                        suite_cases = suite[key]
+                    elif suite_cases != suite[key]:
+                        suite_counts_valid = False
+            if suite_cases is None:
+                suite_counts_valid = False
+            else:
+                suite_total += suite_cases
+        if suites and suite_counts_valid and counts.get("total") is not None:
+            if suite_total != counts["total"]:
+                add_error(
+                    errors,
+                    "tests.suites",
+                    f"suite case total {suite_total} must equal tests.total {counts['total']}",
+                )
+            if counts.get("passed") is not None and suite_total != counts["passed"]:
+                add_error(
+                    errors,
+                    "tests.suites",
+                    f"suite case total {suite_total} must equal tests.passed {counts['passed']}",
+                )
     return tests
 
 
@@ -701,6 +843,22 @@ def validate_models(data, errors):
                 else:
                     require_string(runtime, key, "models.runtime", errors)
     if isinstance(configured, dict) and isinstance(runtime, dict):
+        configured_provider = configured.get("provider")
+        reported_provider = runtime.get("reported_provider")
+        if "provider" in configured and not is_nonempty_string(configured_provider):
+            add_error(errors, "models.configured.provider", "expected a non-empty string")
+        if "reported_provider" in runtime and not is_nonempty_string(reported_provider):
+            add_error(errors, "models.runtime.reported_provider", "expected a non-empty string")
+        if (
+            is_nonempty_string(configured_provider)
+            and is_nonempty_string(reported_provider)
+            and configured_provider.strip() != reported_provider.strip()
+        ):
+            add_error(
+                errors,
+                "models.runtime.reported_provider",
+                "must match models.configured.provider",
+            )
         for configured_key, runtime_key in (
             ("model", "reported_model"),
             ("effort", "reported_effort"),
@@ -738,6 +896,62 @@ def validate_tracing(data, errors):
             add_error(errors, f"tracing.{key}", "expected a non-empty string, integer or null")
 
 
+def decode_strict_base64(value, allow_urlsafe=False):
+    if not is_nonempty_string(value):
+        return None
+    text = value.strip()
+    if allow_urlsafe:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", text):
+            return None
+        padded = text + "=" * (-len(text) % 4)
+        try:
+            return base64.urlsafe_b64decode(padded.encode("ascii"))
+        except (binascii.Error, ValueError):
+            return None
+    if not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", text) or len(text) % 4 != 0:
+        return None
+    try:
+        return base64.b64decode(text.encode("ascii"), validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+
+def is_degenerate_bytes(data):
+    return len(set(data)) <= 1
+
+
+def validate_fingerprint_value(value, field, errors):
+    if not is_nonempty_string(value) or not re.fullmatch(r"sha256:[0-9a-f]{64}", value.strip()):
+        add_error(errors, field, "expected sha256:<64 lowercase hex characters>")
+        return False
+    hex_value = value.strip().split(":", 1)[1]
+    if len(set(hex_value)) <= 1:
+        add_error(errors, field, "fingerprint is a placeholder")
+        return False
+    return True
+
+
+def validate_public_key(container, path, errors):
+    key_field = f"{path}.public_key"
+    if "public_key" not in container:
+        return
+    value = container.get("public_key")
+    if not is_nonempty_string(value):
+        add_error(errors, key_field, "expected an Ed25519 32-byte public key")
+        return
+    raw_key = value.strip()
+    decoded = None
+    if HEX64.fullmatch(raw_key):
+        try:
+            decoded = bytes.fromhex(raw_key)
+        except ValueError:
+            decoded = None
+    elif re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", raw_key) and len(raw_key) % 4 == 0:
+        decoded = decode_strict_base64(raw_key)
+    if decoded is None or len(decoded) != 32 or is_degenerate_bytes(decoded):
+        add_error(errors, key_field, "expected a non-placeholder Ed25519 32-byte public key")
+
+
 def validate_signature(container, path, errors):
     field = f"{path}.signature"
     if "signature" not in container:
@@ -749,20 +963,52 @@ def validate_signature(container, path, errors):
     if value.strip().lower() in PLACEHOLDER_SIGNATURES or "..." in value:
         add_error(errors, field, "signature is a placeholder")
         return
-    if not SIGNATURE.fullmatch(value):
-        add_error(errors, field, "expected '<algorithm>:<signature>' with an Ed25519 or equivalent signature")
+    parts = value.strip().split(":")
+    if len(parts) not in {2, 4} or parts[0].lower() not in SIGNATURE_ALGORITHMS:
+        add_error(
+            errors,
+            field,
+            "expected '<algorithm>:<signature>' with a supported signature algorithm",
+        )
+        return
+    algorithm = parts[0].lower()
+    signature_text = parts[1]
+    embedded_fingerprint = None
+    if len(parts) == 4:
+        if parts[2].lower() != "sha256":
+            add_error(errors, field, "signature fingerprint must use sha256")
+            return
+        embedded_fingerprint = f"sha256:{parts[3]}"
+    decoded = decode_strict_base64(signature_text)
+    if decoded is None:
+        decoded = decode_strict_base64(signature_text, allow_urlsafe=True)
+    if decoded is None:
+        add_error(errors, field, "signature payload must be valid base64")
+        return
+    if is_degenerate_bytes(decoded) or len(decoded) < 32:
+        add_error(errors, field, "signature payload is a placeholder or too short")
+        return
+    if algorithm.startswith("ed25519") and len(decoded) != 64:
+        add_error(errors, field, "Ed25519 signature must decode to exactly 64 bytes")
         return
     fingerprint = container.get("public_key_fingerprint")
-    signature_fingerprint = re.search(r":sha256:([0-9a-f]{64})$", value)
-    if signature_fingerprint is None and fingerprint is None:
-        add_error(errors, field, "must include a public key fingerprint")
     if fingerprint is not None:
-        if not isinstance(fingerprint, str) or not re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", fingerprint):
-            add_error(
-                errors,
-                f"{path}.public_key_fingerprint",
-                "expected sha256:<64 lowercase hex characters>",
-            )
+        validate_fingerprint_value(fingerprint, f"{path}.public_key_fingerprint", errors)
+    if embedded_fingerprint is not None:
+        validate_fingerprint_value(embedded_fingerprint, field, errors)
+    if (
+        is_nonempty_string(fingerprint)
+        and embedded_fingerprint is not None
+        and fingerprint.strip() != embedded_fingerprint
+    ):
+        add_error(
+            errors,
+            f"{path}.public_key_fingerprint",
+            "must match the fingerprint embedded in signature",
+        )
+    if fingerprint is None and embedded_fingerprint is None:
+        add_error(errors, field, "must include a public key fingerprint")
+    validate_public_key(container, path, errors)
 
 
 def validate_independent_review(data, candidate, requirement, errors):
@@ -779,6 +1025,13 @@ def validate_independent_review(data, candidate, requirement, errors):
     owner = requirement.get("owner") if requirement else None
     if is_nonempty_string(reviewer) and is_nonempty_string(owner) and reviewer.strip() == owner.strip():
         add_error(errors, "independent_review.reviewer", "must differ from requirement.owner")
+    required_reviewer = requirement.get("reviewer") if requirement else None
+    if (
+        is_nonempty_string(reviewer)
+        and is_nonempty_string(required_reviewer)
+        and reviewer.strip() != required_reviewer.strip()
+    ):
+        add_error(errors, "independent_review.reviewer", "must match requirement.reviewer")
     for key in ("reviewed_head_sha", "reviewed_base_sha", "reviewed_tree_sha"):
         validate_sha(review, key, "independent_review", errors)
     if candidate:
@@ -893,7 +1146,13 @@ def validate_integrity(data, errors):
                     )
     provenance = integrity.get("provenance")
     if "provenance" in integrity:
-        if provenance not in ALLOWED_PROVENANCE:
+        if not isinstance(provenance, str):
+            add_error(
+                errors,
+                "integrity.provenance",
+                "expected a string: automated-capture or reviewer-generated",
+            )
+        elif provenance not in ALLOWED_PROVENANCE:
             if provenance == "manual-pass":
                 add_error(errors, "integrity.provenance", "manual-pass is forbidden")
             else:
@@ -945,37 +1204,77 @@ def validate_accepted_cross_checks(data, errors):
 def verify_file(root, relative_path, field, errors, expected_sha=None, expected_size=None):
     if not validate_relative_path(relative_path, field, errors):
         return
-    root_path = Path(root).resolve()
-    target = (root_path / relative_path).resolve()
     try:
+        root_path = Path(root).resolve()
+        target = (root_path / relative_path).resolve()
         target.relative_to(root_path)
-    except ValueError:
+    except (OSError, RuntimeError, ValueError):
         add_error(errors, field, "resolved path escapes the evidence root")
+        return
+    try:
+        current = root_path
+        for part in PurePosixPath(relative_path).parts:
+            current = current / part
+            if current.is_symlink():
+                add_error(errors, field, "symlink evidence paths are not allowed")
+                return
+    except OSError as error:
+        add_error(errors, field, f"cannot inspect evidence path: {error}")
         return
     if not target.is_file():
         add_error(errors, field, "evidence file does not exist")
         return
-    if expected_size is not None and target.stat().st_size != expected_size:
-        add_error(errors, field, "size_bytes does not match file size")
-    if expected_sha is not None:
-        digest = hashlib.sha256()
-        with target.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        if digest.hexdigest() != expected_sha:
-            add_error(errors, field, "SHA-256 does not match file contents")
+    try:
+        actual_size = target.stat().st_size
+        if expected_size is not None and actual_size != expected_size:
+            add_error(errors, field, "size_bytes does not match file size")
+        if expected_sha is not None:
+            digest = hashlib.sha256()
+            with target.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != expected_sha:
+                add_error(errors, field, "SHA-256 does not match file contents")
+    except OSError as error:
+        add_error(errors, field, f"cannot read evidence file: {error}")
 
 
 def verify_evidence_files(data, root, errors):
     commands = data.get("commands")
     if isinstance(commands, list):
         for index, command in enumerate(commands):
-            if isinstance(command, dict) and is_nonempty_string(command.get("raw_log_path")):
+            if not isinstance(command, dict):
+                continue
+            stdout_sha = command.get("stdout_sha256") if isinstance(command.get("stdout_sha256"), str) else None
+            stdout_size = command.get("raw_log_size_bytes")
+            if stdout_size is None:
+                stdout_size = command.get("stdout_size_bytes")
+            if not is_integer(stdout_size):
+                stdout_size = None
+            if is_nonempty_string(command.get("raw_log_path")):
                 verify_file(
                     root,
                     command["raw_log_path"],
                     f"commands[{index}].raw_log_path",
                     errors,
+                    expected_sha=stdout_sha,
+                    expected_size=stdout_size,
+                )
+            stderr_path = command.get("stderr_log_path")
+            if stderr_path is None:
+                stderr_path = command.get("stderr_raw_log_path")
+            if is_nonempty_string(stderr_path):
+                stderr_sha = command.get("stderr_sha256") if isinstance(command.get("stderr_sha256"), str) else None
+                stderr_size = command.get("stderr_size_bytes")
+                if not is_integer(stderr_size):
+                    stderr_size = None
+                verify_file(
+                    root,
+                    stderr_path,
+                    f"commands[{index}].stderr_log_path",
+                    errors,
+                    expected_sha=stderr_sha,
+                    expected_size=stderr_size,
                 )
     artifacts = data.get("artifacts")
     if isinstance(artifacts, list):
@@ -1009,7 +1308,7 @@ def verify_evidence_files(data, root, errors):
                 continue
             paths = run.get("evidence_paths")
             hashes = run.get("evidence_hashes")
-            if isinstance(paths, list) and isinstance(hashes, list):
+            if isinstance(paths, list) and isinstance(hashes, list) and len(paths) == len(hashes):
                 for item_index, (path, expected_sha) in enumerate(zip(paths, hashes)):
                     verify_file(
                         root,
@@ -1018,6 +1317,24 @@ def verify_evidence_files(data, root, errors):
                         errors,
                         expected_sha=expected_sha if isinstance(expected_sha, str) else None,
                     )
+            elif isinstance(paths, list) and isinstance(hashes, list):
+                add_error(
+                    errors,
+                    f"device_runs[{index}].evidence_hashes",
+                    "must align one-to-one with evidence_paths",
+                )
+    tracing = data.get("tracing")
+    if isinstance(tracing, dict):
+        trace_path = tracing.get("aap_trace_path")
+        if is_nonempty_string(trace_path):
+            trace_sha = tracing.get("aap_trace_sha256")
+            verify_file(
+                root,
+                trace_path,
+                "tracing.aap_trace_path",
+                errors,
+                expected_sha=trace_sha if isinstance(trace_sha, str) else None,
+            )
 
 
 def validate_receipt(data, check_files=False, root=None):
@@ -1066,52 +1383,102 @@ def load_receipt(path):
     return json.loads(text, object_pairs_hook=unique_object, parse_constant=reject_constant)
 
 
+def check_json_depth(value, max_depth=MAX_JSON_DEPTH):
+    stack = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"JSON nesting exceeds the maximum depth of {max_depth}")
+        if isinstance(current, dict):
+            stack.extend((item, depth + 1) for item in current.values())
+        elif isinstance(current, list):
+            stack.extend((item, depth + 1) for item in current)
+
+
+class ArgumentError(Exception):
+    pass
+
+
+class JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ArgumentError(message)
+
+
+def emit_input_error(message, json_output):
+    if json_output:
+        print(json.dumps({"valid": False, "errors": [f"input: {message}"]}))
+    else:
+        print(f"ERROR: input: {message}", file=sys.stderr)
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    json_output = "--json" in raw_argv
+    parser = JsonArgumentParser(description=__doc__, add_help=False)
     parser.add_argument("receipt_pos", nargs="?", type=Path, metavar="RECEIPT")
-    parser.add_argument("--receipt", dest="receipt_opt", type=Path, metavar="FILE")
+    parser.add_argument("--receipt", action="append", dest="receipt_opts", type=Path, metavar="FILE")
     parser.add_argument("--json", action="store_true", dest="json_output")
     parser.add_argument("--check-files", action="store_true")
     parser.add_argument("--root", type=Path, help="base directory for --check-files")
+    parser.add_argument("-h", "--help", action="store_true", dest="show_help")
     try:
         args = parser.parse_args(argv)
-    except SystemExit as exc:
-        return int(exc.code) if isinstance(exc.code, int) else 2
-    if (args.receipt_pos is None) == (args.receipt_opt is None):
-        message = "provide exactly one receipt path (positional or --receipt)"
-        if args.json_output:
-            print(json.dumps({"valid": False, "errors": [f"input: {message}"]}))
-        else:
-            parser.print_usage(sys.stderr)
-            print(f"ERROR: input: {message}", file=sys.stderr)
+    except ArgumentError as error:
+        emit_input_error(str(error), json_output)
         return 2
-    path = args.receipt_opt if args.receipt_opt is not None else args.receipt_pos
+    except (SystemExit, ValueError, TypeError) as error:
+        emit_input_error(str(error), json_output)
+        return 2
+    if args.show_help:
+        if args.json_output:
+            print(json.dumps({"valid": False, "errors": ["input: help requested"]}))
+            return 2
+        parser.print_help()
+        return 0
+    receipt_options = args.receipt_opts or []
+    supplied_paths = ([args.receipt_pos] if args.receipt_pos is not None else []) + receipt_options
+    if len(supplied_paths) != 1:
+        message = "provide exactly one receipt path (positional or --receipt)"
+        emit_input_error(message, args.json_output)
+        return 2
+    path = supplied_paths[0]
     if args.check_files and args.root is not None and not args.root.is_dir():
         message = "evidence root does not exist or is not a directory"
-        if args.json_output:
-            print(json.dumps({"valid": False, "errors": [f"input: {message}"]}))
-        else:
-            print(f"ERROR: input: {message}", file=sys.stderr)
+        emit_input_error(message, args.json_output)
         return 2
     try:
         data = load_receipt(path)
-    except (OSError, UnicodeError, ValueError, RecursionError) as error:
+        check_json_depth(data)
+    except (OSError, UnicodeError, ValueError, TypeError, RecursionError) as error:
         message = f"cannot read receipt JSON: {error}"
-        if args.json_output:
-            print(json.dumps({"valid": False, "errors": [f"input: {message}"]}))
-        else:
-            print(f"ERROR: input: {message}", file=sys.stderr)
+        emit_input_error(message, args.json_output)
         return 2
-    root = args.root if args.root is not None else path.resolve().parent
-    errors = validate_receipt(data, check_files=args.check_files, root=root)
+    if isinstance(data, dict):
+        integrity = data.get("integrity")
+        if (
+            isinstance(integrity, dict)
+            and "provenance" in integrity
+            and not isinstance(integrity.get("provenance"), str)
+        ):
+            emit_input_error("integrity.provenance must be a string", args.json_output)
+            return 2
+    try:
+        root = args.root if args.root is not None else path.resolve().parent
+        errors = validate_receipt(data, check_files=args.check_files, root=root)
+    except (OSError, UnicodeError, ValueError, TypeError, RecursionError) as error:
+        message = f"cannot validate receipt: {error}"
+        emit_input_error(message, args.json_output)
+        return 2
     if args.json_output:
         print(json.dumps({"valid": not errors, "errors": errors}, ensure_ascii=False))
     elif errors:
         for error in errors:
             print(f"ERROR: {error}", file=sys.stderr)
     else:
-        requirement_id = data.get("requirement", {}).get("id", "unknown")
-        head_sha = data.get("candidate", {}).get("head_sha", "unknown")
+        requirement_data = data.get("requirement")
+        candidate_data = data.get("candidate")
+        requirement_id = requirement_data.get("id", "unknown") if isinstance(requirement_data, dict) else "unknown"
+        head_sha = candidate_data.get("head_sha", "unknown") if isinstance(candidate_data, dict) else "unknown"
         print(f"OK: KR3.1 receipt {requirement_id} accepted ({head_sha})")
     return 0 if not errors else 1
 

@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+import base64
 import hashlib
 from io import StringIO
 import json
@@ -117,7 +118,11 @@ def sample_receipt():
             "complete": True,
             "report_path": "reviews/P0-01.md",
             "report_sha256": "2" * 64,
-            "signature": "ed25519:" + "A" * 44 + ":sha256:" + "3" * 64,
+            "signature": "ed25519:"
+            + base64.b64encode(bytes(range(64))).decode("ascii")
+            + ":sha256:"
+            + hashlib.sha256(bytes(range(64))).hexdigest(),
+            "public_key": base64.b64encode(bytes(range(32))).decode("ascii"),
             "signed_at": "2026-12-19T12:05:00+08:00",
         },
         "conclusion": {
@@ -153,6 +158,8 @@ def create_evidence_files(directory, data):
     log_path = root / data["commands"][0]["raw_log_path"]
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text("OK: layout and local Markdown paths\n", encoding="utf-8")
+    data["commands"][0]["stdout_sha256"] = hashlib.sha256(log_path.read_bytes()).hexdigest()
+    data["commands"][0]["raw_log_size_bytes"] = log_path.stat().st_size
     artifact_path = root / data["artifacts"][0]["path"]
     artifact_path.parent.mkdir(parents=True, exist_ok=True)
     artifact_path.write_bytes(b"<testsuite tests=\"8\" failures=\"0\"/>\n")
@@ -453,6 +460,223 @@ class ReceiptCheckerTest(unittest.TestCase):
             escape["commands"][0]["raw_log_path"] = "../outside.log"
             escape_path = write_receipt(directory, escape)
             self.assertEqual(run_cli([str(escape_path), "--check-files"])[0], 1)
+
+    def test_zero_tests_empty_suites_and_suite_count_mismatch_are_rejected(self):
+        mutations = (
+            lambda data: data["tests"].update(total=0, passed=0, suites=[]),
+            lambda data: data["tests"].update(suites=[]),
+            lambda data: data["tests"]["suites"][0].update(cases=0),
+            lambda data: data["tests"]["suites"][0].update(cases=8, count=0),
+            lambda data: data["tests"]["suites"][0].update(cases=7),
+            lambda data: data["tests"]["suites"][0].update(result="failed"),
+        )
+        for mutate in mutations:
+            with self.subTest(mutate=mutate):
+                data = sample_receipt()
+                mutate(data)
+                errors = checker.validate_receipt(data)
+                self.assertTrue(
+                    any(
+                        "tests.total" in error
+                        or "tests.suites" in error
+                        or "tests.passed" in error
+                        for error in errors
+                    ),
+                    errors,
+                )
+
+    def test_model_provider_and_reviewer_bindings_are_enforced(self):
+        data = sample_receipt()
+        data["models"]["runtime"]["reported_provider"] = "other-provider"
+        errors = checker.validate_receipt(data)
+        self.assertTrue(any("reported_provider" in error for error in errors), errors)
+        data = sample_receipt()
+        data["models"]["configured"]["provider"] = ""
+        errors = checker.validate_receipt(data)
+        self.assertTrue(any("models.configured.provider" in error for error in errors), errors)
+        data = sample_receipt()
+        data["independent_review"]["reviewer"] = "other-reviewer"
+        errors = checker.validate_receipt(data)
+        self.assertTrue(any("independent_review.reviewer" in error for error in errors), errors)
+
+    def test_camel_case_sensitive_keys_and_shell_suppression_bypasses_are_rejected(self):
+        for key in ("accessToken", "passwordHash", "apiKey", "clientSecret"):
+            with self.subTest(key=key):
+                data = sample_receipt()
+                data["requirement"][key] = "secretvalue123456"
+                errors = checker.validate_receipt(data)
+                self.assertTrue(any("sensitive field" in error for error in errors), errors)
+        data = sample_receipt()
+        data["requirement"]["manualPass"] = True
+        errors = checker.validate_receipt(data)
+        self.assertTrue(any("manual or fabricated" in error for error in errors), errors)
+        for argv in (
+            ["bash", "-lc", "pytest || exit 0"],
+            ["sh", "-ec", "pytest || true"],
+            ["mvn", "-Dmaven.test.skip=true", "test"],
+            ["pytest", "@Test(enabled = false)"],
+            ["pytest", "pytest.mark.xfail"],
+        ):
+            with self.subTest(argv=argv):
+                data = sample_receipt()
+                data["commands"][0]["argv"] = argv
+                errors = checker.validate_receipt(data)
+                self.assertTrue(any("suppression" in error or "shell" in error for error in errors), errors)
+
+    def test_provenance_type_and_deep_json_return_json_input_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for provenance in ({"manual": "pass"}, ["manual-pass"]):
+                with self.subTest(provenance=provenance):
+                    data = sample_receipt()
+                    data["integrity"]["provenance"] = provenance
+                    path = write_receipt(directory, data)
+                    status, stdout, stderr = run_cli(["--json", str(path)])
+                    self.assertEqual(status, 2)
+                    self.assertEqual(stderr, "")
+                    payload = json.loads(stdout)
+                    self.assertFalse(payload["valid"])
+                    self.assertTrue(any("provenance" in error for error in payload["errors"]))
+            deep_path = Path(directory, "deep.json")
+            deep_path.write_text("[" * 1000 + "0" + "]" * 1000, encoding="utf-8")
+            status, stdout, stderr = run_cli(["--json", str(deep_path)])
+            self.assertEqual(status, 2)
+            self.assertEqual(stderr, "")
+            self.assertFalse(json.loads(stdout)["valid"])
+
+    def test_argparse_errors_emit_stable_json_and_exit_two(self):
+        status, stdout, stderr = run_cli(["--json", "--unknown-flag"])
+        self.assertEqual(status, 2)
+        self.assertEqual(stderr, "")
+        self.assertFalse(json.loads(stdout)["valid"])
+        status, stdout, stderr = run_cli(["--json", "--receipt", "a.json", "--receipt", "b.json"])
+        self.assertEqual(status, 2)
+        self.assertEqual(stderr, "")
+        self.assertFalse(json.loads(stdout)["valid"])
+        status, stdout, stderr = run_cli(["--json"])
+        self.assertEqual(status, 2)
+        self.assertEqual(stderr, "")
+        self.assertFalse(json.loads(stdout)["valid"])
+
+    def test_signature_public_key_and_fingerprint_format_are_hardened(self):
+        bad_values = (
+            "ed25519:AAAAAAAAAAAAAAAA:sha256:" + "0" * 64,
+            "ed25519:" + "A" * 44 + ":sha256:" + "3" * 64,
+            "ed25519:not-base64!!!:sha256:" + "3" * 64,
+        )
+        for value in bad_values:
+            with self.subTest(value=value):
+                data = sample_receipt()
+                data["independent_review"]["signature"] = value
+                errors = checker.validate_receipt(data)
+                self.assertTrue(any("signature" in error for error in errors), errors)
+        data = sample_receipt()
+        data["independent_review"]["public_key_fingerprint"] = "sha256:" + "1" * 64
+        errors = checker.validate_receipt(data)
+        self.assertTrue(any("fingerprint" in error for error in errors), errors)
+        data = sample_receipt()
+        data["independent_review"]["public_key"] = base64.b64encode(b"\x00" * 32).decode("ascii")
+        errors = checker.validate_receipt(data)
+        self.assertTrue(any("public_key" in error for error in errors), errors)
+
+    def test_evidence_file_hashes_sizes_paths_and_device_alignment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = sample_receipt()
+            create_evidence_files(directory, data)
+            path = write_receipt(directory, data)
+            self.assertEqual(run_cli([str(path), "--check-files", "--json"])[0], 0)
+            tampered = deepcopy(data)
+            tampered["commands"][0]["stdout_sha256"] = "0" * 64
+            tampered_path = write_receipt(directory, tampered)
+            status, stdout, stderr = run_cli([str(tampered_path), "--check-files", "--json"])
+            self.assertEqual(status, 1)
+            self.assertEqual(stderr, "")
+            self.assertTrue(any("SHA-256" in error for error in json.loads(stdout)["errors"]))
+            raw_log = Path(directory, data["commands"][0]["raw_log_path"])
+            raw_log.write_text("tampered log\n", encoding="utf-8")
+            status, stdout, stderr = run_cli([str(path), "--check-files", "--json"])
+            self.assertEqual(status, 1)
+            self.assertEqual(stderr, "")
+            self.assertTrue(any("SHA-256" in error for error in json.loads(stdout)["errors"]))
+            raw_log.write_text("OK: layout and local Markdown paths\n", encoding="utf-8")
+            size_bad = deepcopy(data)
+            size_bad["commands"][0]["raw_log_size_bytes"] = 1
+            size_bad_path = write_receipt(directory, size_bad)
+            status, stdout, _ = run_cli([str(size_bad_path), "--check-files", "--json"])
+            self.assertEqual(status, 1)
+            self.assertTrue(any("size_bytes" in error for error in json.loads(stdout)["errors"]))
+            stderr_log = Path(directory, "logs/check_docs.stderr.log")
+            stderr_log.write_text("stderr line\n", encoding="utf-8")
+            with_stderr = deepcopy(data)
+            with_stderr["commands"][0]["stderr_log_path"] = "logs/check_docs.stderr.log"
+            with_stderr["commands"][0]["stderr_sha256"] = hashlib.sha256(stderr_log.read_bytes()).hexdigest()
+            with_stderr["commands"][0]["stderr_size_bytes"] = stderr_log.stat().st_size
+            stderr_path = write_receipt(directory, with_stderr)
+            self.assertEqual(run_cli([str(stderr_path), "--check-files", "--json"])[0], 0)
+            stderr_bad = deepcopy(with_stderr)
+            stderr_bad["commands"][0]["stderr_sha256"] = "0" * 64
+            stderr_bad_path = write_receipt(directory, stderr_bad)
+            status, stdout, _ = run_cli([str(stderr_bad_path), "--check-files", "--json"])
+            self.assertEqual(status, 1)
+            self.assertTrue(any("SHA-256" in error for error in json.loads(stdout)["errors"]))
+            bad_root = Path(directory, "not-a-directory.txt")
+            bad_root.write_text("x", encoding="utf-8")
+            status, stdout, stderr = run_cli(
+                [str(path), "--check-files", "--json", "--root", str(bad_root)]
+            )
+            self.assertEqual(status, 2)
+            self.assertEqual(stderr, "")
+            self.assertFalse(json.loads(stdout)["valid"])
+            status, stdout, stderr = run_cli(["--json", "--root"])
+            self.assertEqual(status, 2)
+            self.assertEqual(stderr, "")
+            self.assertFalse(json.loads(stdout)["valid"])
+            for bad_path in ("logs/a:b.log", "logs/CON", "logs/NUL.txt", "logs/trailing."):
+                with self.subTest(bad_path=bad_path):
+                    bad = deepcopy(data)
+                    bad["commands"][0]["raw_log_path"] = bad_path
+                    bad_path_file = write_receipt(directory, bad)
+                    self.assertEqual(run_cli([str(bad_path_file), "--check-files", "--json"])[0], 1)
+            bad_artifact = deepcopy(data)
+            bad_artifact["artifacts"][0]["size_bytes"] += 1
+            bad_artifact_path = write_receipt(directory, bad_artifact)
+            self.assertEqual(run_cli([str(bad_artifact_path), "--check-files", "--json"])[0], 1)
+            bad_report = deepcopy(data)
+            bad_report["independent_review"]["report_sha256"] = "0" * 64
+            bad_report_path = write_receipt(directory, bad_report)
+            self.assertEqual(run_cli([str(bad_report_path), "--check-files", "--json"])[0], 1)
+            device_dir = Path(directory, "device")
+            device_dir.mkdir(parents=True, exist_ok=True)
+            device_log = device_dir / "logcat.txt"
+            device_log.write_text("device evidence\n", encoding="utf-8")
+            device = deepcopy(data)
+            device["device_runs"] = [
+                {
+                    "device_alias": "headset-a",
+                    "model": "PICO B3110",
+                    "pico_os": "6",
+                    "android_api": 36,
+                    "abi": "arm64-v8a",
+                    "build_fingerprint": "pico/swan/swan:16/API36",
+                    "app_version_code": "1",
+                    "install_result": "passed",
+                    "launch_result": "passed",
+                    "test_case": "connect-first-frame",
+                    "result": "passed",
+                    "evidence_paths": ["device/logcat.txt"],
+                    "evidence_hashes": [hashlib.sha256(device_log.read_bytes()).hexdigest()],
+                }
+            ]
+            device_path = write_receipt(directory, device)
+            self.assertEqual(run_cli([str(device_path), "--check-files", "--json"])[0], 0)
+            device_tampered = deepcopy(device)
+            device_log.write_text("tampered\n", encoding="utf-8")
+            status, stdout, _ = run_cli([str(device_path), "--check-files", "--json"])
+            self.assertEqual(status, 1)
+            self.assertTrue(any("SHA-256" in error for error in json.loads(stdout)["errors"]))
+            device["device_runs"][0]["evidence_hashes"] = []
+            device["device_runs"][0]["evidence_paths"] = ["device/logcat.txt"]
+            errors = checker.validate_receipt(device)
+            self.assertTrue(any("evidence_hashes" in error for error in errors), errors)
 
 
 if __name__ == "__main__":

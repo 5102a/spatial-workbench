@@ -95,8 +95,8 @@ class SpatialAcpRegistry(
                             policyEngine.riskRange(cmd.spec.name),
                         )
                     }
-                    put("approvalPolicy", policyEngine.approvalPolicyLabel(ctx, cmd.spec.name))
-                    put("requiresApprovalForCaller", policyEngine.requiresApprovalFor(ctx, cmd.spec.name))
+                    put("approvalPolicy", policyEngine.approvalPolicyLabel(probe))
+                    put("requiresApprovalForCaller", policyEngine.requiresApprovalFor(probe))
                     put("description", cmd.spec.description)
                     put("parameters", cmd.spec.parametersSchema)
                 }

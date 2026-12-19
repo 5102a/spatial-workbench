@@ -4,6 +4,7 @@ import com.spatialworkbench.acp.security.ApprovalBroker
 import com.spatialworkbench.acp.security.ApprovalCreateResult
 import com.spatialworkbench.acp.security.ApprovalTransitionResult
 import com.spatialworkbench.acp.security.AuditLogSink
+import com.spatialworkbench.acp.security.AuditRotationNotice
 import com.spatialworkbench.acp.security.CanonicalJsonHasher
 import com.spatialworkbench.acp.security.FileAuditSink
 import com.spatialworkbench.acp.security.InMemoryAuditSink
@@ -214,7 +215,7 @@ class HitlSecurityGateTest {
                 )
             },
             visibleToolsProvider = { ctx -> registry.asVisiblePiAgentTools(ctx) },
-            onTaskCanceled = { tid -> broker.cancelForTask(tid) },
+            onTaskCanceled = { tid -> broker.cancelForTaskWithAudit(tid).getOrThrow() },
         )
         val memSink = sink as? InMemoryAuditSink ?: InMemoryAuditSink()
         return Harness(host, memSink, logger, broker, registry, runtime, clockMs)
@@ -566,7 +567,7 @@ class HitlSecurityGateTest {
         val localCancel = ExecutionContext.localAgent(taskId = "task_cancel_race")
         val pCancel = h.registry.execute(localCancel, "workspace.delete_file", args)
         assertTrue(approveByPhysicalUi(h.broker, pCancel.approvalId!!) is ApprovalTransitionResult.Updated)
-        assertEquals(1, h.broker.cancelForTask("task_cancel_race"))
+        assertEquals(1, h.broker.cancelForTaskWithAudit("task_cancel_race").getOrThrow())
         val afterCancel = h.registry.execute(localCancel.copy(presentedGrantId = pCancel.approvalId), "workspace.delete_file", args)
         assertFalse(afterCancel.ok)
         assertEquals("APPROVAL_CANCELED", afterCancel.error)
@@ -1405,6 +1406,107 @@ class HitlSecurityGateTest {
             assertEquals(policy.requiresApprovalFor(local, tool), entry.bool("requiresApprovalForCaller"))
         }
         assertEquals("static", entries["workspace.get_state"]!!.str("riskSemantics"))
+
+        // M7 regression: every registered command must be probed with baseline args that the
+        // evaluator accepts, and the catalog label must match a fresh evaluation.
+        val allTools = policy.allPolicies().keys
+        assertEquals(31, allTools.size)
+        assertEquals(allTools.size, entries.size)
+        for (tool in allTools) {
+            val entry = entries[tool]!!
+            val probe = policy.evaluate(local, tool, SpatialPolicyEngine.catalogBaselineArgs(tool), consumeBudget = false)
+            val expectedLabel = when (probe) {
+                is com.spatialworkbench.acp.security.PolicyDecision.Allow -> "auto"
+                is com.spatialworkbench.acp.security.PolicyDecision.RequireApproval -> "hitl"
+                is com.spatialworkbench.acp.security.PolicyDecision.Deny -> "deny"
+            }
+            assertEquals("approvalPolicy mismatch for $tool", expectedLabel, entry.str("approvalPolicy"))
+            assertEquals(
+                "requiresApprovalForCaller mismatch for $tool",
+                probe is com.spatialworkbench.acp.security.PolicyDecision.RequireApproval,
+                entry.bool("requiresApprovalForCaller"),
+            )
+            assertNotEquals("catalog must not report '$tool' as deny for a local caller", "deny", entry.str("approvalPolicy"))
+        }
+
+        // M2 + M7 interaction: blank-path denial must not leak into catalog metadata.
+        assertEquals("auto", entries["workspace.read_file"]!!.str("approvalPolicy"))
+        assertEquals(false, entries["workspace.read_file"]!!.bool("requiresApprovalForCaller"))
+        assertEquals("hitl", entries["workspace.delete_file"]!!.str("approvalPolicy"))
+        assertEquals(true, entries["workspace.delete_file"]!!.bool("requiresApprovalForCaller"))
+        assertEquals("hitl", entries["workspace.write_file"]!!.str("approvalPolicy"))
+    }
+
+    @Test
+    fun h4RotationAnchorRetryDoesNotDoubleCountDroppedShards() {
+        val delegate = InMemoryAuditSink()
+        val failNextAnchorWrite = AtomicBoolean(true)
+        val anchors = ArrayList<TailAnchor>()
+        val sink = object : AuditLogSink {
+            var pending: AuditRotationNotice? = null
+
+            override fun append(line: String, forceFlush: Boolean) {
+                delegate.append(line, forceFlush)
+                if (pending == null) {
+                    pending = AuditRotationNotice(
+                        rotatedFile = "audit-0001.jsonl",
+                        activeFile = "audit.jsonl",
+                        boundarySeq = 1L,
+                        boundaryHash = "a".repeat(64),
+                        droppedShardCount = 1,
+                        rotatedShardRetained = false,
+                        eventRecorded = false,
+                    )
+                }
+            }
+
+            override fun readLines(): List<String> = delegate.readLines()
+            override fun readTailAnchor(): TailAnchor? = delegate.readTailAnchor()
+            override fun hasPersistedMetadata(): Boolean = true
+
+            override fun writeTailAnchor(anchor: TailAnchor) {
+                if (failNextAnchorWrite.get()) {
+                    failNextAnchorWrite.set(false)
+                    throw IOException("Temporary anchor write failure")
+                }
+                anchors.add(anchor)
+                delegate.writeTailAnchor(anchor)
+            }
+
+            override fun peekRotationNotice(): AuditRotationNotice? = pending
+
+            override fun ackRotationNotice(notice: AuditRotationNotice) {
+                pending = null
+            }
+
+            override fun markRotationEventRecorded(notice: AuditRotationNotice) {
+                val current = pending ?: return
+                if (current.rotatedFile == notice.rotatedFile && current.boundarySeq == notice.boundarySeq) {
+                    pending = current.copy(eventRecorded = true)
+                }
+            }
+        }
+
+        val logger = TamperEvidentAuditLogger(sink = sink)
+        val result = logger.record(
+            com.spatialworkbench.acp.security.AuditEventInput(
+                traceId = "tr_rot", taskId = "task_rot", contextId = "ctx_rot",
+                callerKind = CallerKind.LOCAL_AGENT, callerPeerId = "local", callerAgentId = "xinglan",
+                tainted = false, toolName = "workspace.write_file",
+                effect = AcpEffectClass.UI_WRITE, risk = RiskTier.T2_EXTERNAL_OR_PERSIST,
+                decision = "POLICY_ALLOW", reasonCode = "TEST_ROTATION",
+                canonicalArgsSha256 = CanonicalJsonHasher.sha256Hex("{}"), argsPreviewRedacted = "{}",
+                outcome = "ALLOWED",
+            ),
+            failClosed = true,
+        )
+
+        // The first anchor write fails, so the caller observes failure and the catch block retries.
+        assertTrue("Anchor write failure must surface to the caller", result.isFailure)
+        assertEquals(1, anchors.size)
+        assertEquals(1, anchors[0].droppedShardCount)
+        assertEquals(1, logger.expectedTailAnchor().droppedShardCount)
+        assertTrue(delegate.readLines().any { it.contains("AUDIT_ROTATED") })
     }
 
     @Test

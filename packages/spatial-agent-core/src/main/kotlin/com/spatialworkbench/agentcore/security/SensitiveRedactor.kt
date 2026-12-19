@@ -37,6 +37,13 @@ object SensitiveRedactor {
         "auth_token",
         "private_key",
         "privatekey",
+        "x-api-key",
+        "xapikey",
+        "client_secret",
+        "aws_secret_access_key",
+        "aws_secret_key",
+        "passphrase",
+        "secret_key",
         "relaytoken",
         "relay_token",
         "nonce",
@@ -80,7 +87,41 @@ object SensitiveRedactor {
         "approversessionproof",
         "ui_session_token",
         "uisessiontoken",
+        "private_key",
+        "privatekey",
+        "x-api-key",
+        "xapikey",
+        "client_secret",
+        "aws_secret_access_key",
+        "aws_secret_key",
+        "passphrase",
+        "secret_key",
     ).map { canonicalKey(it) }.toSet()
+
+    /**
+     * Canonical key suffixes that mark a compound key as secret-bearing (`client_secret`,
+     * `x-api-key`, `db_password`, ...). Exact matching alone would let such keys through.
+     */
+    private val SENSITIVE_KEY_SUFFIXES: Set<String> = setOf(
+        "apikey",
+        "secret",
+        "password",
+        "passwd",
+        "privatekey",
+        "passphrase",
+        "accesstoken",
+        "refreshtoken",
+        "authtoken",
+        "sessiontoken",
+    )
+
+    private fun isSensitiveKey(canonical: String): Boolean =
+        canonical.isNotEmpty() &&
+            (canonical in SENSITIVE_KEYS || SENSITIVE_KEY_SUFFIXES.any { canonical.endsWith(it) })
+
+    private fun isSensitiveQueryKey(canonical: String): Boolean =
+        canonical.isNotEmpty() &&
+            (canonical in URL_SENSITIVE_QUERY_KEYS || SENSITIVE_KEY_SUFFIXES.any { canonical.endsWith(it) })
 
     private val PEM_PRIVATE_KEY = Regex(
         "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
@@ -91,11 +132,11 @@ object SensitiveRedactor {
     private val BEARER_TOKEN = Regex("(?i)Bearer\\s+[A-Za-z0-9._~+/=-]{8,}")
     private val JWT_TOKEN = Regex("eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}")
     private val URL_QUERY_SECRET = Regex(
-        "([?&#])(token|access_token|refresh_token|auth_token|authorization|auth|key|api_key|api-key|apikey|sig|signature|secret|password|passwd|session|sessionid|session_id|cookie|nonce|binding_mac|bindingmac|approver_session_proof|approversessionproof|ui_session_token|uisessiontoken|relay_token|relaytoken)=([^&#\\s]*)",
+        "([?&#])(token|access_token|refresh_token|auth_token|authorization|auth|key|api_key|api-key|apikey|sig|signature|secret|password|passwd|session|sessionid|session_id|cookie|nonce|binding_mac|bindingmac|approver_session_proof|approversessionproof|ui_session_token|uisessiontoken|relay_token|relaytoken|private_key|privatekey|passphrase|client_secret|aws_secret_access_key|aws_secret_key|secret_key|x-api-key|xapikey)=([^&#\\s]*)",
         RegexOption.IGNORE_CASE,
     )
     private val INLINE_SECRET_ASSIGN = Regex(
-        "(?i)\\b(password|passwd|secret|api_key|api-key|apikey|access_token|refresh_token|auth_token|authorization|auth|token|relay_token|relaytoken|bearer|cookie|nonce|session_id|sessionid|binding_mac|bindingmac|approver_session_proof|approversessionproof|ui_session_token|uisessiontoken)\\b\\s*([:=])\\s*[\"']?([^\\s\"',;&#}]+)[\"']?",
+        "(?i)\\b(password|passwd|secret|api_key|api-key|apikey|access_token|refresh_token|auth_token|authorization|auth|token|relay_token|relaytoken|bearer|cookie|nonce|session_id|sessionid|binding_mac|bindingmac|approver_session_proof|approversessionproof|ui_session_token|uisessiontoken|private_key|privatekey|passphrase|client_secret|aws_secret_access_key|aws_secret_key|secret_key|x-api-key|xapikey)\\b\\s*([:=])\\s*[\"']?([^\\s\"',;&#}]+)[\"']?",
     )
     private val ABSOLUTE_URL = Regex("https?://[^\\s\"'<>]+", RegexOption.IGNORE_CASE)
 
@@ -137,7 +178,7 @@ object SensitiveRedactor {
             val decodedKey = runCatching { URLDecoder.decode(rawKey, StandardCharsets.UTF_8.name()) }
                 .getOrDefault(rawKey)
             val normalizedKey = canonicalKey(decodedKey)
-            if (normalizedKey in URL_SENSITIVE_QUERY_KEYS) {
+            if (isSensitiveQueryKey(normalizedKey)) {
                 "$rawKey=[REDACTED]"
             } else {
                 pair
@@ -212,7 +253,7 @@ object SensitiveRedactor {
         for ((key, value) in obj.fields) {
             val safeKey = stripControlChars(key)
             val keyLower = normalizeKey(key)
-            if (keyLower in SENSITIVE_KEYS) {
+            if (isSensitiveKey(keyLower)) {
                 out[safeKey] = JsonString("[REDACTED]")
                 continue
             }
@@ -248,7 +289,7 @@ object SensitiveRedactor {
         val summary = LinkedHashMap<String, JsonValue>()
         for ((k, v) in args.fields) {
             val safeKey = stripControlChars(k)
-            if (normalizeKey(k) in SENSITIVE_KEYS) {
+            if (isSensitiveKey(normalizeKey(k))) {
                 summary[safeKey] = JsonString("[REDACTED]")
             } else {
                 val descriptor = when (v) {
@@ -330,14 +371,14 @@ object SensitiveRedactor {
             val key = runCatching { URLDecoder.decode(m.groupValues[2], StandardCharsets.UTF_8.name()) }
                 .getOrDefault(m.groupValues[2])
             val normalizedKey = canonicalKey(key)
-            if (normalizedKey in URL_SENSITIVE_QUERY_KEYS) {
+            if (isSensitiveQueryKey(normalizedKey)) {
                 "${m.groupValues[1]}${m.groupValues[2]}=[REDACTED]"
             } else {
                 m.value
             }
         }
         return Regex(
-            "(?i)(\"(?:[^\"]*(?:token|secret|password|passwd|cookie|nonce|auth|bearer|api[_-]?key|session[_-]?id|binding[_-]?mac|approver[_-]?session[_-]?proof)[^\"]*)\"\\s*:\\s*)\"[^\"]*\"",
+            "(?i)(\"(?:[^\"]*(?:token|secret|password|passwd|passphrase|cookie|nonce|auth|bearer|api[_-]?key|private[_-]?key|session[_-]?id|binding[_-]?mac|approver[_-]?session[_-]?proof)[^\"]*)\"\\s*:\\s*)\"[^\"]*\"",
         ).replace(direct) { m -> "${m.groupValues[1]}\"[REDACTED]\"" }
     }
 

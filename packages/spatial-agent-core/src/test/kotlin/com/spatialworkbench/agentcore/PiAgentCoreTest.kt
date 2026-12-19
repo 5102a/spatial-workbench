@@ -736,6 +736,39 @@ class PiAgentCoreTest {
     }
 
     @Test
+    fun m11SensitiveRedactorCoversPrivateKeyAndCompoundSecretKeys() {
+        val redacted = SensitiveRedactor.redactJsonString(
+            """{"private_key":"pkValue1","privatekey":"pkValue2","x-api-key":"xkValue1","client_secret":"csValue1","aws_secret_access_key":"akValue1","passphrase":"ppValue1","label":"safeLabel"}""",
+        )
+        val parsed = MiniJson.parseObject(redacted)
+        assertEquals("[REDACTED]", parsed.str("private_key"))
+        assertEquals("[REDACTED]", parsed.str("privatekey"))
+        assertEquals("[REDACTED]", parsed.str("x-api-key"))
+        assertEquals("[REDACTED]", parsed.str("client_secret"))
+        assertEquals("[REDACTED]", parsed.str("aws_secret_access_key"))
+        assertEquals("[REDACTED]", parsed.str("passphrase"))
+        assertEquals("safeLabel", parsed.str("label"))
+        for (secret in listOf("pkValue1", "pkValue2", "xkValue1", "csValue1", "akValue1", "ppValue1")) {
+            assertFalse("Leaked $secret in $redacted", redacted.contains(secret))
+        }
+
+        val url = SensitiveRedactor.redactUrl(
+            "https://example.com/cb?private_key=pkValue3&client_secret=csValue2&passphrase=ppValue2&x-api-key=xkValue2&v=1",
+        )
+        for (secret in listOf("pkValue3", "csValue2", "ppValue2", "xkValue2")) {
+            assertFalse("Leaked $secret in $url", url.contains(secret))
+        }
+        assertTrue(url.contains("v=1"))
+
+        val inline = SensitiveRedactor.redactText(
+            "note private_key=pkValue4 client_secret=csValue3 passphrase=ppValue3 x-api-key=xkValue3",
+        )
+        for (secret in listOf("pkValue4", "csValue3", "ppValue3", "xkValue3")) {
+            assertFalse("Leaked $secret in $inline", inline.contains(secret))
+        }
+    }
+
+    @Test
     fun m5SanitizeApprovalWireDataRecursesIntoArraysAndNormalizesKeys() {
         val runtime = PiAgentRuntime(
             initialConfig = PiAgentConfig(llmConfig = LlmEndpointConfig(apiKey = "")),

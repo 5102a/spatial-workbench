@@ -1647,6 +1647,9 @@ class TamperEvidentAuditLogger(
         var appended = false
         var durableTailSeq = seq
         var durableTailHash = entryHash
+        // Rotation whose dropped shards are already folded into [droppedShardCount]; the catch
+        // block must not add the same notice a second time when it retries the anchor write.
+        var appliedRotation: AuditRotationNotice? = null
         return@synchronized try {
             sink.append(line, forceFlush = forceFlush)
             appended = true
@@ -1655,6 +1658,7 @@ class TamperEvidentAuditLogger(
             var tailHash = durableTailHash
             val rotation = sink.peekRotationNotice()
             if (rotation != null) {
+                appliedRotation = rotation
                 val rotatedEvent = buildAuditEvent(
                     AuditEventInput(
                         traceId = input.traceId,
@@ -1724,12 +1728,21 @@ class TamperEvidentAuditLogger(
                     runCatching { (sink as? FileAuditSink)?.recordClosedShardAnchors(rotationStillPending.rotatedFile) }
                 }
                 if (rotationStillPending.eventRecorded) {
+                    val applied = appliedRotation
+                    val alreadyCounted = applied != null &&
+                        applied.rotatedFile == rotationStillPending.rotatedFile &&
+                        applied.boundarySeq == rotationStillPending.boundarySeq
+                    val retryDropped = if (alreadyCounted) {
+                        droppedShardCount
+                    } else {
+                        droppedShardCount + rotationStillPending.droppedShardCount
+                    }
                     runCatching { sink.writeTailAnchor(
                         TailAnchor(
                             lastSeq = effectiveTailSeq,
                             lastEntryHash = effectiveTailHash,
                             shardCount = 0,
-                            droppedShardCount = droppedShardCount + rotationStillPending.droppedShardCount,
+                            droppedShardCount = retryDropped,
                         ),
                     ) }
                 }

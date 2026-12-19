@@ -257,17 +257,21 @@ class SpatialPolicyEngine(
 
     fun isDynamicRisk(canonicalTool: String): Boolean = canonicalTool in DYNAMIC_RISK_TOOLS
 
-    fun approvalPolicyLabel(ctx: ExecutionContext, canonicalTool: String): String {
-        val probe = evaluate(ctx, canonicalTool, catalogBaselineArgs(canonicalTool), consumeBudget = false)
-        return when (probe) {
-            is PolicyDecision.Allow -> "auto"
-            is PolicyDecision.RequireApproval -> "hitl"
-            is PolicyDecision.Deny -> "deny"
-        }
+    fun approvalPolicyLabel(ctx: ExecutionContext, canonicalTool: String): String =
+        approvalPolicyLabel(catalogRisk(ctx, canonicalTool))
+
+    /** Label for an already-computed probe so catalog builders evaluate each command only once. */
+    fun approvalPolicyLabel(probe: PolicyDecision): String = when (probe) {
+        is PolicyDecision.Allow -> "auto"
+        is PolicyDecision.RequireApproval -> "hitl"
+        is PolicyDecision.Deny -> "deny"
     }
 
     fun requiresApprovalFor(ctx: ExecutionContext, canonicalTool: String): Boolean =
-        evaluate(ctx, canonicalTool, catalogBaselineArgs(canonicalTool), consumeBudget = false) is PolicyDecision.RequireApproval
+        requiresApprovalFor(catalogRisk(ctx, canonicalTool))
+
+    /** Approval requirement for an already-computed probe (see [approvalPolicyLabel]). */
+    fun requiresApprovalFor(probe: PolicyDecision): Boolean = probe is PolicyDecision.RequireApproval
 
     fun resetTaskBudget(taskId: String) {
         taskCallCounters.remove(taskId)
@@ -564,6 +568,10 @@ class SpatialPolicyEngine(
             "input.configure" -> JsonObject(
                 mapOf("openSystemDialog" to com.spatialworkbench.agentcore.json.JsonBool(false)),
             )
+            // File operations are hard-denied on a blank path (M2), so the catalog probe must
+            // supply a legal relative path or every file command is mislabeled as "deny".
+            "workspace.read_file",
+            "workspace.delete_file",
             "workspace.write_file" -> JsonObject(
                 mapOf("path" to com.spatialworkbench.agentcore.json.JsonString("notes/probe.md")),
             )

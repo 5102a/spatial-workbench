@@ -19,7 +19,22 @@ data class AetherTargetInput(
  * and PICO OS 6 stream windows share deterministic validation and shorthand parsing.
  */
 object AetherTargetValidator {
-    val QUALITY_PRESETS = listOf("smooth", "balanced", "sharp")
+    val QUALITY_PRESETS = listOf("smooth", "sharp", "bandwidth_saver")
+
+    /**
+     * Maps legacy/alias quality names to AetherDesk 0.8.4's supported presets.
+     * `coding_sharp` was used by older Spatial Workbench builds and is kept compatible at
+     * every ingress instead of being forwarded verbatim to the SDK.
+     */
+    fun normalizeQualityPreset(raw: String?): String {
+        val normalized = raw.orEmpty().trim().lowercase().replace('-', '_').replace(' ', '_')
+        return when (normalized) {
+            "sharp", "coding_sharp", "coding", "high", "quality", "clear" -> "sharp"
+            "bandwidth_saver", "bandwidth_saver_mode", "saver", "low_bandwidth", "low" -> "bandwidth_saver"
+            "smooth", "balanced", "balance", "medium", "auto" -> "smooth"
+            else -> "smooth"
+        }
+    }
 
     /**
      * Supports either explicit `(hostId, directAddr)` or compact `hostId@ip:port` shorthand.
@@ -51,14 +66,14 @@ object AetherTargetValidator {
         if (resolvedHost.isEmpty() || resolvedHost.any { it.isWhitespace() }) return null
         if (resolvedAddr.any { it.isWhitespace() }) return null
 
-        val safePreset = qualityPreset.trim().lowercase().takeIf { it in QUALITY_PRESETS } ?: "smooth"
+        val safePreset = normalizeQualityPreset(qualityPreset)
         return AetherTargetInput(
             hostId = resolvedHost,
             directAddr = resolvedAddr,
             relayUrl = rawRelayUrl.trim(),
             relayToken = rawRelayToken.trim(),
             qualityPreset = safePreset,
-            targetFps = targetFps.coerceIn(15, 120),
+            targetFps = targetFps.coerceIn(15, 60),
         )
     }
 

@@ -127,19 +127,19 @@ jobs:
       - name: Preflight mavenLocal Aether SDK dependency
         run: |
           set -euo pipefail
-          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.6.1"
+          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.8.4"
           if [[ ! -d "$sdk_dir" ]]; then
-            echo "::error::com.aetherdesk:aether-client-sdk:0.6.1 is not available in mavenLocal ($sdk_dir)."
+            echo "::error::com.aetherdesk:aether-client-sdk:0.8.4 is not available in mavenLocal ($sdk_dir)."
             echo "Hosted GitHub runners cannot resolve a developer machine's mavenLocal()."
             echo "AD must publish this fixed coordinate to a controlled Maven repository or provide a pinned artifact source with SHA-256 verification and repository configuration."
             exit 1
           fi
           if ! compgen -G "$sdk_dir/*.pom" > /dev/null; then
-            echo "::error::Missing POM for com.aetherdesk:aether-client-sdk:0.6.1 in $sdk_dir."
+            echo "::error::Missing POM for com.aetherdesk:aether-client-sdk:0.8.4 in $sdk_dir."
             exit 1
           fi
           if ! compgen -G "$sdk_dir/*.aar" > /dev/null && ! compgen -G "$sdk_dir/*.jar" > /dev/null; then
-            echo "::error::Missing AAR or JAR for com.aetherdesk:aether-client-sdk:0.6.1 in $sdk_dir."
+            echo "::error::Missing AAR or JAR for com.aetherdesk:aether-client-sdk:0.8.4 in $sdk_dir."
             exit 1
           fi
           echo "Found pinned Aether SDK artifacts in $sdk_dir."

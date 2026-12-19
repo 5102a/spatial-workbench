@@ -406,9 +406,9 @@ jobs:
       - name: Preflight mavenLocal Aether SDK dependency
         run: |
           set -euo pipefail
-          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.6.1"
+          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.8.4"
           if [[ ! -d "$sdk_dir" ]]; then
-            echo "::error::com.aetherdesk:aether-client-sdk:0.6.1 is not available in mavenLocal."
+            echo "::error::com.aetherdesk:aether-client-sdk:0.8.4 is not available in mavenLocal."
             exit 1
           fi
       - name: Run Gradle unit tests, lint and assembleDebug
@@ -909,9 +909,9 @@ class SpatialAgentCoordinator {}
                 "      - name: Preflight mavenLocal Aether SDK dependency\n"
                 "        run: |\n"
                 "          set -euo pipefail\n"
-                '          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.6.1"\n'
+                '          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.8.4"\n'
                 '          if [[ ! -d "$sdk_dir" ]]; then\n'
-                '            echo "::error::com.aetherdesk:aether-client-sdk:0.6.1 is not available in mavenLocal."\n'
+                '            echo "::error::com.aetherdesk:aether-client-sdk:0.8.4 is not available in mavenLocal."\n'
                 "            exit 1\n"
                 "          fi\n",
                 "",
@@ -938,9 +938,9 @@ class SpatialAgentCoordinator {}
         )
         preflight_body = (
             "          set -euo pipefail\n"
-            '          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.6.1"\n'
+            '          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.8.4"\n'
             '          if [[ ! -d "$sdk_dir" ]]; then\n'
-            '            echo "::error::com.aetherdesk:aether-client-sdk:0.6.1 is not available in mavenLocal."\n'
+            '            echo "::error::com.aetherdesk:aether-client-sdk:0.8.4 is not available in mavenLocal."\n'
             "            exit 1\n"
             "          fi\n"
         )
@@ -1034,7 +1034,7 @@ class SpatialAgentCoordinator {}
                 workflow_source().replace(
                     preflight_body,
                     "          if false; then exit 1; fi "
-                    "# .m2/repository/com/aetherdesk/aether-client-sdk/0.6.1\n",
+                    "# .m2/repository/com/aetherdesk/aether-client-sdk/0.8.4\n",
                     1,
                 ),
                 "dead shell branch is forbidden",
@@ -1300,9 +1300,9 @@ class SpatialAgentCoordinator {}
     def test_preflight_without_dependency_test_is_rejected(self):
         preflight_body = (
             "          set -euo pipefail\n"
-            '          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.6.1"\n'
+            '          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.8.4"\n'
             '          if [[ ! -d "$sdk_dir" ]]; then\n'
-            '            echo "::error::com.aetherdesk:aether-client-sdk:0.6.1 is not available in mavenLocal."\n'
+            '            echo "::error::com.aetherdesk:aether-client-sdk:0.8.4 is not available in mavenLocal."\n'
             "            exit 1\n"
             "          fi\n"
         )
@@ -1310,7 +1310,7 @@ class SpatialAgentCoordinator {}
             (
                 "never_triggering",
                 "          set -euo pipefail\n"
-                '          echo "looking at .m2/repository/com/aetherdesk/aether-client-sdk/0.6.1"\n'
+                '          echo "looking at .m2/repository/com/aetherdesk/aether-client-sdk/0.8.4"\n'
                 '          if [ "${RUNNER_OS:-Linux}" = "Windows" ]; then\n'
                 "            exit 1\n"
                 "          fi\n",
@@ -1318,13 +1318,13 @@ class SpatialAgentCoordinator {}
             (
                 "unconditional_exit",
                 "          set -euo pipefail\n"
-                '          echo "checking .m2/repository/com/aetherdesk/aether-client-sdk/0.6.1"\n'
+                '          echo "checking .m2/repository/com/aetherdesk/aether-client-sdk/0.8.4"\n'
                 "          exit 1\n",
             ),
             (
                 "success_branch_exit",
                 "          set -euo pipefail\n"
-                '          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.6.1"\n'
+                '          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.8.4"\n'
                 '          if [[ -d "$sdk_dir" ]]; then\n'
                 "            exit 1\n"
                 "          fi\n",

@@ -23,7 +23,7 @@ AGENT_HUB = (
 
 AETHER_SDK_GROUP = "com.aetherdesk"
 AETHER_SDK_ARTIFACT = "aether-client-sdk"
-AETHER_SDK_VERSION = "0.6.1"
+AETHER_SDK_VERSION = "0.8.4"
 ACP_PROTOCOL = "spatial-acp/1.0"
 ACP_COMMAND_COUNT = 31
 A2A_BASELINE = "0.3.0"
@@ -717,7 +717,7 @@ DEAD_SHELL_BRANCH_PATTERN = re.compile(
     r"(?:false\b|\[\[\s*false\s*\]\]|\[\s*false\s*\]|\$\{\{\s*false\s*\}\})"
 )
 UNCONDITIONAL_EXIT_PATTERN = re.compile(r"^exit\s+0\s*$")
-MAVEN_LOCAL_SDK_PATH = ".m2/repository/com/aetherdesk/aether-client-sdk/0.6.1"
+MAVEN_LOCAL_SDK_PATH = ".m2/repository/com/aetherdesk/aether-client-sdk/0.8.4"
 REQUIRED_ARTIFACTS = (
     "app-debug.apk",
     "testDebugUnitTest/index.html",

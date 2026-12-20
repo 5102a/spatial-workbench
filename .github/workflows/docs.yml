@@ -22,6 +22,10 @@ jobs:
         run: python3 -B tools/test_check_docs.py
       - name: Test the CI workflow gate offline
         run: python3 -B tools/test_check_ci_workflows.py
+      - name: Check design token parity and hardcoded colors
+        run: python3 -I -B tools/check_design_tokens.py --json
+      - name: Test design token gate offline
+        run: python3 -B tools/test_check_design_tokens.py
 
       - name: Test PR reviewer offline
         run: |

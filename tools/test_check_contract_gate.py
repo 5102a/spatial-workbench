@@ -912,7 +912,7 @@ class ContractGateTest(unittest.TestCase):
         report = build_report(REPO)
         raw_out = json.dumps(report.as_dict())
         raw_rc = 0 if report.ok else 1
-        self.assertEqual(raw_rc, 1)
+        self.assertEqual(raw_rc, 0)
 
         ci_res = gate.evaluate_gate(
             raw_out,
@@ -921,13 +921,18 @@ class ContractGateTest(unittest.TestCase):
             gate_mode="ci-allow-documented-blockers",
             _today_utc_for_test=date(2026, 12, 20),
         )
-        self.assertEqual(ci_res["gate_verdict"], "EXTERNAL_BLOCKED_NON_BLOCKING")
-        self.assertFalse(ci_res["raw_contract_ok"])
-        self.assertEqual(ci_res["raw_exit_code"], 1)
-        self.assertEqual(ci_res["semantic_exit_code"], gate.EXIT_EXTERNAL_BLOCKED)
+        self.assertEqual(ci_res["gate_verdict"], "PASSED")
+        self.assertTrue(ci_res["raw_contract_ok"])
+        self.assertEqual(ci_res["raw_exit_code"], 0)
+        self.assertEqual(ci_res["semantic_exit_code"], gate.EXIT_PASSED)
         self.assertEqual(ci_res["ci_exit_code"], 0)
+        self.assertEqual(ci_res["active_external_blockers"], [])
+        self.assertEqual(ci_res["stale_allowlist"], [])
+
+        allowlist_doc = json.loads(REPO_ALLOWLIST.read_text(encoding="utf-8"))
+        self.assertEqual(allowlist_doc["contractBlockers"], [])
         self.assertEqual(
-            {b["id"] for b in ci_res["active_external_blockers"]},
+            set(allowlist_doc["retiredBlockerHistory"].keys()),
             set(M1_EXPECTED),
         )
 
@@ -938,7 +943,8 @@ class ContractGateTest(unittest.TestCase):
             gate_mode="strict",
             _today_utc_for_test=date(2026, 12, 20),
         )
-        self.assertEqual(strict_res["ci_exit_code"], gate.EXIT_EXTERNAL_BLOCKED)
+        self.assertEqual(strict_res["gate_verdict"], "PASSED")
+        self.assertEqual(strict_res["ci_exit_code"], gate.EXIT_PASSED)
 
 
 if __name__ == "__main__":

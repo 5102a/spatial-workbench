@@ -16,9 +16,12 @@ class HostSafetyOrbTest {
         val contract = SpatialDesignTokensV2.safetyOrb
         assertEquals(46, HostSafetyOrbSpec.sizeDp)
         assertEquals(contract.sizePt, HostSafetyOrbSpec.sizeDp)
+        assertEquals(1f, HostSafetyOrbSpec.PT_TO_DP_SCALE, 0f)
+        assertEquals((contract.sizePt * HostSafetyOrbSpec.PT_TO_DP_SCALE).toInt(), HostSafetyOrbSpec.sizeDp)
         assertEquals(8, HostSafetyOrbSpec.edgeMarginDp)
         assertEquals(contract.edgeSnapMarginDp, HostSafetyOrbSpec.edgeMarginDp)
         assertEquals(18, HostSafetyOrbSpec.HALF_HIDDEN_VISIBLE_DP)
+        assertEquals(0.45f, HostSafetyOrbSpec.REMOTE_DISABLED_ALPHA, 0f)
 
         val palette = HostSafetyOrbSpec.palette()
         assertEquals(SpatialAlwaysDarkTokensV2.SAFETY_ORB_BG, palette.background)

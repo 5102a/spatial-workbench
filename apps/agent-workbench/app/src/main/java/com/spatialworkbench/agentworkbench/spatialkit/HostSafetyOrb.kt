@@ -107,12 +107,21 @@ data class SpatialSafetyOrbPalette(
 
 object HostSafetyOrbSpec {
     val contract: SpatialHostSafetyOrbContractV2 = SpatialDesignTokensV2.safetyOrb
-    val sizeDp: Int get() = contract.sizePt
+
+    /**
+     * WP-01 freezes the Orb size as 46pt ([SpatialHostSafetyOrbContractV2.sizePt]). This Compose
+     * layer maps the frozen design value 1:1 to dp (46pt -> 46.dp) at PICO reference density;
+     * if WP-05 host integration exposes a different pt-to-dp factor, the host adapter must
+     * convert before rendering. The component model and tests keep the frozen 46 value.
+     */
+    const val PT_TO_DP_SCALE: Float = 1f
+    val sizeDp: Int get() = (contract.sizePt * PT_TO_DP_SCALE).toInt()
     val edgeMarginDp: Int get() = contract.edgeSnapMarginDp
 
     const val HALF_HIDDEN_VISIBLE_DP: Int = 18
     const val OUTLINE_ALPHA: Float = 0.6f
     const val OUTLINE_WIDTH_DP: Float = 1.5f
+    const val REMOTE_DISABLED_ALPHA: Float = 0.45f
     const val GLYPH: String = "!"
     const val EMERGENCY_LABEL: String = "Emergency disconnect and release input"
 
@@ -372,7 +381,7 @@ fun HostSafetyOrb(
                 x = HostSafetyOrbSpec.horizontalOffsetDp(state).dp,
                 y = state.dragOffsetYDp.dp,
             )
-            .alpha(if (policy.enabled) 1f else 0.45f)
+            .alpha(if (policy.enabled) 1f else HostSafetyOrbSpec.REMOTE_DISABLED_ALPHA)
             .clip(shape)
             .background(palette.background.rgba.toComposeColor())
             .border(

@@ -30,8 +30,15 @@ import com.pico.spatial.ui.design.Text
  * the Spatial Dark palette regardless of the surrounding global theme. It deliberately attaches
  * only layout, clip, background and border modifiers. No input or accessibility modifier is added
  * to the overlay so hit testing continues to the remote canvas underneath; see
- * [SpatialHudPassThroughRouter] for the deterministic JVM model used to verify synthetic touch,
- * scroll and key pass-through.
+ * [SpatialHudPassThroughRouter] for the deterministic JVM model-level contract used to verify
+ * synthetic touch, scroll and key pass-through (real Compose hit testing is not verified here and
+ * remains a WP-04/WP-05 host integration item).
+ *
+ * Semantics boundary (m2): the frozen WP-01 token contract marks
+ * [SpatialHudContractV2.exposesSemanticsNode] as false, and the tests assert that token/model
+ * value only. This file never attaches a Compose semantics modifier, but the actual Compose
+ * semantics tree emitted by the rendered PICO Text nodes is unverified here and must be measured
+ * during WP-04/WP-05 host integration.
  *
  * Host placement contract: bottom-end corner, 18dp inset, 232dp target width, 14dp radius.
  */
@@ -45,9 +52,42 @@ object SpatialTelemetryHudSpec {
     const val PADDING_HORIZONTAL_DP: Int = 12
     const val PADDING_VERTICAL_DP: Int = 10
     const val ROW_GAP_DP: Int = 3
+    const val COMPOSE_SEMANTICS_TREE_VERIFIED: Boolean = false
     val CORNER_RADIUS_DP: Int = contract.cornerRadiusDp
 
     val typography: SpatialTextStyleTokenV2 = SpatialDesignTokensV2.typographyAndroidPico.telemetryMono
+
+    /**
+     * Expanded static deny list for pointer-consuming gesture/input modifiers. The frozen WP-01
+     * contract only names four modifiers, so this component list keeps the full family explicit;
+     * tests match every entry with identifier boundaries so `clickable` cannot hide
+     * `combinedClickable`.
+     */
+    val FORBIDDEN_POINTER_MODIFIERS: List<String> = listOf(
+        "clickable",
+        "combinedClickable",
+        "longClickable",
+        "draggable",
+        "draggable2D",
+        "scrollable",
+        "pointerInput",
+        "pointerInteropFilter",
+        "toggleable",
+        "triStateToggleable",
+        "selectable",
+        "transformable",
+        "swipeable",
+        "anchoredDraggable",
+        "nestedScroll",
+        "detectTapGestures",
+        "detectDragGestures",
+        "detectHorizontalDragGestures",
+        "detectVerticalDragGestures",
+    )
+
+    /** Full HUD modifier deny list: all pointer-consuming modifiers plus focus and semantics. */
+    val FORBIDDEN_MODIFIERS: List<String> =
+        (FORBIDDEN_POINTER_MODIFIERS + listOf("focusable", "semantics")).distinct()
 
     /**
      * Always-Dark palette. [theme] is intentionally accepted only so callers can pass their
@@ -243,10 +283,13 @@ data class SpatialHudDispatchResult(
 )
 
 /**
- * Deterministic native hit-testing model for the HUD overlay contract. The HUD layer is inserted
- * above the remote canvas with `acceptsInput` taken from the frozen WP-01 contract (always false),
- * so every synthetic event that lands inside the HUD bounds is visited but skipped and then
- * delivered to the underlying canvas layer.
+ * Deterministic model-level contract for the HUD overlay hit-testing policy. The HUD layer is
+ * inserted above the remote canvas with `acceptsInput` taken from the frozen WP-01 contract
+ * (always false), so every synthetic event that lands inside the HUD bounds is visited but skipped
+ * and then delivered to the underlying canvas layer.
+ *
+ * This is a pure JVM model contract test: it does NOT exercise real Compose hit testing. Real
+ * Compose pointer hit isolation remains unverified until WP-04/WP-05 host integration.
  */
 class SpatialHudPassThroughRouter(
     private val layersTopDown: List<SpatialHudLayer>,

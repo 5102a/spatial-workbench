@@ -9,8 +9,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -30,6 +33,12 @@ import com.pico.spatial.ui.design.Text
  * actions. Severity is encoded by a text label and ASCII marker in addition to the WP-01 status
  * color token, so color is never the only carrier. The header is merged into one accessibility
  * node that includes the full message and action labels; long messages are never truncated.
+ *
+ * Pinned-actions layout (m6): the header/message viewport is capped at
+ * [SpatialErrorBannerSpec.MESSAGE_VIEWPORT_MAX_HEIGHT_DP] and scrolls vertically when needed,
+ * while the action row is laid out below it in the non-scrolling root column, so actions remain
+ * pinned and reachable for long messages without truncating the message text. The composable
+ * routes action clicks through [SpatialErrorBannerActionHandler].
  */
 enum class SpatialErrorBannerSeverity(
     val wireId: String,
@@ -72,12 +81,25 @@ data class SpatialErrorBannerModel(
 data class SpatialErrorBannerLayoutPolicy(
     val messageMaxLines: Int,
     val actionsPinned: Boolean,
+    val messageViewportMaxHeightDp: Int,
 )
 
 object SpatialErrorBannerSpec {
     const val MESSAGE_MAX_LINES: Int = Int.MAX_VALUE
     const val ACTIONS_PINNED: Boolean = true
+    const val MESSAGE_VIEWPORT_MAX_HEIGHT_DP: Int = 200
     const val LONG_MESSAGE_THRESHOLD_CHARS: Int = 160
+    const val BADGE_VERTICAL_PAD_DP: Int = 3
+
+    const val BORDER_ALPHA: Float = 0.72f
+    const val BADGE_BG_ALPHA: Float = 0.18f
+    const val ACTION_ENABLED_BG_ALPHA: Float = 0.14f
+    const val ACTION_DISABLED_BG_ALPHA: Float = 0.06f
+    const val ACTION_ENABLED_BORDER_ALPHA: Float = 0.72f
+    const val ACTION_DISABLED_BORDER_ALPHA: Float = 0.30f
+
+    /** Action buttons use the mobile touch-target height from [SpatialControlScaleV2.SM]. */
+    val actionButtonHeightDp: Int get() = SpatialControlScaleV2.SM.mobileHeightDp
 
     fun severityColor(
         severity: SpatialErrorBannerSeverity,
@@ -94,6 +116,7 @@ object SpatialErrorBannerSpec {
     fun layoutPolicy(): SpatialErrorBannerLayoutPolicy = SpatialErrorBannerLayoutPolicy(
         messageMaxLines = MESSAGE_MAX_LINES,
         actionsPinned = ACTIONS_PINNED,
+        messageViewportMaxHeightDp = MESSAGE_VIEWPORT_MAX_HEIGHT_DP,
     )
 
     fun isLongMessage(model: SpatialErrorBannerModel): Boolean =
@@ -123,7 +146,8 @@ object SpatialErrorBannerSpec {
 
 /**
  * Invokes an enabled action once through the host callback. Disabled or unknown actions are
- * ignored so a stale UI cannot fire an action after it has been disabled.
+ * ignored so a stale UI cannot fire an action after it has been disabled. [SpatialErrorBanner]
+ * routes every action button click through this handler.
  */
 class SpatialErrorBannerActionHandler(
     private val model: SpatialErrorBannerModel,
@@ -148,6 +172,9 @@ fun SpatialErrorBanner(
     val shape = RoundedCornerShape(SpatialDesignTokensV2.radii.cardMdDp.dp)
     val policy = SpatialErrorBannerSpec.layoutPolicy()
     val description = SpatialErrorBannerSpec.accessibilityDescription(model)
+    val actionHandler = SpatialErrorBannerActionHandler(model, onAction)
+    val siblingGap = SpatialDesignTokensV2.spacing.siblingControlsDp.dp
+    val inlineGap = SpatialDesignTokensV2.spacing.inlineIconTextDp.dp
 
     val titleStyle = TextStyle(
         fontSize = SpatialDesignTokensV2.typographyAndroidPico.cardTitle.fontSizeSp.sp,
@@ -179,36 +206,51 @@ fun SpatialErrorBanner(
             .fillMaxWidth()
             .clip(shape)
             .background(colors.surface.rgba.toComposeColor())
-            .border(1.dp, accent.rgba.toComposeColor(alphaScale = 0.72f), shape)
+            .border(
+                width = 1.dp,
+                color = accent.rgba.toComposeColor(alphaScale = SpatialErrorBannerSpec.BORDER_ALPHA),
+                shape = shape,
+            )
             .padding(
                 horizontal = SpatialDesignTokensV2.spacing.cardPadSmDp.dp,
-                vertical = SpatialDesignTokensV2.spacing.siblingControlsDp.dp,
+                vertical = siblingGap,
             ),
-        verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+        verticalArrangement = Arrangement.spacedBy(siblingGap),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = policy.messageViewportMaxHeightDp.dp)
+                .verticalScroll(rememberScrollState())
                 .semantics(mergeDescendants = true) {
                     contentDescription = description
                 },
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(inlineGap),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
+                horizontalArrangement = Arrangement.spacedBy(inlineGap),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(SpatialDesignTokensV2.radii.controlSmDp.dp))
-                        .background(accent.rgba.toComposeColor(alphaScale = 0.18f))
+                        .background(
+                            accent.rgba.toComposeColor(
+                                alphaScale = SpatialErrorBannerSpec.BADGE_BG_ALPHA,
+                            ),
+                        )
                         .border(
                             width = 1.dp,
-                            color = accent.rgba.toComposeColor(alphaScale = 0.72f),
+                            color = accent.rgba.toComposeColor(
+                                alphaScale = SpatialErrorBannerSpec.BORDER_ALPHA,
+                            ),
                             shape = RoundedCornerShape(SpatialDesignTokensV2.radii.controlSmDp.dp),
                         )
-                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                        .padding(
+                            horizontal = inlineGap,
+                            vertical = SpatialErrorBannerSpec.BADGE_VERTICAL_PAD_DP.dp,
+                        ),
                 ) {
                     Text(
                         text = "${model.severity.marker} · ${model.severity.label}",
@@ -236,7 +278,7 @@ fun SpatialErrorBanner(
         if (model.actions.isNotEmpty()) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+                horizontalArrangement = Arrangement.spacedBy(siblingGap),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 model.actions.forEach { action ->
@@ -244,7 +286,7 @@ fun SpatialErrorBanner(
                         action = action,
                         accent = accent,
                         theme = theme,
-                        onClick = { onAction(action.kind) },
+                        onClick = { actionHandler.invoke(action.kind) },
                     )
                 }
             }
@@ -264,6 +306,16 @@ private fun ErrorBannerActionButton(
     val shape = RoundedCornerShape(control.cornerRadiusDp.dp)
     val textColor = if (action.enabled) colors.fg else colors.muted
     val borderColor = if (action.enabled) accent else colors.muted
+    val backgroundAlpha = if (action.enabled) {
+        SpatialErrorBannerSpec.ACTION_ENABLED_BG_ALPHA
+    } else {
+        SpatialErrorBannerSpec.ACTION_DISABLED_BG_ALPHA
+    }
+    val borderAlpha = if (action.enabled) {
+        SpatialErrorBannerSpec.ACTION_ENABLED_BORDER_ALPHA
+    } else {
+        SpatialErrorBannerSpec.ACTION_DISABLED_BORDER_ALPHA
+    }
     val buttonStyle = TextStyle(
         fontSize = SpatialDesignTokensV2.typographyAndroidPico.control.fontSizeSp.sp,
         fontWeight = FontWeight.Medium,
@@ -274,12 +326,12 @@ private fun ErrorBannerActionButton(
     )
     Box(
         modifier = Modifier
-            .height(control.heightDp.dp)
+            .height(SpatialErrorBannerSpec.actionButtonHeightDp.dp)
             .clip(shape)
-            .background(borderColor.rgba.toComposeColor(alphaScale = if (action.enabled) 0.14f else 0.06f))
+            .background(borderColor.rgba.toComposeColor(alphaScale = backgroundAlpha))
             .border(
                 width = 1.dp,
-                color = borderColor.rgba.toComposeColor(alphaScale = if (action.enabled) 0.72f else 0.30f),
+                color = borderColor.rgba.toComposeColor(alphaScale = borderAlpha),
                 shape = shape,
             )
             .semantics(mergeDescendants = true) {

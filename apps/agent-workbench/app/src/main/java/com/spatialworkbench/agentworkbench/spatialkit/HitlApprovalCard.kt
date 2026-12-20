@@ -15,6 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,8 +37,13 @@ import com.pico.spatial.ui.design.Text
  * Boundary: this is UI pre-wiring against the frozen HITL contract types. The backend has NOT
  * enforced approvals (T+1 is not delivered): the Rust gateway / ApprovalBroker side is not a
  * security gate for these UI states, and this card must never be presented as one. The card
- * displays the boundary notice from [HitlApprovalSpec] and only calls [onSubmit] after the
- * local decision flow accepts the input.
+ * displays the boundary notice from [HitlApprovalSpec].
+ *
+ * Wiring (m3): [HitlApprovalCard] owns a [HitlApprovalCardController], which in turn owns one
+ * [HitlApprovalSubmissionGuard] and one [HitlApprovalDecisionFlow] per request_id. Every approve,
+ * deny and secondary-confirmation tap goes through the flow and guard; [onSubmit] is only invoked
+ * inside the guard callback after expiry/idempotency checks. The [onSubmit] result is the status
+ * the host adapter reports for the accepted decision.
  */
 enum class HitlApprovalRisk(
     val wireId: String,
@@ -131,6 +137,18 @@ object HitlApprovalSpec {
     const val MAX_PENDING_PER_TASK: Int = 1
     const val APPROVAL_BYPASS_REJECTED_CODE: String = "-32011"
 
+    const val RISK_BADGE_BG_ALPHA: Float = 0.16f
+    const val RISK_BADGE_BORDER_ALPHA: Float = 0.72f
+    const val STATUS_BADGE_BG_ALPHA: Float = 0.14f
+    const val STATUS_BADGE_BORDER_ALPHA: Float = 0.65f
+    const val ACTION_ENABLED_BG_ALPHA: Float = 0.16f
+    const val ACTION_DISABLED_BG_ALPHA: Float = 0.06f
+    const val ACTION_ENABLED_BORDER_ALPHA: Float = 0.72f
+    const val ACTION_DISABLED_BORDER_ALPHA: Float = 0.32f
+
+    /** Action buttons use the mobile touch-target height from [SpatialControlScaleV2.SM]. */
+    val actionButtonHeightDp: Int get() = SpatialControlScaleV2.SM.mobileHeightDp
+
     fun effectiveStatus(request: HitlApprovalRequest, nowUnixMs: Long): HitlApprovalStatus {
         if (request.status != HitlApprovalStatus.PENDING) return request.status
         val expiresAt = request.expiresAtUnixMs ?: return HitlApprovalStatus.PENDING
@@ -188,12 +206,18 @@ object HitlApprovalSpec {
 }
 
 /**
- * Idempotency guard keyed by `request_id` + `payload_sha256`.
+ * Idempotency guard keyed by the caller-composed request scope.
  *
- * Same `request_id` with the same payload hash returns the existing submission result without
- * invoking the submit callback again. A different payload hash or decision for the same
- * `request_id` is rejected with the frozen ApprovalBypassRejected code. Non-pending or expired
- * requests are disabled before the callback runs.
+ * Scope note (m4): this guard stores records by [HitlApprovalRequest.requestId] only. The frozen
+ * WP-00 decision requires the effective scope to be `session+caller_peer+task`; the caller
+ * (WP-06 host adapter) must compose that scope into `requestId` before creating the request.
+ *
+ * Ordering contract: existing-record lookup happens BEFORE expiry/status checks. Replaying the
+ * same `request_id`, `payload_sha256` and decision returns `IdempotentReplay` with the existing
+ * pending or terminal status even if the approval has since expired or reached a terminal state,
+ * and never invokes the submit callback again. A different payload hash or decision for the same
+ * `request_id` is rejected with the frozen ApprovalBypassRejected code. A fresh request that is
+ * non-pending or expired is disabled before the callback runs.
  */
 class HitlApprovalSubmissionGuard(
     private val submitRequest: (HitlApprovalRequest, HitlApprovalDecision) -> HitlApprovalStatus,
@@ -212,10 +236,6 @@ class HitlApprovalSubmissionGuard(
         decision: HitlApprovalDecision,
         nowUnixMs: Long,
     ): HitlApprovalSubmitResult = synchronized(lock) {
-        val effectiveStatus = HitlApprovalSpec.effectiveStatus(request, nowUnixMs)
-        if (effectiveStatus != HitlApprovalStatus.PENDING) {
-            return HitlApprovalSubmitResult.Disabled("request_${effectiveStatus.wireId}")
-        }
         val existing = records[request.requestId]
         if (existing != null) {
             if (existing.payloadSha256 != request.payloadSha256) {
@@ -236,6 +256,10 @@ class HitlApprovalSubmissionGuard(
                 decision = existing.decision,
                 status = existing.status,
             )
+        }
+        val effectiveStatus = HitlApprovalSpec.effectiveStatus(request, nowUnixMs)
+        if (effectiveStatus != HitlApprovalStatus.PENDING) {
+            return HitlApprovalSubmitResult.Disabled("request_${effectiveStatus.wireId}")
         }
         val status = submitRequest(request, decision)
         records[request.requestId] = Record(
@@ -299,6 +323,31 @@ class HitlApprovalDecisionFlow(
         awaitingSecondaryConfirmation = false
     }
 
+    /**
+     * Sync the latest host-side request into this flow without discarding the guard history.
+     * A locally accepted terminal status is preserved when the host still echoes PENDING for the
+     * same request_id + payload_sha256; a payload change is applied as-is so the next decision is
+     * rejected by the guard as a payload mismatch rather than silently overwriting history.
+     */
+    fun updateRequest(newRequest: HitlApprovalRequest) {
+        if (newRequest.requestId != request.requestId) {
+            request = newRequest
+            awaitingSecondaryConfirmation = false
+            return
+        }
+        val payloadChanged = newRequest.payloadSha256 != request.payloadSha256
+        val localStatus = request.status
+        request = if (!payloadChanged &&
+            newRequest.status == HitlApprovalStatus.PENDING &&
+            localStatus != HitlApprovalStatus.PENDING
+        ) {
+            newRequest.copy(status = localStatus)
+        } else {
+            newRequest
+        }
+        if (payloadChanged) awaitingSecondaryConfirmation = false
+    }
+
     private fun submitNow(
         decision: HitlApprovalDecision,
         nowUnixMs: Long,
@@ -317,24 +366,70 @@ class HitlApprovalDecisionFlow(
     }
 }
 
+/**
+ * Card-side adapter that keeps one [HitlApprovalSubmissionGuard] across request updates and one
+ * [HitlApprovalDecisionFlow] per request_id. The guard therefore sees repeated submissions for
+ * the same request_id even when the host updates the payload; a payload mismatch is rejected with
+ * -32011 instead of being hidden by a fresh guard instance.
+ */
+class HitlApprovalCardController(
+    submitRequest: (HitlApprovalRequest, HitlApprovalDecision) -> HitlApprovalStatus,
+) {
+    private val guard = HitlApprovalSubmissionGuard(submitRequest)
+    private val flows = LinkedHashMap<String, HitlApprovalDecisionFlow>()
+
+    fun flowFor(request: HitlApprovalRequest): HitlApprovalDecisionFlow {
+        val existing = flows[request.requestId]
+        if (existing != null) {
+            existing.updateRequest(request)
+            return existing
+        }
+        return HitlApprovalDecisionFlow(request, guard).also { flow ->
+            flows[request.requestId] = flow
+        }
+    }
+}
+
 @Composable
 fun HitlApprovalCard(
     request: HitlApprovalRequest,
     nowUnixMs: Long,
-    onSubmit: (HitlApprovalRequest, HitlApprovalDecision) -> Unit,
+    onSubmit: (HitlApprovalRequest, HitlApprovalDecision) -> HitlApprovalStatus,
     modifier: Modifier = Modifier,
     theme: SpatialDesignThemeV2 = SpatialDesignTokensV2.defaultTheme,
 ) {
     val colors = SpatialDesignTokensV2.themeFor(theme).colors
     val shape = RoundedCornerShape(SpatialDesignTokensV2.radii.cardMdDp.dp)
     val cardPadding = SpatialDesignTokensV2.spacing.cardPadSmDp.dp
-    val status = HitlApprovalSpec.effectiveStatus(request, nowUnixMs)
+    val currentOnSubmit = rememberUpdatedState(onSubmit)
+    val controller = remember {
+        HitlApprovalCardController { req, decision ->
+            currentOnSubmit.value(req, decision)
+        }
+    }
+    val flow = controller.flowFor(request)
+    val currentRequest = flow.request
+    val status = HitlApprovalSpec.effectiveStatus(currentRequest, nowUnixMs)
     val canDecide = status == HitlApprovalStatus.PENDING
-    val riskColor = HitlApprovalSpec.riskColor(request.risk, theme)
+    val riskColor = HitlApprovalSpec.riskColor(currentRequest.risk, theme)
     val statusColor = HitlApprovalSpec.statusColor(status, theme)
     var awaitingConfirmation by remember(request.requestId, request.payloadSha256) {
-        mutableStateOf(false)
+        mutableStateOf(flow.awaitingSecondaryConfirmation)
     }
+    var lastResult by remember(request.requestId, request.payloadSha256) {
+        mutableStateOf<HitlApprovalSubmitResult?>(null)
+    }
+    val resultNotice = when (val result = lastResult) {
+        is HitlApprovalSubmitResult.Submitted -> "Submitted: ${result.status.label}"
+        is HitlApprovalSubmitResult.IdempotentReplay -> "Idempotent replay: ${result.status.label}"
+        is HitlApprovalSubmitResult.Rejected -> "Rejected (${result.code}): ${result.reason}"
+        is HitlApprovalSubmitResult.Disabled -> "Disabled: ${result.reason}"
+        null -> null
+    }
+    val compactGap = SpatialDesignTokensV2.spacing.inlineIconTextDp.dp
+    val controlGap = SpatialDesignTokensV2.spacing.siblingControlsDp.dp
+    val cardGap = SpatialDesignTokensV2.spacing.bentoGridGapMobileDp.dp
+    val microGap = SpatialDesignTokensV2.spacing.scaleDp.first().dp
 
     val titleStyle = TextStyle(
         fontSize = SpatialDesignTokensV2.typographyAndroidPico.cardTitle.fontSizeSp.sp,
@@ -378,38 +473,44 @@ fun HitlApprovalCard(
             .background(colors.surface.rgba.toComposeColor())
             .border(1.dp, colors.border.rgba.toComposeColor(), shape)
             .padding(cardPadding),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(cardGap),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .semantics(mergeDescendants = true) {
                     contentDescription = HitlApprovalSpec.accessibilitySummary(
-                        request = request,
+                        request = currentRequest,
                         status = status,
                         awaitingSecondaryConfirmation = awaitingConfirmation,
                     )
                 },
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(compactGap),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(controlGap),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(SpatialDesignTokensV2.radii.controlSmDp.dp))
-                        .background(riskColor.rgba.toComposeColor(alphaScale = 0.16f))
+                        .background(
+                            riskColor.rgba.toComposeColor(
+                                alphaScale = HitlApprovalSpec.RISK_BADGE_BG_ALPHA,
+                            ),
+                        )
                         .border(
                             width = 1.dp,
-                            color = riskColor.rgba.toComposeColor(alphaScale = 0.72f),
+                            color = riskColor.rgba.toComposeColor(
+                                alphaScale = HitlApprovalSpec.RISK_BADGE_BORDER_ALPHA,
+                            ),
                             shape = RoundedCornerShape(SpatialDesignTokensV2.radii.controlSmDp.dp),
                         )
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .padding(horizontal = controlGap, vertical = microGap),
                 ) {
                     Text(
-                        text = "${request.risk.marker} · ${request.risk.tierCode} · ${request.risk.label}",
+                        text = "${currentRequest.risk.marker} · ${currentRequest.risk.tierCode} · ${currentRequest.risk.label}",
                         color = riskColor.rgba.toComposeColor(),
                         style = metaStyle,
                         maxLines = 1,
@@ -418,13 +519,19 @@ fun HitlApprovalCard(
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(SpatialDesignTokensV2.radii.controlSmDp.dp))
-                        .background(statusColor.rgba.toComposeColor(alphaScale = 0.14f))
+                        .background(
+                            statusColor.rgba.toComposeColor(
+                                alphaScale = HitlApprovalSpec.STATUS_BADGE_BG_ALPHA,
+                            ),
+                        )
                         .border(
                             width = 1.dp,
-                            color = statusColor.rgba.toComposeColor(alphaScale = 0.65f),
+                            color = statusColor.rgba.toComposeColor(
+                                alphaScale = HitlApprovalSpec.STATUS_BADGE_BORDER_ALPHA,
+                            ),
                             shape = RoundedCornerShape(SpatialDesignTokensV2.radii.controlSmDp.dp),
                         )
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .padding(horizontal = controlGap, vertical = microGap),
                 ) {
                     Text(
                         text = status.label,
@@ -435,20 +542,20 @@ fun HitlApprovalCard(
                 }
             }
             Text(
-                text = request.title,
+                text = currentRequest.title,
                 color = colors.fg.rgba.toComposeColor(),
                 style = titleStyle,
             )
-            if (request.summary.isNotBlank()) {
+            if (currentRequest.summary.isNotBlank()) {
                 Text(
-                    text = request.summary,
+                    text = currentRequest.summary,
                     color = colors.fg2.rgba.toComposeColor(),
                     style = bodyStyle,
                 )
             }
-            if (request.sourceDevice.isNotBlank() || request.targetDevice.isNotBlank()) {
+            if (currentRequest.sourceDevice.isNotBlank() || currentRequest.targetDevice.isNotBlank()) {
                 Text(
-                    text = "${request.sourceDevice} → ${request.targetDevice}",
+                    text = "${currentRequest.sourceDevice} → ${currentRequest.targetDevice}",
                     color = colors.muted.rgba.toComposeColor(),
                     style = metaStyle,
                 )
@@ -463,8 +570,8 @@ fun HitlApprovalCard(
                         color = colors.border.rgba.toComposeColor(),
                         shape = RoundedCornerShape(SpatialDesignTokensV2.radii.cardSmDp.dp),
                     )
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                    .padding(horizontal = cardGap, vertical = controlGap),
+                verticalArrangement = Arrangement.spacedBy(microGap),
             ) {
                 Text(
                     text = "Command preview",
@@ -473,7 +580,7 @@ fun HitlApprovalCard(
                     maxLines = 1,
                 )
                 Text(
-                    text = request.commandPreview,
+                    text = currentRequest.commandPreview,
                     color = colors.fg2.rgba.toComposeColor(),
                     style = monoStyle,
                 )
@@ -493,7 +600,7 @@ fun HitlApprovalCard(
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(controlGap),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ApprovalActionButton(
@@ -502,10 +609,9 @@ fun HitlApprovalCard(
                     accent = riskColor,
                     theme = theme,
                     onClick = {
-                        if (canDecide) {
-                            awaitingConfirmation = false
-                            onSubmit(request, HitlApprovalDecision.APPROVE_ONCE)
-                        }
+                        val result = flow.confirmSecondary(nowUnixMs)
+                        lastResult = result
+                        awaitingConfirmation = flow.awaitingSecondaryConfirmation
                     },
                 )
                 ApprovalActionButton(
@@ -513,13 +619,17 @@ fun HitlApprovalCard(
                     enabled = true,
                     accent = colors.muted,
                     theme = theme,
-                    onClick = { awaitingConfirmation = false },
+                    onClick = {
+                        flow.cancelSecondary()
+                        awaitingConfirmation = false
+                        lastResult = null
+                    },
                 )
             }
         } else {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(controlGap),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ApprovalActionButton(
@@ -528,17 +638,12 @@ fun HitlApprovalCard(
                     accent = riskColor,
                     theme = theme,
                     onClick = {
-                        if (canDecide) {
-                            if (HitlApprovalSpec.requiresSecondaryConfirmation(
-                                    request,
-                                    HitlApprovalDecision.APPROVE_ONCE,
-                                )
-                            ) {
-                                awaitingConfirmation = true
-                            } else {
-                                onSubmit(request, HitlApprovalDecision.APPROVE_ONCE)
-                            }
-                        }
+                        val result = flow.onDecisionTapped(
+                            HitlApprovalDecision.APPROVE_ONCE,
+                            nowUnixMs,
+                        )
+                        lastResult = result
+                        awaitingConfirmation = flow.awaitingSecondaryConfirmation
                     },
                 )
                 ApprovalActionButton(
@@ -547,20 +652,30 @@ fun HitlApprovalCard(
                     accent = colors.muted,
                     theme = theme,
                     onClick = {
-                        if (canDecide) {
-                            if (HitlApprovalSpec.requiresSecondaryConfirmation(
-                                    request,
-                                    HitlApprovalDecision.DENY,
-                                )
-                            ) {
-                                awaitingConfirmation = true
-                            } else {
-                                onSubmit(request, HitlApprovalDecision.DENY)
-                            }
-                        }
+                        val result = flow.onDecisionTapped(
+                            HitlApprovalDecision.DENY,
+                            nowUnixMs,
+                        )
+                        lastResult = result
+                        awaitingConfirmation = flow.awaitingSecondaryConfirmation
                     },
                 )
             }
+        }
+        resultNotice?.let { notice ->
+            val noticeColor = if (
+                lastResult is HitlApprovalSubmitResult.Rejected ||
+                lastResult is HitlApprovalSubmitResult.Disabled
+            ) {
+                colors.warn
+            } else {
+                colors.muted
+            }
+            Text(
+                text = notice,
+                color = noticeColor.rgba.toComposeColor(),
+                style = metaStyle,
+            )
         }
     }
 }
@@ -578,6 +693,16 @@ private fun ApprovalActionButton(
     val shape = RoundedCornerShape(control.cornerRadiusDp.dp)
     val textColor = if (enabled) colors.fg else colors.muted
     val borderColor = if (enabled) accent else colors.muted
+    val backgroundAlpha = if (enabled) {
+        HitlApprovalSpec.ACTION_ENABLED_BG_ALPHA
+    } else {
+        HitlApprovalSpec.ACTION_DISABLED_BG_ALPHA
+    }
+    val borderAlpha = if (enabled) {
+        HitlApprovalSpec.ACTION_ENABLED_BORDER_ALPHA
+    } else {
+        HitlApprovalSpec.ACTION_DISABLED_BORDER_ALPHA
+    }
     val buttonStyle = TextStyle(
         fontSize = SpatialDesignTokensV2.typographyAndroidPico.control.fontSizeSp.sp,
         fontWeight = FontWeight.Medium,
@@ -588,12 +713,12 @@ private fun ApprovalActionButton(
     )
     Box(
         modifier = Modifier
-            .height(control.heightDp.dp)
+            .height(HitlApprovalSpec.actionButtonHeightDp.dp)
             .clip(shape)
-            .background(borderColor.rgba.toComposeColor(alphaScale = if (enabled) 0.16f else 0.06f))
+            .background(borderColor.rgba.toComposeColor(alphaScale = backgroundAlpha))
             .border(
                 width = 1.dp,
-                color = borderColor.rgba.toComposeColor(alphaScale = if (enabled) 0.72f else 0.32f),
+                color = borderColor.rgba.toComposeColor(alphaScale = borderAlpha),
                 shape = shape,
             )
             .semantics(mergeDescendants = true) {

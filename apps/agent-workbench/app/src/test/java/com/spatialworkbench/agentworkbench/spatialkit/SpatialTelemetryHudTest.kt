@@ -81,8 +81,12 @@ class SpatialTelemetryHudTest {
         assertEquals(12.5f, style.fontSize.value, 0f)
     }
 
+    /**
+     * 模型级契约测试（model-level contract test）：只驱动 SpatialHudPassThroughRouter，不接触
+     * 真实 Compose 命中测试；真实 Compose 触摸/滚动/按键命中隔离保留在未验证项。
+     */
     @Test
-    fun syntheticTouchScrollAndKeyPassThroughToUnderlyingCanvas() {
+    fun modelContractSyntheticTouchScrollAndKeyPassThroughToUnderlyingCanvas() {
         val canvasBounds = SpatialHudBounds(left = 0f, top = 0f, width = 1280f, height = 720f)
         val hudBounds = SpatialHudBounds(left = 1030f, top = 460f, width = 232f, height = 240f)
         val router = SpatialHudPassThroughRouter.forHudOverlay(canvasBounds, hudBounds)
@@ -127,19 +131,60 @@ class SpatialTelemetryHudTest {
 
     @Test
     fun hudSourceAttachesNoInputOrAccessibilityModifiers() {
-        val source = readComponentSource("SpatialTelemetryHud.kt")
+        val code = stripKotlinCommentsAndStrings(readComponentSource("SpatialTelemetryHud.kt"))
         val forbidden = SpatialDesignTokensV2.hud.forbiddenModifierNames
         assertEquals(setOf("pointerInput", "clickable", "focusable", "semantics"), forbidden)
         for (name in forbidden) {
             assertFalse(
                 "HUD source must not use $name",
-                Regex("\\b${Regex.escape(name)}\\b").containsMatchIn(source),
+                identifierRegex(name).containsMatchIn(code),
             )
         }
         assertFalse(SpatialDesignTokensV2.hud.capturesPointerInput)
         assertFalse(SpatialDesignTokensV2.hud.focusable)
         assertFalse(SpatialDesignTokensV2.hud.exposesSemanticsNode)
         assertTrue(SpatialDesignTokensV2.hud.pointerEventsNoneEquivalent)
+    }
+
+    @Test
+    fun composableSourceContainsNoForbiddenPointerOrAccessibilityModifiers() {
+        val code = stripKotlinCommentsAndStrings(readComponentSource("SpatialTelemetryHud.kt"))
+        assertTrue(
+            SpatialTelemetryHudSpec.FORBIDDEN_MODIFIERS.containsAll(
+                SpatialDesignTokensV2.hud.forbiddenModifierNames,
+            ),
+        )
+        val required = listOf(
+            "clickable",
+            "combinedClickable",
+            "longClickable",
+            "draggable",
+            "scrollable",
+            "pointerInput",
+            "pointerInteropFilter",
+            "toggleable",
+            "selectable",
+        )
+        for (name in required) {
+            assertTrue("forbidden table must include $name", name in SpatialTelemetryHudSpec.FORBIDDEN_MODIFIERS)
+        }
+        for (name in SpatialTelemetryHudSpec.FORBIDDEN_MODIFIERS) {
+            assertFalse(
+                "Composable source must not use forbidden modifier $name",
+                identifierRegex(name).containsMatchIn(code),
+            )
+        }
+    }
+
+    @Test
+    fun semanticsContractIsTokenLevelOnlyAndComposeTreeIsUnverified() {
+        assertFalse(SpatialDesignTokensV2.hud.exposesSemanticsNode)
+        assertFalse(SpatialTelemetryHudSpec.COMPOSE_SEMANTICS_TREE_VERIFIED)
+        val source = readComponentSource("SpatialTelemetryHud.kt")
+        assertTrue(source.contains("exposesSemanticsNode"))
+        assertTrue(source.contains("unverified", ignoreCase = true))
+        val code = stripKotlinCommentsAndStrings(source)
+        assertFalse(identifierRegex("semantics").containsMatchIn(code))
     }
 
     @Test
@@ -161,5 +206,47 @@ class SpatialTelemetryHudTest {
         assertFalse("hex color literal", Regex("#[0-9A-Fa-f]{6}").containsMatchIn(source))
         assertFalse("rgba color literal", Regex("rgba\\s*\\(").containsMatchIn(source))
         assertFalse("Color(...) literal", Regex("\\bColor\\s*\\(").containsMatchIn(source))
+    }
+
+    private fun identifierRegex(name: String): Regex =
+        Regex("(?<![A-Za-z0-9_])${Regex.escape(name)}(?![A-Za-z0-9_])")
+
+    private fun stripKotlinCommentsAndStrings(source: String): String {
+        val out = StringBuilder(source.length)
+        var index = 0
+        while (index < source.length) {
+            val ch = source[index]
+            if (ch == '/' && index + 1 < source.length && source[index + 1] == '*') {
+                index += 2
+                while (index + 1 < source.length &&
+                    !(source[index] == '*' && source[index + 1] == '/')
+                ) {
+                    index += 1
+                }
+                index = minOf(source.length, index + 2)
+                out.append(' ')
+            } else if (ch == '/' && index + 1 < source.length && source[index + 1] == '/') {
+                while (index < source.length && source[index] != '\n') index += 1
+                out.append(' ')
+            } else if (ch == '"') {
+                index += 1
+                while (index < source.length) {
+                    if (source[index] == '\\') {
+                        index += 2
+                        continue
+                    }
+                    if (source[index] == '"') {
+                        index += 1
+                        break
+                    }
+                    index += 1
+                }
+                out.append(' ')
+            } else {
+                out.append(ch)
+                index += 1
+            }
+        }
+        return out.toString()
     }
 }

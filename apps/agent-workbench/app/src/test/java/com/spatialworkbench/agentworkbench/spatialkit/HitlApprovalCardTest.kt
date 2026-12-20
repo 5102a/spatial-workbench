@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -301,6 +302,103 @@ class HitlApprovalCardTest {
         assertFalse("Color(...) literal", Regex("\\bColor\\s*\\(").containsMatchIn(source))
         assertTrue(source.contains("后端未强制审批"))
         assertTrue(source.contains("BACKEND_ENFORCED"))
+    }
+
+    @Test
+    fun idempotentReplayWinsOverExpiryAfterSuccessfulSubmission() {
+        var calls = 0
+        val guard = HitlApprovalSubmissionGuard { _, _ ->
+            calls += 1
+            HitlApprovalStatus.APPROVED
+        }
+        val request = sampleRequest(
+            requestId = "req-expire-after-submit",
+            expiresAtUnixMs = 1_000L,
+        )
+        val first = guard.submit(request, HitlApprovalDecision.APPROVE_ONCE, 500L)
+        assertTrue(first is HitlApprovalSubmitResult.Submitted)
+        assertEquals(1, calls)
+
+        val replayAfterExpiry = guard.submit(request, HitlApprovalDecision.APPROVE_ONCE, 5_000L)
+        assertTrue(replayAfterExpiry is HitlApprovalSubmitResult.IdempotentReplay)
+        val replay = replayAfterExpiry as HitlApprovalSubmitResult.IdempotentReplay
+        assertEquals(HitlApprovalStatus.APPROVED, replay.status)
+        assertEquals(1, calls)
+
+        val conflictingAfterExpiry = guard.submit(request, HitlApprovalDecision.DENY, 5_000L)
+        assertTrue(conflictingAfterExpiry is HitlApprovalSubmitResult.Rejected)
+        assertEquals(
+            HitlApprovalSpec.APPROVAL_BYPASS_REJECTED_CODE,
+            (conflictingAfterExpiry as HitlApprovalSubmitResult.Rejected).code,
+        )
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun cardControllerRoutesActionsThroughFlowAndRetainsGuardHistory() {
+        var calls = 0
+        val controller = HitlApprovalCardController { _, decision ->
+            calls += 1
+            if (decision == HitlApprovalDecision.APPROVE_ONCE) {
+                HitlApprovalStatus.APPROVED
+            } else {
+                HitlApprovalStatus.DENIED
+            }
+        }
+        val high = sampleRequest(
+            requestId = "req-card-high",
+            risk = HitlApprovalRisk.HIGH,
+            expiresAtUnixMs = 10_000L,
+        )
+        val highFlow = controller.flowFor(high)
+        assertNull(highFlow.onDecisionTapped(HitlApprovalDecision.APPROVE_ONCE, 100L))
+        assertTrue(highFlow.awaitingSecondaryConfirmation)
+        assertEquals(0, calls)
+        val confirmed = highFlow.confirmSecondary(100L)
+        assertTrue(confirmed is HitlApprovalSubmitResult.Submitted)
+        assertEquals(1, calls)
+        assertEquals(HitlApprovalStatus.APPROVED, highFlow.request.status)
+        assertSame(highFlow, controller.flowFor(high))
+        assertEquals(HitlApprovalStatus.APPROVED, highFlow.request.status)
+
+        val low = sampleRequest(
+            requestId = "req-card-low",
+            payloadSha256 = "payload-a",
+            risk = HitlApprovalRisk.LOW,
+            expiresAtUnixMs = 10_000L,
+        )
+        val lowFlow = controller.flowFor(low)
+        val approved = lowFlow.onDecisionTapped(HitlApprovalDecision.APPROVE_ONCE, 100L)
+        assertTrue(approved is HitlApprovalSubmitResult.Submitted)
+        assertEquals(2, calls)
+        val payloadChanged = low.copy(payloadSha256 = "payload-b")
+        val sameFlowAfterPayloadChange = controller.flowFor(payloadChanged)
+        assertSame(lowFlow, sameFlowAfterPayloadChange)
+        val rejected = sameFlowAfterPayloadChange.onDecisionTapped(
+            HitlApprovalDecision.APPROVE_ONCE,
+            200L,
+        )
+        assertTrue(rejected is HitlApprovalSubmitResult.Rejected)
+        assertEquals(
+            HitlApprovalSpec.APPROVAL_BYPASS_REJECTED_CODE,
+            (rejected as HitlApprovalSubmitResult.Rejected).code,
+        )
+        assertEquals(2, calls)
+    }
+
+    @Test
+    fun cardUsesControllerAndMobileActionButtonHeight() {
+        val source = readComponentSource("HitlApprovalCard.kt")
+        assertTrue(source.contains("HitlApprovalCardController"))
+        assertTrue(source.contains("flow.onDecisionTapped"))
+        assertTrue(source.contains("flow.confirmSecondary"))
+        assertFalse(source.contains("onSubmit(request"))
+        assertEquals(32, HitlApprovalSpec.actionButtonHeightDp)
+        assertEquals(
+            SpatialControlScaleV2.SM.mobileHeightDp,
+            HitlApprovalSpec.actionButtonHeightDp,
+        )
+        assertEquals(28, SpatialControlScaleV2.SM.heightDp)
     }
 
     private fun sampleRequest(

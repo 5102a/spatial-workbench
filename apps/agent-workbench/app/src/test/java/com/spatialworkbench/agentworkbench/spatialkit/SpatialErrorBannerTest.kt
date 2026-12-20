@@ -73,6 +73,11 @@ class SpatialErrorBannerTest {
         val policy = SpatialErrorBannerSpec.layoutPolicy()
         assertEquals(Int.MAX_VALUE, policy.messageMaxLines)
         assertTrue(policy.actionsPinned)
+        assertEquals(200, policy.messageViewportMaxHeightDp)
+        assertEquals(
+            SpatialErrorBannerSpec.MESSAGE_VIEWPORT_MAX_HEIGHT_DP,
+            policy.messageViewportMaxHeightDp,
+        )
 
         val description = SpatialErrorBannerSpec.accessibilityDescription(model)
         assertTrue(description.contains("Error"))
@@ -141,6 +146,24 @@ class SpatialErrorBannerTest {
         assertFalse("hex color literal", Regex("#[0-9A-Fa-f]{6}").containsMatchIn(source))
         assertFalse("rgba color literal", Regex("rgba\\s*\\(").containsMatchIn(source))
         assertFalse("Color(...) literal", Regex("\\bColor\\s*\\(").containsMatchIn(source))
+    }
+
+    @Test
+    fun bannerUsesPinnedViewportMobileActionHeightAndActionHandler() {
+        val source = readComponentSource("SpatialErrorBanner.kt")
+        assertTrue(source.contains("heightIn(max = policy.messageViewportMaxHeightDp.dp)"))
+        assertTrue(source.contains("verticalScroll(rememberScrollState())"))
+        assertTrue(source.contains("SpatialErrorBannerActionHandler(model, onAction)"))
+        assertTrue(source.contains("actionHandler.invoke(action.kind)"))
+        assertFalse(source.contains("onAction(action.kind)"))
+        assertTrue(
+            source.contains(".height(SpatialErrorBannerSpec.actionButtonHeightDp.dp)"),
+        )
+        assertEquals(32, SpatialErrorBannerSpec.actionButtonHeightDp)
+        assertEquals(
+            SpatialControlScaleV2.SM.mobileHeightDp,
+            SpatialErrorBannerSpec.actionButtonHeightDp,
+        )
     }
 
     private fun readComponentSource(fileName: String): String {

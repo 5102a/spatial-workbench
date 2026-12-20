@@ -236,7 +236,6 @@ jobs:
       - name: Download pinned Aether SDK 0.8.4 from aether-desk static dir
         id: download_aether_sdk
         env:
-          AETHER_SDK_COMMIT: "d08e1fda633a8ad3d09674634bfd5a9e56290613"
           AETHER_SDK_BASE_URL: "https://raw.githubusercontent.com/5102a/aether-desk/d08e1fda633a8ad3d09674634bfd5a9e56290613/sdk/android/maven/com/aetherdesk/aether-client-sdk/0.8.4"
           # Upstream SHA256SUMS.txt records CRLF hash 28567220... for .pom; raw Git blob at d08e1fd is LF.
           EXPECTED_POM_SHA256: "636f44cf0f1c6fe67c6948f28b3e2393d198fba44bf195867c8f8d1ea3d658f3"
@@ -256,7 +255,12 @@ jobs:
             local expected_sha="$2"
             local expected_bytes="${3:-}"
             local target="$stage_dir/$filename"
-            curl -fsS --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 120 -o "$target" "$AETHER_SDK_BASE_URL/$filename"
+            local download_exit=0
+            curl -fsS --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 120 -o "$target" "$AETHER_SDK_BASE_URL/$filename" || download_exit=$?
+            if [[ "$download_exit" -ne 0 ]]; then
+              echo "::error::H1_SDK_DOWNLOAD_FAILED curl failed with exit code $download_exit for $filename from $AETHER_SDK_BASE_URL/$filename"
+              exit 1
+            fi
             if [[ ! -s "$target" ]]; then
               echo "::error::H1_SDK_PIN_MISMATCH empty or missing file: $filename"
               exit 1

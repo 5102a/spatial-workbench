@@ -1,0 +1,475 @@
+package com.spatialworkbench.agentworkbench.media
+
+import com.spatialworkbench.agentworkbench.workspace.CinemaAspectRatio
+import com.spatialworkbench.agentworkbench.workspace.CinemaPlaybackState
+
+/**
+ * Pure JVM playback/session controller shared by the popped-out Cinema window and the embedded
+ * Cinema Theater deck. Exactly one [PlaybackBackend] (and therefore one MediaPlayer) is owned by
+ * the session; mode switches only move the active surface between owners.
+ */
+class CinemaMediaSession(
+    private val backend: PlaybackBackend,
+    private val positionStore: PlaybackPositionStore? = null,
+    private val onStateChanged: (CinemaMediaState) -> Unit = {},
+) {
+    private var state = CinemaMediaState()
+    private val surfaces = LinkedHashMap<String, Any?>()
+    private var backendPrepared = false
+    private var pendingSeekMs: Long? = null
+    private var attentionNeeded = false
+
+    fun current(): CinemaMediaState = state
+
+    fun ensurePrepared() {
+        if (state.status == PlaybackStatus.IDLE) prepareCurrentSource()
+    }
+
+    fun prepareCurrentSource() {
+        state = state.copy(
+            status = PlaybackStatus.PREPARING,
+            selection = LocalMediaSelectionState(),
+            errorMessage = null,
+        )
+        prepareSourceInternal(state.source, pendingSeek = null)
+        notifyState()
+    }
+
+    fun selectLocalMedia(result: LocalMediaPickResult): CinemaMediaState {
+        return when (val outcome = LocalMediaValidation.validatePick(result)) {
+            LocalMediaValidationOutcome.Cancelled -> state
+            is LocalMediaValidationOutcome.Rejected -> {
+                state = state.copy(
+                    selection = LocalMediaSelectionState(
+                        error = outcome.error,
+                        detail = outcome.detail,
+                    ),
+                )
+                notifyState()
+                state
+            }
+            is LocalMediaValidationOutcome.Accepted -> {
+                val source = outcome.source
+                state = state.copy(
+                    source = source,
+                    playback = state.playback.copy(
+                        sourceUrl = source.uri,
+                        activeTitle = source.displayName,
+                        isPlaying = true,
+                        positionMs = 0L,
+                        durationMs = 0L,
+                    ),
+                    status = PlaybackStatus.PREPARING,
+                    selection = LocalMediaSelectionState(inProgress = true),
+                    errorMessage = null,
+                )
+                prepareSourceInternal(source, pendingSeek = null)
+                notifyState()
+                state
+            }
+        }
+    }
+
+    fun dismissSelectionError(): CinemaMediaState {
+        state = state.copy(selection = LocalMediaSelectionState())
+        notifyState()
+        return state
+    }
+
+    fun retrySelection(): CinemaMediaState {
+        state = state.copy(selection = LocalMediaSelectionState(inProgress = true))
+        notifyState()
+        return state
+    }
+
+    fun loadNetworkUrl(url: String): CinemaMediaState {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) {
+            state = state.copy(
+                source = MediaSource.BuiltInDemo,
+                playback = state.playback.copy(
+                    sourceUrl = "",
+                    activeTitle = MediaSource.DEFAULT_DEMO_TITLE,
+                    isPlaying = true,
+                    positionMs = 0L,
+                    durationMs = 6000L,
+                ),
+                status = PlaybackStatus.PREPARING,
+                selection = LocalMediaSelectionState(),
+                errorMessage = null,
+            )
+            prepareSourceInternal(MediaSource.BuiltInDemo, pendingSeek = null)
+            notifyState()
+            return state
+        }
+        val source = MediaSource.NetworkUrl(trimmed)
+        state = state.copy(
+            source = source,
+            playback = state.playback.copy(
+                sourceUrl = trimmed,
+                activeTitle = trimmed.takeLast(28),
+                isPlaying = true,
+                positionMs = 0L,
+                durationMs = 0L,
+            ),
+            status = PlaybackStatus.PREPARING,
+            selection = LocalMediaSelectionState(),
+            errorMessage = null,
+        )
+        prepareSourceInternal(source, pendingSeek = null)
+        notifyState()
+        return state
+    }
+
+    fun togglePlayPause(): CinemaMediaState =
+        if (state.playback.isPlaying) pause() else resume()
+
+    fun pause(): CinemaMediaState {
+        if (!state.playback.isPlaying && state.status == PlaybackStatus.PAUSED) return state
+        runCatching { backend.pause() }
+        state = state.copy(
+            playback = state.playback.copy(isPlaying = false),
+            status = PlaybackStatus.PAUSED,
+        )
+        saveSnapshot()
+        notifyState()
+        return state
+    }
+
+    fun resume(): CinemaMediaState {
+        if (state.playback.isPlaying && backendPrepared) return state
+        state = state.copy(playback = state.playback.copy(isPlaying = true))
+        when {
+            backendPrepared && state.activeSurfaceOwner != null -> {
+                runCatching { backend.start() }
+                state = state.copy(status = PlaybackStatus.PLAYING)
+            }
+            backendPrepared -> state = state.copy(status = PlaybackStatus.READY)
+            else -> state = state.copy(status = PlaybackStatus.PREPARING)
+        }
+        notifyState()
+        return state
+    }
+
+    fun seekTo(positionMs: Long): CinemaMediaState {
+        val max = state.playback.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+        val clamped = positionMs.coerceIn(0L, max)
+        state = state.copy(playback = state.playback.copy(positionMs = clamped))
+        if (backendPrepared) {
+            runCatching { backend.seekTo(clamped) }
+        } else {
+            pendingSeekMs = clamped
+        }
+        saveSnapshot()
+        notifyState()
+        return state
+    }
+
+    fun seekBy(deltaMs: Long): CinemaMediaState = seekTo(state.playback.positionMs + deltaMs)
+
+    fun setVolume(volume: Float): CinemaMediaState {
+        val clamped = volume.coerceIn(0f, 1f)
+        state = state.copy(playback = state.playback.copy(volume = clamped))
+        applyVolume()
+        saveSnapshot()
+        notifyState()
+        return state
+    }
+
+    fun setTheaterDimming(enabled: Boolean): CinemaMediaState {
+        state = state.copy(playback = state.playback.copy(theaterDimming = enabled))
+        saveSnapshot()
+        notifyState()
+        return state
+    }
+
+    fun setAspectRatio(ratio: CinemaAspectRatio): CinemaMediaState {
+        state = state.copy(playback = state.playback.copy(aspectRatio = ratio))
+        saveSnapshot()
+        notifyState()
+        return state
+    }
+
+    fun setAudioDuckingEnabled(enabled: Boolean): CinemaMediaState {
+        state = state.copy(playback = state.playback.copy(audioDuckingEnabled = enabled))
+        applyVolume()
+        saveSnapshot()
+        notifyState()
+        return state
+    }
+
+    fun setAttentionNeeded(needed: Boolean) {
+        if (attentionNeeded == needed) return
+        attentionNeeded = needed
+        applyVolume()
+        notifyState()
+    }
+
+    fun attachSurface(ownerId: String, surface: Any?): CinemaMediaState {
+        surfaces.remove(ownerId)
+        surfaces[ownerId] = surface
+        state = state.copy(activeSurfaceOwner = ownerId)
+        runCatching { backend.attachSurface(ownerId, surface) }
+        if (backendPrepared && state.playback.isPlaying && !backend.isPlaying) {
+            runCatching { backend.start() }
+            state = state.copy(status = PlaybackStatus.PLAYING)
+        }
+        notifyState()
+        return state
+    }
+
+    fun detachSurface(ownerId: String): CinemaMediaState {
+        surfaces.remove(ownerId)
+        if (state.activeSurfaceOwner != ownerId) return state
+        runCatching { backend.detachSurface(ownerId) }
+        val nextOwner = surfaces.entries.lastOrNull()
+        if (nextOwner != null) {
+            state = state.copy(activeSurfaceOwner = nextOwner.key)
+            runCatching { backend.attachSurface(nextOwner.key, nextOwner.value) }
+            if (backendPrepared && state.playback.isPlaying && !backend.isPlaying) {
+                runCatching { backend.start() }
+                state = state.copy(status = PlaybackStatus.PLAYING)
+            }
+        } else {
+            if (backend.isPlaying) runCatching { backend.pause() }
+            state = state.copy(
+                activeSurfaceOwner = null,
+                status = if (state.playback.isPlaying) PlaybackStatus.READY else PlaybackStatus.PAUSED,
+            )
+        }
+        notifyState()
+        return state
+    }
+
+    fun onBackendPrepared(durationMs: Long): CinemaMediaState {
+        backendPrepared = true
+        val duration = durationMs.coerceAtLeast(0L)
+        var next = state.copy(
+            playback = state.playback.copy(
+                durationMs = if (duration > 0L) duration else state.playback.durationMs,
+            ),
+            selection = LocalMediaSelectionState(),
+            errorMessage = null,
+        )
+        val pending = pendingSeekMs
+        pendingSeekMs = null
+        if (pending != null && pending > 0L) {
+            val max = next.playback.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+            val clamped = pending.coerceIn(0L, max)
+            runCatching { backend.seekTo(clamped) }
+            next = next.copy(playback = next.playback.copy(positionMs = clamped))
+        }
+        if (next.playback.isPlaying && next.activeSurfaceOwner != null) {
+            runCatching { backend.start() }
+            next = next.copy(status = PlaybackStatus.PLAYING)
+        } else {
+            next = next.copy(
+                status = if (next.playback.isPlaying) PlaybackStatus.READY else PlaybackStatus.PAUSED,
+            )
+        }
+        state = next
+        notifyState()
+        return state
+    }
+
+    fun onBackendError(message: String): CinemaMediaState {
+        backendPrepared = false
+        state = state.copy(
+            status = PlaybackStatus.ERROR,
+            errorMessage = message.ifBlank { "Media playback error" },
+            selection = state.selection.copy(
+                error = LocalMediaSelectionError.URI_UNREADABLE,
+                detail = message.ifBlank { "Media playback error" },
+            ),
+        )
+        notifyState()
+        return state
+    }
+
+    fun samplePosition(): CinemaMediaState {
+        if (!backendPrepared) return state
+        val position = runCatching { backend.currentPositionMs }.getOrNull() ?: return state
+        val duration = runCatching { backend.durationMs }.getOrNull() ?: 0L
+        val nextPosition = position.coerceAtLeast(0L)
+        val nextDuration = if (duration > 0L) duration else state.playback.durationMs
+        if (nextPosition == state.playback.positionMs && nextDuration == state.playback.durationMs) {
+            return state
+        }
+        state = state.copy(
+            playback = state.playback.copy(
+                positionMs = nextPosition,
+                durationMs = nextDuration,
+            ),
+        )
+        notifyState()
+        return state
+    }
+
+    fun saveSnapshot(): SavedPlaybackState {
+        if (backendPrepared) {
+            val position = runCatching { backend.currentPositionMs }.getOrNull()
+            val duration = runCatching { backend.durationMs }.getOrNull()
+            if (position != null && position.coerceAtLeast(0L) != state.playback.positionMs) {
+                state = state.copy(playback = state.playback.copy(positionMs = position.coerceAtLeast(0L)))
+            }
+            if (duration != null && duration > 0L && duration != state.playback.durationMs) {
+                state = state.copy(playback = state.playback.copy(durationMs = duration))
+            }
+        }
+        val snapshot = CinemaPlaybackMapping.savedFromPlayback(state.playback, state.source)
+        positionStore?.save(snapshot)
+        return snapshot
+    }
+
+    fun restoreSaved(validateLocal: (String) -> Boolean = { true }): CinemaMediaState {
+        val saved = positionStore?.load() ?: return state
+        return restoreFromSaved(saved, validateLocal)
+    }
+
+    fun restoreFromSaved(
+        saved: SavedPlaybackState,
+        validateLocal: (String) -> Boolean = { true },
+    ): CinemaMediaState {
+        val source = saved.source
+        if (source is MediaSource.LocalDocument && !validateLocal(source.uri)) {
+            state = state.copy(
+                selection = LocalMediaSelectionState(
+                    error = LocalMediaSelectionError.URI_UNREADABLE,
+                    detail = "Saved local video access is no longer authorized; reselect the file.",
+                ),
+            )
+            notifyState()
+            return state
+        }
+        val playback = CinemaPlaybackMapping.playbackFromSaved(saved, isPlaying = false)
+        state = state.copy(
+            source = source,
+            playback = playback,
+            status = PlaybackStatus.READY,
+            selection = LocalMediaSelectionState(),
+            errorMessage = null,
+        )
+        prepareSourceInternal(source, pendingSeek = saved.positionMs)
+        state = state.copy(status = PlaybackStatus.READY)
+        notifyState()
+        return state
+    }
+
+    /**
+     * Reconcile external workspace updates (ACP `cinema.control`, prefs restore, undo) into the
+     * single backend. Position samples are owned by this session to avoid feedback loops.
+     */
+    fun syncFromWorkspace(
+        cinema: CinemaPlaybackState,
+        validateLocal: (String) -> Boolean = { true },
+    ): CinemaMediaState {
+        val current = state.playback
+        var sourceChanged = false
+        if (cinema.sourceUrl != current.sourceUrl) {
+            val targetSource = CinemaPlaybackMapping.sourceFromUrl(cinema.sourceUrl, cinema.activeTitle)
+            if (targetSource is MediaSource.LocalDocument && !validateLocal(targetSource.uri)) {
+                state = state.copy(
+                    selection = LocalMediaSelectionState(
+                        error = LocalMediaSelectionError.URI_UNREADABLE,
+                        detail = "Local video access is not authorized; no content was read.",
+                    ),
+                )
+                notifyState()
+                return state
+            }
+            state = state.copy(
+                source = targetSource,
+                playback = state.playback.copy(
+                    sourceUrl = targetSource.location,
+                    activeTitle = CinemaPlaybackMapping.activeTitleFor(targetSource),
+                ),
+                selection = LocalMediaSelectionState(),
+                errorMessage = null,
+            )
+            sourceChanged = true
+        }
+        val volumeChanged = cinema.volume.coerceIn(0f, 1f) != current.volume ||
+            cinema.audioDuckingEnabled != current.audioDuckingEnabled
+        val playChanged = cinema.isPlaying != current.isPlaying
+        val nextPlayback = state.playback.copy(
+            volume = cinema.volume.coerceIn(0f, 1f),
+            aspectRatio = cinema.aspectRatio,
+            theaterDimming = cinema.theaterDimming,
+            audioDuckingEnabled = cinema.audioDuckingEnabled,
+            isPlaying = cinema.isPlaying,
+            durationMs = if (sourceChanged) 0L else state.playback.durationMs,
+            positionMs = if (sourceChanged) 0L else state.playback.positionMs,
+        )
+        if (sourceChanged) {
+            state = state.copy(playback = nextPlayback, status = PlaybackStatus.PREPARING)
+            prepareSourceInternal(state.source, pendingSeek = null)
+            notifyState()
+            return state
+        }
+        val stateChanged = nextPlayback != state.playback
+        if (!stateChanged && !volumeChanged && !playChanged) return state
+        state = state.copy(playback = nextPlayback)
+        if (volumeChanged) applyVolume()
+        if (playChanged) {
+            if (state.playback.isPlaying) {
+                when {
+                    backendPrepared && state.activeSurfaceOwner != null -> {
+                        runCatching { backend.start() }
+                        state = state.copy(status = PlaybackStatus.PLAYING)
+                    }
+                    backendPrepared -> state = state.copy(status = PlaybackStatus.READY)
+                    else -> state = state.copy(status = PlaybackStatus.PREPARING)
+                }
+            } else {
+                runCatching { backend.pause() }
+                state = state.copy(status = PlaybackStatus.PAUSED)
+            }
+        }
+        notifyState()
+        return state
+    }
+
+    fun release() {
+        surfaces.clear()
+        backendPrepared = false
+        runCatching { backend.release() }
+        state = state.copy(
+            status = PlaybackStatus.IDLE,
+            activeSurfaceOwner = null,
+        )
+        notifyState()
+    }
+
+    private fun prepareSourceInternal(source: MediaSource, pendingSeek: Long?) {
+        backendPrepared = false
+        pendingSeekMs = pendingSeek
+        state = state.copy(
+            source = source,
+            status = PlaybackStatus.PREPARING,
+            errorMessage = null,
+        )
+        runCatching {
+            backend.setSource(source)
+            applyVolume()
+            backend.prepare()
+        }.onFailure { exc ->
+            val message = exc.message ?: "Failed to prepare media source"
+            state = state.copy(
+                status = PlaybackStatus.ERROR,
+                errorMessage = message,
+                selection = state.selection.copy(
+                    error = LocalMediaSelectionError.URI_UNREADABLE,
+                    detail = message,
+                ),
+            )
+        }
+    }
+
+    private fun applyVolume() {
+        runCatching { backend.setVolume(state.playback.effectiveVolume(attentionNeeded)) }
+    }
+
+    private fun notifyState() {
+        onStateChanged(state)
+    }
+}

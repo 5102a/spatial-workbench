@@ -1,27 +1,20 @@
 package com.spatialworkbench.agentworkbench.content
 
-import android.graphics.SurfaceTexture
-import android.media.MediaPlayer
-import android.net.Uri
-import android.view.Surface
-import android.view.TextureView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -29,14 +22,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TextField
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
-import com.spatialworkbench.agentworkbench.R
+import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
 import com.spatialworkbench.agentworkbench.i18n.WorkbenchLocalizer
 import com.spatialworkbench.agentworkbench.input.InputTargetEndpoint
+import com.spatialworkbench.agentworkbench.media.CinemaModeSession
+import com.spatialworkbench.agentworkbench.media.CinemaModeUi
+import com.spatialworkbench.agentworkbench.media.CinemaPlaybackEngine
+import com.spatialworkbench.agentworkbench.media.CinemaPresentationMode
+import com.spatialworkbench.agentworkbench.media.CinemaVideoSurface
+import com.spatialworkbench.agentworkbench.media.LocalMediaSelectionControls
+import com.spatialworkbench.agentworkbench.media.rememberLocalMediaPicker
 import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
 import com.spatialworkbench.agentworkbench.spatialkit.GlassButtonVariant
@@ -50,108 +49,38 @@ import com.spatialworkbench.agentworkbench.workspace.CinemaAspectRatio
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerId
 import kotlin.math.roundToInt
-import kotlinx.coroutines.delay
 
 /**
  * Independent, movable and resizable Spatial Cinema entertainment window.
- * Plays hardware-decoded video (built-in H.264 sample or custom HTTP/HLS/NAS URL) with
- * aspect-ratio lock (16:9 / 21:9), VR Theater Dimming linkage, and AI-alert audio ducking.
+ * Plays hardware-decoded video (built-in H.264 sample, authorized local document, or custom
+ * HTTP/HLS/NAS URL) through the process-scoped single-player engine shared with the embedded
+ * Cinema Theater deck. Supports local SAF selection with retry/exit errors, aspect-ratio lock
+ * (16:9 / 21:9), VR Theater Dimming linkage, audio ducking, and Cinema Mode enter/exit.
  */
 @Composable
 fun CinemaPlayerWindow() {
     val context = LocalContext.current
     val navigator = LocalSpatialNavigator.current
+    val coroutineScope = rememberCoroutineScope()
     val state by SpatialWorkspaceStore.state.collectAsState()
+    val engine = remember(context) { CinemaPlaybackEngine.ensureInitialized(context) }
+    val mediaState by engine.mediaState.collectAsState()
+    val cinemaMode by CinemaModeSession.state.collectAsState()
     val strings = remember(state.language) { WorkbenchLocalizer.stringsFor(state.language) }
     val summary = remember(state) { AppRuntimeSummary.from(state) }
     val cinema = state.cinemaState
+    val isZh = strings.language == ResolvedLanguage.ZH_CN
 
     var urlDraft by remember(cinema.sourceUrl) { mutableStateOf(cinema.sourceUrl) }
-    var mediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
-    var isPrepared by remember { mutableStateOf(false) }
-    var surfaceReady by remember { mutableStateOf<Surface?>(null) }
-    var playbackError by remember { mutableStateOf<String?>(null) }
 
     val attentionNeeded = summary.health == AppHealthState.ATTENTION_NEEDED ||
         summary.health == AppHealthState.INTERRUPTED
     val effectiveVolume = cinema.effectiveVolume(attentionNeeded)
+    val playbackError = mediaState.errorMessage
+    val pickLocalMedia = rememberLocalMediaPicker(engine, ownerId = "cinema_window")
 
-    // Sync play/pause & ducked volume with live MediaPlayer instance once prepared.
-    LaunchedEffect(mediaPlayer, isPrepared, cinema.isPlaying, effectiveVolume) {
-        val player = mediaPlayer ?: return@LaunchedEffect
-        if (!isPrepared) return@LaunchedEffect
-        runCatching {
-            player.setVolume(effectiveVolume, effectiveVolume)
-            if (cinema.isPlaying && !player.isPlaying) {
-                player.start()
-            } else if (!cinema.isPlaying && player.isPlaying) {
-                player.pause()
-            }
-        }
-    }
-
-    // Periodically sample playback position for timeline readout.
-    LaunchedEffect(mediaPlayer, isPrepared, cinema.isPlaying) {
-        while (true) {
-            delay(500)
-            val player = mediaPlayer
-            if (player != null && isPrepared) {
-                runCatching {
-                    val pos = player.currentPosition.toLong()
-                    val dur = player.duration.toLong().coerceAtLeast(1000L)
-                    SpatialWorkspaceStore.dispatch(
-                        WorkspaceAction.UpdateCinemaState { it.copy(positionMs = pos, durationMs = dur) },
-                    )
-                }
-            }
-        }
-    }
-
-    // Rebuild MediaPlayer whenever surface or sourceUrl changes.
-    DisposableEffect(surfaceReady, cinema.sourceUrl) {
-        val surf = surfaceReady
-        var created: MediaPlayer? = null
-        isPrepared = false
-        if (surf != null) {
-            playbackError = null
-            created = MediaPlayer().apply {
-                setSurface(surf)
-                isLooping = true
-                setOnPreparedListener { mp ->
-                    isPrepared = true
-                    playbackError = null
-                    mp.setVolume(effectiveVolume, effectiveVolume)
-                    if (cinema.isPlaying) mp.start()
-                }
-                setOnErrorListener { _, what, extra ->
-                    if (what != -38) {
-                        playbackError = "MediaPlayer error ($what/$extra)"
-                    }
-                    true
-                }
-                runCatching {
-                    if (cinema.sourceUrl.isBlank()) {
-                        val rawUri = Uri.parse("android.resource://${context.packageName}/${R.raw.demo_cinema}")
-                        setDataSource(context, rawUri)
-                    } else {
-                        setDataSource(cinema.sourceUrl)
-                    }
-                    prepareAsync()
-                }.onFailure { exc ->
-                    playbackError = exc.message ?: "Failed to load video"
-                }
-            }
-            mediaPlayer = created
-        }
-        onDispose {
-            runCatching {
-                created?.stop()
-                created?.release()
-            }
-            if (mediaPlayer === created) {
-                mediaPlayer = null
-            }
-        }
+    LaunchedEffect(attentionNeeded) {
+        engine.setAttentionNeeded(attentionNeeded)
     }
 
     SpatialThemeProvider(
@@ -160,200 +89,172 @@ fun CinemaPlayerWindow() {
     ) {
         val tokens = LocalSpatialThemeTokens.current
         SpatialPanelScaffold(paddingDp = 18.dp) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "${strings.cinemaTitle} · ${cinema.activeTitle}",
-                    color = tokens.primaryText.toComposeColor(),
-                    style = PicoTheme.typography.titleMedium,
-                )
-                val volPct = (effectiveVolume * 100f).roundToInt()
-                Text(
-                    text = "${cinema.aspectRatio.label} · ${formatSeconds(cinema.positionMs)} / ${formatSeconds(cinema.durationMs)} · Vol $volPct% · ${strings.healthLabel(summary.health)}",
-                    color = tokens.secondaryText.toComposeColor(),
-                    style = PicoTheme.typography.labelSmall,
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "${strings.cinemaTitle} · ${cinema.activeTitle}",
+                        color = tokens.primaryText.toComposeColor(),
+                        style = PicoTheme.typography.titleMedium,
+                    )
+                    val volPct = (effectiveVolume * 100f).roundToInt()
+                    Text(
+                        text = "${cinema.aspectRatio.label} · ${formatSeconds(cinema.positionMs)} / ${formatSeconds(cinema.durationMs)} · Vol $volPct% · ${strings.healthLabel(summary.health)}",
+                        color = tokens.secondaryText.toComposeColor(),
+                        style = PicoTheme.typography.labelSmall,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SpatialGlassButton(
+                        text = if (cinema.isPlaying) strings.pauseButton else strings.playButton,
+                        variant = GlassButtonVariant.PRIMARY,
+                        compact = true,
+                        onClick = {
+                            SpatialWorkspaceStore.dispatch(
+                                WorkspaceAction.SetInputFocusEndpoint(InputTargetEndpoint.CINEMA_PLAYER),
+                            )
+                            engine.togglePlayPause()
+                        },
+                    )
+                    SpatialGlassButton(
+                        text = cinema.aspectRatio.label,
+                        variant = GlassButtonVariant.SECONDARY,
+                        compact = true,
+                        onClick = {
+                            val nextAspect = if (cinema.aspectRatio == CinemaAspectRatio.WIDESCREEN_16_9) {
+                                CinemaAspectRatio.CINEMASCOPE_21_9
+                            } else {
+                                CinemaAspectRatio.WIDESCREEN_16_9
+                            }
+                            engine.setAspectRatio(nextAspect)
+                        },
+                    )
+                    SpatialGlassButton(
+                        text = if (cinema.theaterDimming) strings.theaterDimOn else strings.theaterDimOff,
+                        variant = if (cinema.theaterDimming) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
+                        compact = true,
+                        onClick = {
+                            engine.setTheaterDimming(!cinema.theaterDimming)
+                        },
+                    )
+                    SpatialGlassButton(
+                        text = if (cinema.audioDuckingEnabled) strings.duckingOn else strings.duckingOff,
+                        variant = if (cinema.audioDuckingEnabled) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
+                        compact = true,
+                        onClick = {
+                            engine.setAudioDuckingEnabled(!cinema.audioDuckingEnabled)
+                        },
+                    )
+                    val inCinema = cinemaMode.mode == CinemaPresentationMode.CINEMA
+                    SpatialGlassButton(
+                        text = if (inCinema) {
+                            if (isZh) "返回工作布局" else "Back to Work"
+                        } else {
+                            if (isZh) "影院模式" else "Cinema Mode"
+                        },
+                        variant = if (inCinema) GlassButtonVariant.SELECTED else GlassButtonVariant.SECONDARY,
+                        compact = true,
+                        onClick = {
+                            if (inCinema) {
+                                CinemaModeUi.exit(navigator, coroutineScope)
+                            } else {
+                                CinemaModeUi.enter(navigator, coroutineScope)
+                            }
+                        },
+                    )
+                    SpatialGlassButton(
+                        text = strings.closeButton,
+                        variant = GlassButtonVariant.SUBTLE,
+                        compact = true,
+                        onClick = {
+                            SpatialWorkspaceStore.dispatch(
+                                WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.CINEMA_PLAYER_PLANAR),
+                            )
+                            navigator.closeWindowContainer()
+                        },
+                    )
+                }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+
+            LocalMediaSelectionControls(
+                mediaState = mediaState,
+                isZh = isZh,
+                onPick = pickLocalMedia,
+                onRetry = pickLocalMedia,
+                onDismissError = { engine.dismissSelectionError() },
+            )
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0xFF07090F)),
+                contentAlignment = Alignment.Center,
+            ) {
+                CinemaVideoSurface(
+                    ownerId = "cinema_window",
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(cinema.aspectRatio.ratio, matchHeightConstraintsFirst = true),
+                )
+                if (playbackError != null) {
+                    Text(
+                        text = playbackError.orEmpty(),
+                        color = Color(0xFFFCA5A5),
+                        style = PicoTheme.typography.labelMedium,
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 SpatialGlassButton(
-                    text = if (cinema.isPlaying) strings.pauseButton else strings.playButton,
+                    text = "-2s",
+                    variant = GlassButtonVariant.SUBTLE,
+                    compact = true,
+                    onClick = { engine.seekBy(-2000L) },
+                )
+                SpatialGlassButton(
+                    text = "+2s",
+                    variant = GlassButtonVariant.SUBTLE,
+                    compact = true,
+                    onClick = { engine.seekBy(2000L) },
+                )
+                SpatialGlassButton(
+                    text = "Vol-",
+                    variant = GlassButtonVariant.SUBTLE,
+                    compact = true,
+                    onClick = { engine.setVolume(cinema.volume - 0.2f) },
+                )
+                SpatialGlassButton(
+                    text = "Vol+",
+                    variant = GlassButtonVariant.SUBTLE,
+                    compact = true,
+                    onClick = { engine.setVolume(cinema.volume + 0.2f) },
+                )
+                TextField(
+                    value = urlDraft,
+                    onValueChange = { urlDraft = it },
+                    placeholder = { Text(strings.cinemaUrlPlaceholder, color = tokens.secondaryText.toComposeColor()) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                SpatialGlassButton(
+                    text = strings.loadUrlButton,
                     variant = GlassButtonVariant.PRIMARY,
                     compact = true,
                     onClick = {
-                        SpatialWorkspaceStore.dispatch(
-                            WorkspaceAction.SetInputFocusEndpoint(InputTargetEndpoint.CINEMA_PLAYER),
-                        )
-                        SpatialWorkspaceStore.dispatch(
-                            WorkspaceAction.UpdateCinemaState { it.copy(isPlaying = !it.isPlaying) },
-                        )
-                    },
-                )
-                SpatialGlassButton(
-                    text = cinema.aspectRatio.label,
-                    variant = GlassButtonVariant.SECONDARY,
-                    compact = true,
-                    onClick = {
-                        val nextAspect = if (cinema.aspectRatio == CinemaAspectRatio.WIDESCREEN_16_9) {
-                            CinemaAspectRatio.CINEMASCOPE_21_9
-                        } else {
-                            CinemaAspectRatio.WIDESCREEN_16_9
-                        }
-                        SpatialWorkspaceStore.dispatch(
-                            WorkspaceAction.UpdateCinemaState { it.copy(aspectRatio = nextAspect) },
-                        )
-                    },
-                )
-                SpatialGlassButton(
-                    text = if (cinema.theaterDimming) strings.theaterDimOn else strings.theaterDimOff,
-                    variant = if (cinema.theaterDimming) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
-                    compact = true,
-                    onClick = {
-                        SpatialWorkspaceStore.dispatch(
-                            WorkspaceAction.UpdateCinemaState { it.copy(theaterDimming = !it.theaterDimming) },
-                        )
-                    },
-                )
-                SpatialGlassButton(
-                    text = if (cinema.audioDuckingEnabled) strings.duckingOn else strings.duckingOff,
-                    variant = if (cinema.audioDuckingEnabled) GlassButtonVariant.SELECTED else GlassButtonVariant.SUBTLE,
-                    compact = true,
-                    onClick = {
-                        SpatialWorkspaceStore.dispatch(
-                            WorkspaceAction.UpdateCinemaState { it.copy(audioDuckingEnabled = !it.audioDuckingEnabled) },
-                        )
-                    },
-                )
-                SpatialGlassButton(
-                    text = strings.closeButton,
-                    variant = GlassButtonVariant.SUBTLE,
-                    compact = true,
-                    onClick = {
-                        SpatialWorkspaceStore.dispatch(
-                            WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.CINEMA_PLAYER_PLANAR),
-                        )
-                        navigator.closeWindowContainer()
+                        engine.loadNetworkUrl(urlDraft.trim())
                     },
                 )
             }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .clip(RoundedCornerShape(16.dp))
-                .background(Color(0xFF07090F)),
-            contentAlignment = Alignment.Center,
-        ) {
-            AndroidView(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(cinema.aspectRatio.ratio, matchHeightConstraintsFirst = true),
-                factory = { ctx ->
-                    TextureView(ctx).apply {
-                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                surfaceReady = Surface(st)
-                            }
-
-                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
-
-                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                surfaceReady?.release()
-                                surfaceReady = null
-                                return true
-                            }
-
-                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
-                        }
-                    }
-                },
-            )
-            if (playbackError != null) {
-                Text(
-                    text = playbackError.orEmpty(),
-                    color = Color(0xFFFCA5A5),
-                    style = PicoTheme.typography.labelMedium,
-                )
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SpatialGlassButton(
-                text = "-2s",
-                variant = GlassButtonVariant.SUBTLE,
-                compact = true,
-                onClick = {
-                    runCatching {
-                        val mp = mediaPlayer ?: return@runCatching
-                        mp.seekTo((mp.currentPosition - 2000).coerceAtLeast(0))
-                    }
-                },
-            )
-            SpatialGlassButton(
-                text = "+2s",
-                variant = GlassButtonVariant.SUBTLE,
-                compact = true,
-                onClick = {
-                    runCatching {
-                        val mp = mediaPlayer ?: return@runCatching
-                        mp.seekTo((mp.currentPosition + 2000).coerceAtMost(mp.duration))
-                    }
-                },
-            )
-            SpatialGlassButton(
-                text = "Vol-",
-                variant = GlassButtonVariant.SUBTLE,
-                compact = true,
-                onClick = {
-                    SpatialWorkspaceStore.dispatch(
-                        WorkspaceAction.UpdateCinemaState { it.copy(volume = (it.volume - 0.2f).coerceAtLeast(0f)) },
-                    )
-                },
-            )
-            SpatialGlassButton(
-                text = "Vol+",
-                variant = GlassButtonVariant.SUBTLE,
-                compact = true,
-                onClick = {
-                    SpatialWorkspaceStore.dispatch(
-                        WorkspaceAction.UpdateCinemaState { it.copy(volume = (it.volume + 0.2f).coerceAtMost(1f)) },
-                    )
-                },
-            )
-            TextField(
-                value = urlDraft,
-                onValueChange = { urlDraft = it },
-                placeholder = { Text(strings.cinemaUrlPlaceholder, color = tokens.secondaryText.toComposeColor()) },
-                singleLine = true,
-                modifier = Modifier.weight(1f),
-            )
-            SpatialGlassButton(
-                text = strings.loadUrlButton,
-                variant = GlassButtonVariant.PRIMARY,
-                compact = true,
-                onClick = {
-                    val trimmed = urlDraft.trim()
-                    SpatialWorkspaceStore.dispatch(
-                        WorkspaceAction.UpdateCinemaState {
-                            it.copy(
-                                sourceUrl = trimmed,
-                                activeTitle = if (trimmed.isEmpty()) "Spatial Cinema Demo (H.264)" else trimmed.takeLast(28),
-                                isPlaying = true,
-                            )
-                        },
-                    )
-                },
-            )
-        }
         }
     }
 }

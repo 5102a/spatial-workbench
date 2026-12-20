@@ -3,6 +3,8 @@ package com.spatialworkbench.agentworkbench.platform
 import android.content.Context
 import android.util.Log
 import com.spatialworkbench.agentworkbench.i18n.AppLanguage
+import com.spatialworkbench.agentworkbench.media.SavedPlaybackCodec
+import com.spatialworkbench.agentworkbench.media.SavedPlaybackState
 import com.spatialworkbench.agentworkbench.spatialkit.CenterDeckModule
 import com.spatialworkbench.agentworkbench.spatialkit.CustomLayoutCodec
 import com.spatialworkbench.agentworkbench.spatialkit.CustomLayoutConfig
@@ -59,6 +61,7 @@ object WorkspacePrefsStore {
     private const val KEY_AETHER_RELAY_URL = "aether_relay_url"
     private const val KEY_AETHER_AUTO_CONNECT = "aether_auto_connect"
     private const val KEY_AETHER_AUTOPAIR_MTIME = "aether_autopair_mtime"
+    private const val KEY_CINEMA_MEDIA_SNAPSHOT = "cinema_media_snapshot_v1"
     private const val AUTOPAIR_FILENAME = "aether_autopair.json"
 
     data class RestoredAetherTarget(
@@ -96,6 +99,7 @@ object WorkspacePrefsStore {
         val streamControlMode: StreamControlMode,
         val longPinchRightClickEnabled: Boolean,
         val hybridOverlayMode: Boolean,
+        val savedPlayback: SavedPlaybackState? = null,
     )
 
     fun load(context: Context): RestoredPrefs {
@@ -148,6 +152,7 @@ object WorkspacePrefsStore {
             ?: StreamControlMode.EYE_GAZE_PINCH
         val longPinchRight = prefs.getBoolean(KEY_LONG_PINCH_RIGHT_CLICK, true)
         val hybridOverlay = prefs.getBoolean(KEY_HYBRID_OVERLAY_MODE, false)
+        val savedPlayback = SavedPlaybackCodec.decode(prefs.getString(KEY_CINEMA_MEDIA_SNAPSHOT, null))
         return RestoredPrefs(
             language = lang,
             theme = theme,
@@ -175,6 +180,7 @@ object WorkspacePrefsStore {
             streamControlMode = controlMode,
             longPinchRightClickEnabled = longPinchRight,
             hybridOverlayMode = hybridOverlay,
+            savedPlayback = savedPlayback,
         )
     }
 
@@ -206,6 +212,14 @@ object WorkspacePrefsStore {
             .putBoolean(KEY_LONG_PINCH_RIGHT_CLICK, state.longPinchRightClickEnabled)
             .putBoolean(KEY_HYBRID_OVERLAY_MODE, state.hybridOverlayMode)
             .apply {
+                val encodedPlayback = SavedPlaybackCodec.encode(
+                    com.spatialworkbench.agentworkbench.media.CinemaPlaybackMapping.savedFromPlayback(state.cinemaState),
+                )
+                if (encodedPlayback != null) {
+                    putString(KEY_CINEMA_MEDIA_SNAPSHOT, encodedPlayback)
+                } else {
+                    remove(KEY_CINEMA_MEDIA_SNAPSHOT)
+                }
                 if (state.wingCurveDegreesOverride != null) {
                     putFloat(KEY_WING_CURVE_DEG, state.wingCurveDegreesOverride!!)
                 } else {

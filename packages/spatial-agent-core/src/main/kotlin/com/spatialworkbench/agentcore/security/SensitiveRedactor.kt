@@ -186,9 +186,14 @@ object SensitiveRedactor {
     private fun urlBodyStart(cleaned: String): Int {
         var i = 0
         while (i < cleaned.length) {
-            val ch = cleaned[i]
-            if (ch == '\uFEFF' || Character.isWhitespace(ch) || Character.isSpaceChar(ch) || Character.isISOControl(ch)) {
-                i++
+            val cp = cleaned.codePointAt(i)
+            val leading = cp == '\uFEFF'.code ||
+                Character.isWhitespace(cp) ||
+                Character.isSpaceChar(cp) ||
+                Character.isISOControl(cp) ||
+                Character.getType(cp) == Character.FORMAT.toInt()
+            if (leading) {
+                i += Character.charCount(cp)
             } else {
                 break
             }

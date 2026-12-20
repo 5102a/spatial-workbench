@@ -293,6 +293,40 @@ class SpatialMcpClientSecurityTest {
     }
 
     @Test
+    fun redactsEndpointUrlUserInfoWithLeadingUnicodeFormatChars() {
+        val transport = RecordingTransport(defaultHandler())
+        val resolver = RecordingResolver()
+        val formatLeading = listOf(
+            "\u200B",
+            "\u200C",
+            "\u200D",
+            "\u2060",
+            "\u180E",
+            "\uFEFF",
+            "\uD80D\uDC30",
+        )
+        for (prefix in formatLeading) {
+            val info = SpatialMcpClient.inspectServer(
+                ConfiguredMcpServer(
+                    "lead",
+                    prefix + "https://svc-user:svc-pass@mcp.example.com/mcp?token=cfSecret9",
+                ),
+                transport,
+                resolver,
+            )
+            assertFalse(info.connected)
+            assertEquals("https://[REDACTED]@mcp.example.com/mcp?token=[REDACTED]", info.endpointUrl)
+            assertFalse("Leaked user in ${info.endpointUrl}", info.endpointUrl.contains("svc-user"))
+            assertFalse("Leaked pass in ${info.endpointUrl}", info.endpointUrl.contains("svc-pass"))
+            assertFalse("Leaked token in ${info.endpointUrl}", info.endpointUrl.contains("cfSecret9"))
+            assertFalse("Leaked user in error ${info.error}", info.error.orEmpty().contains("svc-user"))
+            assertFalse("Leaked pass in error ${info.error}", info.error.orEmpty().contains("svc-pass"))
+            assertEquals(0, transport.calls.size)
+            assertEquals(0, resolver.queried.size)
+        }
+    }
+
+    @Test
     fun readErrorSnippetRedactsCrossBoundaryTokensBeforeTruncating() {
         val skSecret = "sk-" + "abcdefghijklmnop1234"
         val skRaw = "A".repeat(250) + skSecret
@@ -358,6 +392,38 @@ class SpatialMcpClientSecurityTest {
         assertFalse(capSnippet.contains("sk-"))
         assertFalse(capSnippet.contains("sk-a"))
         assertTrue(capSnippet.startsWith("token=[REDACTED]"))
+    }
+
+    @Test
+    fun readErrorSnippetDropsIncompleteTokenTailRegardlessOfDelimiter() {
+        val header = (0 until 12).joinToString("&") { "token=" + "A".repeat(1378) }
+        val redactedTokens = (0 until 12).joinToString("&") { "token=[REDACTED]" }
+        val shortPrefix = "sk-" + "abcdefghijklmno"
+        val continuation = "pqrstuvwxyz0123456789"
+        val delimiters = listOf("(", ":", "[", "{", "|", "/", ">")
+        for (delimiter in delimiters) {
+            val head = header + " Z" + delimiter
+            assertEquals(16_640, (head + shortPrefix).length)
+            val raw = head + shortPrefix + continuation
+            val snippet = SpatialMcpClient.readErrorSnippet(raw.byteInputStream(), SpatialMcpClient.MAX_ERROR_BYTES)
+            assertTrue(snippet.toByteArray(Charsets.UTF_8).size <= SpatialMcpClient.MAX_ERROR_BYTES)
+            assertFalse("Leaked sk- prefix for delimiter $delimiter: $snippet", snippet.contains("sk-"))
+            assertFalse("Leaked sk body for delimiter $delimiter: $snippet", snippet.contains("abcdefghijklmno"))
+            assertFalse(snippet.contains("\uFFFD"))
+            assertEquals(redactedTokens + " Z" + delimiter, snippet)
+        }
+
+        val bearerHead = header + " ZZZZZZ:"
+        val bearerTail = "Bearer secret"
+        assertEquals(16_640, (bearerHead + bearerTail).length)
+        val bearerSnippet = SpatialMcpClient.readErrorSnippet(
+            (bearerHead + bearerTail + continuation).byteInputStream(),
+            SpatialMcpClient.MAX_ERROR_BYTES,
+        )
+        assertTrue(bearerSnippet.toByteArray(Charsets.UTF_8).size <= SpatialMcpClient.MAX_ERROR_BYTES)
+        assertFalse("Leaked partial bearer token: $bearerSnippet", bearerSnippet.contains("secret"))
+        assertFalse("Leaked Bearer prefix: $bearerSnippet", bearerSnippet.contains("Bearer"))
+        assertEquals(redactedTokens + " ZZZZZZ:", bearerSnippet)
     }
 
     @Test

@@ -86,8 +86,12 @@ object SpatialMcpClient {
     internal const val MAX_ERROR_BYTES: Int = 256
     private const val ERROR_SNIPPET_BOUNDARY_SLACK_BYTES: Int = 1_024
     private const val ERROR_SNIPPET_MAX_EXTRA_READ_BYTES: Int = 16_384
+    // Matches a token prefix that may have been cut mid-token by the hard read cap, anchored at
+    // the tail regardless of the preceding delimiter (any character that is not part of a token
+    // body, including `(`, `:`, `[`, `{`, `|`, `/`, `>`). Threshold lengths stay one character
+    // below the complete-token patterns in SensitiveRedactor so no prefix gap can leak.
     private val INCOMPLETE_TOKEN_TAIL = Regex(
-        "(?i)(^|[\\s&;,?\"'=])(?:sk(?:-[A-Za-z0-9_-]{0,15})?|gh(?:[pousr]_(?:[A-Za-z0-9]{0,19})?)?|AK(?:I(?:A[0-9A-Z]{0,15})?)?|Bearer(?:\\s+[A-Za-z0-9._~+/=-]{0,7})?|eyJ[A-Za-z0-9_.-]*)$",
+        "(?i)(?<![A-Za-z0-9_-])(?:sk(?:-[A-Za-z0-9_-]{0,15})?|gh(?:[pousr]_(?:[A-Za-z0-9]{0,19})?)?|AK(?:I(?:A[0-9A-Z]{0,15})?)?|Bearer(?:\\s+[A-Za-z0-9._~+/=-]{0,7})?|eyJ[A-Za-z0-9_.-]*)$",
     )
     internal const val CONNECT_TIMEOUT_MS: Int = 8_000
     internal const val READ_TIMEOUT_MS: Int = 20_000
@@ -685,7 +689,7 @@ object SpatialMcpClient {
         if (a > Int.MAX_VALUE - b) Int.MAX_VALUE else a + b
 
     private fun dropIncompleteTokenTail(text: String): String =
-        INCOMPLETE_TOKEN_TAIL.replace(text) { m -> m.groupValues[1] }
+        INCOMPLETE_TOKEN_TAIL.replace(text, "")
 
     private fun decodeUtf8DroppingIncomplete(bytes: ByteArray): String {
         val decoder = StandardCharsets.UTF_8.newDecoder()

@@ -988,6 +988,56 @@ class PiAgentCoreTest {
     }
 
     @Test
+    fun m13SensitiveRedactorStripsLeadingUnicodeFormatCharsBeforeUrlUserInfo() {
+        val formatLeading = listOf(
+            "\u200B",
+            "\u200C",
+            "\u200D",
+            "\u2060",
+            "\u180E",
+            "\uFEFF",
+            "\u00AD",
+            "\u200E",
+            "\uD80D\uDC30",
+        )
+        for (prefix in formatLeading) {
+            val label = "U+%04X".format(prefix.codePointAt(0))
+            val rawUrl = prefix + "https://svc-user:svc-pass@mcp.example.com:8443/rpc?token=cfTok1&v=1#frag"
+            val redacted = SensitiveRedactor.redactUrl(rawUrl)
+            assertEquals(
+                "Unexpected redaction for leading $label",
+                "https://[REDACTED]@mcp.example.com:8443/rpc?token=[REDACTED]&v=1#frag",
+                redacted,
+            )
+            assertFalse("Leaked user for $label", redacted.contains("svc-user"))
+            assertFalse("Leaked pass for $label", redacted.contains("svc-pass"))
+            assertFalse("Leaked token for $label", redacted.contains("cfTok1"))
+
+            assertEquals(
+                "Unexpected protocol-relative redaction for $label",
+                "//[REDACTED]@mcp.example.com/rpc",
+                SensitiveRedactor.redactUrl(prefix + "//svc-user:svc-pass@mcp.example.com/rpc"),
+            )
+
+            val preview = SensitiveRedactor.redactArgsJson(
+                "web.fetch",
+                "{\"url\":\"${prefix}https://svc-user:svc-pass@mcp.example.com/rpc?token=cfTok2\"}",
+            )
+            assertFalse("Leaked user in $preview", preview.contains("svc-user"))
+            assertFalse("Leaked pass in $preview", preview.contains("svc-pass"))
+            assertFalse("Leaked token in $preview", preview.contains("cfTok2"))
+            assertTrue(
+                "Missing redacted URL in $preview",
+                preview.contains("https://[REDACTED]@mcp.example.com/rpc?token=[REDACTED]"),
+            )
+        }
+        assertEquals(
+            "https://mcp.example.com:8443/rpc?v=1#frag",
+            SensitiveRedactor.redactUrl("https://mcp.example.com:8443/rpc?v=1#frag"),
+        )
+    }
+
+    @Test
     fun m5SanitizeApprovalWireDataRecursesIntoArraysAndNormalizesKeys() {
         val runtime = PiAgentRuntime(
             initialConfig = PiAgentConfig(llmConfig = LlmEndpointConfig(apiKey = "")),

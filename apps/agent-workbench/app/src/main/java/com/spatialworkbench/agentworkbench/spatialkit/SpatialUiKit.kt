@@ -194,6 +194,107 @@ object SpatialPrimitiveTokens {
         val base = typography(SpatialTypographyRoleV2.CONTROL)
         return textStyle(base.copy(fontSizeSp = control.fontSizeSp))
     }
+
+    /**
+     * v2-token panel (chrome shell) recipe. WP-02A replaced the raw `22.dp` default and the legacy
+     * v1 `compactDensity` gate with this recipe: [SpatialDensityV2] is the only density input and
+     * every value comes from [SpatialDesignTokensV2].
+     */
+    fun panelRecipe(density: SpatialDensityV2): SpatialPanelRecipeV2 {
+        val spacing = SpatialDesignTokensV2.spacing
+        val radii = SpatialDesignTokensV2.radii
+        return when (density) {
+            SpatialDensityV2.REGULAR -> SpatialPanelRecipeV2(
+                paddingXDp = spacing.cardPadLgDp,
+                paddingYDp = spacing.cardPadSmDp,
+                contentSpacingDp = spacing.cardPadSmDp,
+                cornerRadiusDp = radii.cardLgDp,
+            )
+
+            SpatialDensityV2.COMPACT -> SpatialPanelRecipeV2(
+                paddingXDp = spacing.cardPadSmDp,
+                paddingYDp = spacing.bentoGridGapMobileDp,
+                contentSpacingDp = spacing.bentoGridGapMobileDp,
+                cornerRadiusDp = radii.cardLgDp,
+            )
+        }
+    }
+
+    /** v2-token card (bento card) recipe; replaces the raw `16.dp` default and the v1 gate. */
+    fun cardRecipe(density: SpatialDensityV2): SpatialCardRecipeV2 {
+        val spacing = SpatialDesignTokensV2.spacing
+        val radii = SpatialDesignTokensV2.radii
+        return when (density) {
+            SpatialDensityV2.REGULAR -> SpatialCardRecipeV2(
+                contentPaddingDp = spacing.cardPadSmDp,
+                contentSpacingDp = spacing.siblingControlsDp,
+                cornerRadiusDp = radii.cardMdDp,
+            )
+
+            SpatialDensityV2.COMPACT -> SpatialCardRecipeV2(
+                contentPaddingDp = spacing.cardPadSmDp,
+                contentSpacingDp = spacing.inlineIconTextDp,
+                cornerRadiusDp = radii.cardMdDp,
+            )
+        }
+    }
+}
+
+/**
+ * Explicit v2 density input for the panel/card recipes.
+ *
+ * v2 ships no density token, so WP-02A stops reading the legacy v1 `compactDensity` and
+ * `useAccentTopBar` flags and takes an explicit parameter instead. Page-level density and
+ * accent-bar decisions belong to WP-03.
+ */
+enum class SpatialDensityV2 { REGULAR, COMPACT }
+
+/** v2-token panel recipe: chrome shell padding, content gap and corner radius. */
+data class SpatialPanelRecipeV2(
+    val paddingXDp: Int,
+    val paddingYDp: Int,
+    val contentSpacingDp: Int,
+    val cornerRadiusDp: Int,
+)
+
+/** v2-token card recipe: content padding, content gap and corner radius. */
+data class SpatialCardRecipeV2(
+    val contentPaddingDp: Int,
+    val contentSpacingDp: Int,
+    val cornerRadiusDp: Int,
+)
+
+/**
+ * WP-00 decision 1: the six legacy themes are migration-period compatibility aliases of the v2 dual
+ * mode, not six independent palettes.
+ *
+ * This table is the single app-side statement of that mapping and must stay equal to
+ * [SpatialDesignSystemRegistry.resolveV2Theme] (asserted by `SpatialUiKitTokenTest`). Rendering six
+ * alias tiles is a temporary presentation: whether the selector keeps six tiles or becomes a
+ * dual-mode control is WP-03's decision.
+ */
+object SpatialThemeAliasesV2 {
+    val LEGACY_TO_V2: Map<SpatialUiThemeId, SpatialDesignThemeV2> = mapOf(
+        SpatialUiThemeId.ALPINE_GLASS to SpatialDesignThemeV2.SPATIAL_DARK,
+        SpatialUiThemeId.MIDNIGHT_COCKPIT to SpatialDesignThemeV2.SPATIAL_DARK,
+        SpatialUiThemeId.CYBER_HUD to SpatialDesignThemeV2.SPATIAL_DARK,
+        SpatialUiThemeId.MR_ADAPTIVE to SpatialDesignThemeV2.SPATIAL_DARK,
+        SpatialUiThemeId.WARM_ATELIER to SpatialDesignThemeV2.PORCELAIN_LIGHT,
+        SpatialUiThemeId.ZEN_PAPER to SpatialDesignThemeV2.PORCELAIN_LIGHT,
+    )
+
+    val dualModes: List<SpatialDesignThemeV2> = listOf(
+        SpatialDesignThemeV2.SPATIAL_DARK,
+        SpatialDesignThemeV2.PORCELAIN_LIGHT,
+    )
+
+    fun v2ThemeFor(themeId: SpatialUiThemeId): SpatialDesignThemeV2 = LEGACY_TO_V2.getValue(themeId)
+
+    fun v2TokensFor(themeId: SpatialUiThemeId): SpatialThemeTokensV2 =
+        SpatialDesignTokensV2.themeFor(v2ThemeFor(themeId))
+
+    fun aliasesFor(theme: SpatialDesignThemeV2): List<SpatialUiThemeId> =
+        LEGACY_TO_V2.filterValues { it == theme }.keys.toList()
 }
 
 /** Pure interaction state resolver shared by buttons, segments, tabs and toggle rows. */
@@ -466,28 +567,29 @@ private val SpatialPillShape = RoundedCornerShape(percent = 50)
  * Flagship PICO OS 6 anti-glare smoked-glass container shell combining hardware `Material.Thick`
  * frosted blur with a deep, even smoked tint (no milky white washout) and restrained hairline rim
  * so typography stays razor-sharp against bright 8K alpine snow or MR passthrough rooms.
+ *
+ * Density is an explicit v2 input: [density] selects a [SpatialPrimitiveTokens.panelRecipe] built
+ * only from [SpatialDesignTokensV2]. The legacy v1 `compactDensity` / `useAccentTopBar` flags no
+ * longer gate this primitive (WP-02A); [accentTopBar] is an explicit opt-in and page-level density
+ * and accent-bar decisions belong to WP-03. An explicit [paddingDp] still wins, so existing callers
+ * keep their values; the default padding is now token-derived (18dp horizontal / 14dp vertical).
  */
 @Composable
 fun SpatialPanelScaffold(
     modifier: Modifier = Modifier,
-    paddingDp: Dp = 22.dp,
+    paddingDp: Dp? = null,
     bottomAugmentBar: (@Composable () -> Unit)? = null,
+    density: SpatialDensityV2 = SpatialDensityV2.REGULAR,
+    accentTopBar: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val v2 = LocalSpatialV2Tokens.current
     val colors = v2.colors
-    val legacy = LocalSpatialThemeTokens.current
-    val shape = RoundedCornerShape(SpatialDesignTokensV2.radii.cardLgDp.dp)
-    val effectivePad = if (legacy.compactDensity) {
-        (paddingDp - 4.dp).coerceAtLeast(12.dp)
-    } else {
-        paddingDp
-    }
-    val spacing = if (legacy.compactDensity) {
-        SpatialDesignTokensV2.spacing.bentoGridGapMobileDp.dp
-    } else {
-        SpatialDesignTokensV2.spacing.cardPadSmDp.dp
-    }
+    val recipe = SpatialPrimitiveTokens.panelRecipe(density)
+    val shape = RoundedCornerShape(recipe.cornerRadiusDp.dp)
+    val paddingModifier = paddingDp?.let { Modifier.padding(it) }
+        ?: Modifier.padding(horizontal = recipe.paddingXDp.dp, vertical = recipe.paddingYDp.dp)
+    val spacing = recipe.contentSpacingDp.dp
     val panelBrush = Brush.verticalGradient(
         colors = listOf(
             colors.surface.toComposeColor(alphaScale = 0.94f),
@@ -502,10 +604,10 @@ fun SpatialPanelScaffold(
             .backgroundMaterial(true, Material.Thick)
             .background(panelBrush)
             .border(1.dp, borderColor, shape)
-            .padding(effectivePad),
+            .then(paddingModifier),
         verticalArrangement = Arrangement.spacedBy(spacing),
     ) {
-        if (legacy.useAccentTopBar) {
+        if (accentTopBar) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -559,30 +661,28 @@ fun Modifier.spatialInteractiveHover(
 /**
  * High-legibility smoked-glass interior card with subtle accent rim and zero milky glare wash,
  * plus high-visibility PICO OS 6 eye-gaze focus ring + click interaction when [onClick] is supplied.
+ *
+ * Density is an explicit v2 input: [density] selects a [SpatialPrimitiveTokens.cardRecipe] built
+ * only from [SpatialDesignTokensV2]. The legacy v1 `compactDensity` flag no longer gates this
+ * primitive (WP-02A); an explicit [contentPaddingDp] still wins, so existing callers keep their
+ * values, while the default padding is now token-derived (`cardPadSmDp`).
  */
 @Composable
 fun SpatialGlassCard(
     modifier: Modifier = Modifier,
     accentOverride: Color? = null,
     cornerRadiusDp: Dp? = null,
-    contentPaddingDp: Dp = 16.dp,
+    contentPaddingDp: Dp? = null,
     onClick: (() -> Unit)? = null,
+    density: SpatialDensityV2 = SpatialDensityV2.REGULAR,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val v2 = LocalSpatialV2Tokens.current
     val colors = v2.colors
-    val legacy = LocalSpatialThemeTokens.current
-    val resolvedCorner = cornerRadiusDp ?: SpatialDesignTokensV2.radii.cardMdDp.dp
-    val resolvedPad = if (legacy.compactDensity) {
-        (contentPaddingDp - 3.dp).coerceAtLeast(SpatialDesignTokensV2.spacing.bentoGridGapMobileDp.dp)
-    } else {
-        contentPaddingDp
-    }
-    val contentSpacing = if (legacy.compactDensity) {
-        SpatialDesignTokensV2.spacing.inlineIconTextDp.dp
-    } else {
-        SpatialDesignTokensV2.spacing.siblingControlsDp.dp
-    }
+    val recipe = SpatialPrimitiveTokens.cardRecipe(density)
+    val resolvedCorner = cornerRadiusDp ?: recipe.cornerRadiusDp.dp
+    val resolvedPad = contentPaddingDp ?: recipe.contentPaddingDp.dp
+    val contentSpacing = recipe.contentSpacingDp.dp
     val shape = RoundedCornerShape(resolvedCorner)
     val interactionSource = remember { MutableInteractionSource() }
     val isHovered by interactionSource.collectIsHoveredAsState()
@@ -1089,6 +1189,11 @@ fun SpatialSegmentedControl(
 /**
  * Tab bar with accessible selection semantics: every tab is `Role.Tab` with `selected` state and
  * a visible bottom indicator on the active tab. Uses the v2 control size matrix and motion tokens.
+ *
+ * Verification boundary: the pure resolvers ([SpatialPrimitiveSemantics.tab]) and the source
+ * wiring are unit-tested, but the Compose runtime semantics tree (`Role.Tab` propagation, selected
+ * state readback, indicator visibility at runtime) is NOT verified here — this module has no
+ * `compose-ui-test` / Robolectric dependency. Runtime verification belongs to the WP-08 UI harness.
  */
 @Composable
 fun SpatialTabs(
@@ -1542,6 +1647,10 @@ fun SpatialSectionHeader(
 
 /**
  * Visual color-swatch theme selector tile (zero heavy box border at rest; crisp accent halo when selected).
+ *
+ * The preview colors come from [SpatialThemeAliasesV2], i.e. the legacy id is treated as an alias of
+ * a v2 dual mode (WP-00 decision 1). Aliases of the same mode therefore render identical previews by
+ * design; whether the selector keeps six alias tiles or becomes a dual-mode control is WP-03's call.
  */
 @Composable
 fun SpatialThemeSwatchItem(
@@ -1553,7 +1662,7 @@ fun SpatialThemeSwatchItem(
 ) {
     val v2 = LocalSpatialV2Tokens.current
     val colors = v2.colors
-    val preview = remember(themeId) { SpatialDesignSystemRegistry.resolveV2Tokens(themeId) }
+    val preview = remember(themeId) { SpatialThemeAliasesV2.v2TokensFor(themeId) }
     val previewAccent = preview.colors.accent.toComposeColor()
     val previewFill = preview.colors.bg.toComposeColor()
     val eyeCursorEnabled = LocalEyeGazeCursorEnabled.current

@@ -4,6 +4,7 @@ import android.util.Log
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -17,12 +18,24 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Offline Phosphor Regular v2.1.1 icon scheme for the spatial workbench.
  *
- * The [SpatialIcons.ICON_PATHS] table is generated from the official Phosphor Icons SVG assets
- * shipped in `@phosphor-icons/core@2.1.1` (package tarball SHA-256 pinned in
- * [SpatialIcons.CORE_PACKAGE_SHA256]). Nothing is fetched at runtime and no icon font is used.
- * Missing names resolve to the frozen `warning-circle` fallback and emit a warning through
- * [SpatialIcons.resolveForRender]. MIT license and NOTICE ship under
- * `app/src/main/assets/licenses/phosphor/`.
+ * Provenance (pinned, nothing is fetched at runtime and no icon font is used):
+ * - `@phosphor-icons/core@2.1.1` — https://registry.npmjs.org/@phosphor-icons/core/-/core-2.1.1.tgz
+ *   SHA-256 [SpatialIcons.CORE_PACKAGE_SHA256] — the SVG source of [SpatialIcons.ICON_PATHS].
+ * - `@phosphor-icons/web@2.1.1` — https://registry.npmjs.org/@phosphor-icons/web/-/web-2.1.1.tgz
+ *   SHA-256 [SpatialIcons.WEB_PACKAGE_SHA256] — frozen upstream version cross-check only.
+ * - `Phosphor.ttf` reference SHA-256 [SpatialIcons.REFERENCE_FONT_SHA256] (not shipped).
+ *
+ * Generation method (reproducible from the pinned tarball):
+ * 1. extract `assets/regular/<name>.svg` for each of the 59 frozen names from the core tarball;
+ * 2. verify each SVG declares `viewBox="0 0 256 256"` and contains exactly one `<path>`;
+ * 3. copy that path's `d` attribute verbatim into [SpatialIcons.ICON_PATHS];
+ * 4. record per-icon source path, SVG SHA-256 and path-data SHA-256 in
+ *    `app/src/main/assets/licenses/phosphor/NOTICE.txt` (asserted by `SpatialIconTest`).
+ * The generator script itself is not in this repository yet; it is tracked as a follow-up PR.
+ *
+ * Missing names resolve to the frozen `warning-circle` fallback. Warnings are reported at most once
+ * per requested name through [SpatialIcons.reportWarning] from a `SideEffect` — never during composition.
+ * MIT license and NOTICE ship under `app/src/main/assets/licenses/phosphor/`.
  */
 enum class SpatialIconSize(val dp: Int) {
     XS(12),
@@ -68,6 +81,7 @@ data class SpatialIconRenderResolution(
 )
 
 object SpatialIcons {
+    const val LOG_TAG = "SpatialIcon"
     const val LIBRARY_NAME = SpatialIconTokensV2.LIBRARY_NAME
     const val VERSION = SpatialIconTokensV2.VERSION
     const val WEIGHT = SpatialIconTokensV2.WEIGHT
@@ -169,12 +183,35 @@ object SpatialIcons {
             )
         }
 
+    /**
+     * Sink for missing-icon warnings. Defaults to `Log.w` and may be replaced by hosts or tests.
+     * It is never invoked during composition: [SpatialIcon] reports through a `SideEffect`.
+     */
+    @Volatile
+    var warningSink: (SpatialIconWarning) -> Unit = { warning -> Log.w(LOG_TAG, warning.message) }
+
+    private val warnedNames: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Reports [warning] at most once per requested icon name (process-wide). */
+    fun reportWarning(warning: SpatialIconWarning) {
+        if (warnedNames.add(warning.requestedName)) {
+            warningSink(warning)
+        }
+    }
+
+    /**
+     * Pure resolution helper: returns the resolution and forwards a missing-icon warning to
+     * [onWarning] when one is supplied. It performs no logging of its own, so it is safe to call
+     * during composition.
+     */
     fun resolveForRender(
         requestedName: String,
-        onWarning: (SpatialIconWarning) -> Unit = ::logWarning,
+        onWarning: ((SpatialIconWarning) -> Unit)? = null,
     ): SpatialIconRenderResolution {
         val resolution = resolve(requestedName)
-        resolution.warning?.let(onWarning)
+        if (onWarning != null) {
+            resolution.warning?.let(onWarning)
+        }
         return resolution
     }
 
@@ -201,14 +238,12 @@ object SpatialIcons {
         ).build()
     }
 
-    private fun logWarning(warning: SpatialIconWarning) {
-        Log.w("SpatialIcon", warning.message)
-    }
 }
 
 /**
  * Renders a Phosphor Regular v2.1.1 icon at one of the frozen display sizes. Tint comes from the
- * v2 theme tokens by default. Unknown names render the `warning-circle` fallback and warn once.
+ * v2 theme tokens by default. Unknown names render the `warning-circle` fallback and warn once per
+ * requested name, after composition via `SideEffect` — never during composition.
  */
 @Composable
 fun SpatialIcon(
@@ -218,8 +253,12 @@ fun SpatialIcon(
     tint: Color = LocalSpatialV2Tokens.current.colors.fg.toComposeColor(),
     contentDescription: String? = null,
 ) {
-    val resolution = remember(name) { SpatialIcons.resolveForRender(name) }
+    val resolution = remember(name) { SpatialIcons.resolve(name) }
     val vector = remember(resolution.iconName) { SpatialIcons.vectorFor(resolution.iconName) }
+    val warning = resolution.warning
+    if (warning != null) {
+        SideEffect { SpatialIcons.reportWarning(warning) }
+    }
     Image(
         imageVector = vector,
         contentDescription = contentDescription,

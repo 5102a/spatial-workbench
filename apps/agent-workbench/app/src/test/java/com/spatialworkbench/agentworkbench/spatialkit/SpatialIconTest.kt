@@ -8,6 +8,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.security.MessageDigest
 
 class SpatialIconTest {
 
@@ -142,12 +143,120 @@ class SpatialIconTest {
         assertTrue(notice.contains("SPATIAL_ICON_MISSING_FALLBACK"))
         assertTrue(notice.contains("warning-circle"))
 
-        val noticeIcons = notice.lines().filter { line ->
-            line.matches(Regex("^[a-z0-9-]+ [0-9a-f]{64}$"))
-        }
+        assertTrue(notice.contains("https://registry.npmjs.org/@phosphor-icons/core/-/core-2.1.1.tgz"))
+        assertTrue(notice.contains("https://registry.npmjs.org/@phosphor-icons/web/-/web-2.1.1.tgz"))
+        assertTrue(notice.contains("Generation method"))
+        assertTrue(notice.contains("assets/regular/<name>.svg"))
+        assertTrue(notice.contains("viewBox \"0 0 256 256\""))
+        assertTrue(notice.contains("follow-up PR"))
+
+        val provenanceLine = Regex("^([a-z0-9-]+) assets/regular/([a-z0-9-]+)\\.svg ([0-9a-f]{64}) ([0-9a-f]{64})$")
+        val noticeIcons = notice.lines().filter { provenanceLine.matches(it) }
         assertEquals(59, noticeIcons.size)
         SpatialIcons.names.forEach { name ->
-            assertTrue("NOTICE must list provenance for $name", noticeIcons.any { it.startsWith("$name ") })
+            val line = noticeIcons.singleOrNull { it.startsWith("$name ") }
+            assertNotNull("NOTICE must list provenance for $name", line)
+            val match = provenanceLine.matchEntire(line!!)!!
+            assertEquals("Source path must match the icon name for $name", name, match.groupValues[2])
+            assertEquals(64, match.groupValues[3].length)
+            assertEquals(64, match.groupValues[4].length)
         }
+    }
+
+    @Test
+    fun noticePathDataShaMatchesEmbeddedIconPaths() {
+        val notice = locateAppFile("src/main/assets/licenses/phosphor/NOTICE.txt").readText()
+        val provenanceLine = Regex("^([a-z0-9-]+) assets/regular/[a-z0-9-]+\\.svg ([0-9a-f]{64}) ([0-9a-f]{64})$")
+        val recorded = notice.lines()
+            .mapNotNull { provenanceLine.matchEntire(it) }
+            .associate { it.groupValues[1] to it.groupValues[3] }
+        assertEquals(59, recorded.size)
+
+        SpatialIcons.names.forEach { name ->
+            val path = SpatialIcons.pathData(name)
+            assertNotNull("Missing generated path data for $name", path)
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(path!!.toByteArray(Charsets.UTF_8))
+                .joinToString("") { byte -> "%02x".format(byte) }
+            assertEquals("Embedded path data for $name must match the NOTICE digest", recorded[name], digest)
+        }
+    }
+
+    @Test
+    fun iconSourceDocumentsPinnedProvenanceAndGenerationMethod() {
+        val source = locateAppFile(MAIN_SPATIALKIT + "SpatialIcon.kt").readText()
+
+        assertTrue(source.contains("https://registry.npmjs.org/@phosphor-icons/core/-/core-2.1.1.tgz"))
+        assertTrue(source.contains("https://registry.npmjs.org/@phosphor-icons/web/-/web-2.1.1.tgz"))
+        assertTrue(source.contains(SpatialIcons.CORE_PACKAGE_SHA256))
+        assertTrue(source.contains(SpatialIcons.WEB_PACKAGE_SHA256))
+        assertTrue(source.contains("assets/regular/<name>.svg"))
+        assertTrue(source.contains("viewBox=\"0 0 256 256\""))
+        assertTrue(source.contains("exactly one `<path>`"))
+        assertTrue(source.contains("follow-up PR"))
+    }
+
+    @Test
+    fun missingIconWarningsAreReportedOncePerRequestedName() {
+        val previousSink = SpatialIcons.warningSink
+        val captured = mutableListOf<SpatialIconWarning>()
+        try {
+            SpatialIcons.warningSink = { warning -> captured += warning }
+
+            val first = SpatialIcons.resolve("warn-once-probe-icon").warning
+            assertNotNull(first)
+            SpatialIcons.reportWarning(first!!)
+            SpatialIcons.reportWarning(first)
+            SpatialIcons.reportWarning(first)
+            assertEquals(1, captured.size)
+            assertEquals("warn-once-probe-icon", captured.single().requestedName)
+            assertEquals("SPATIAL_ICON_MISSING_FALLBACK", captured.single().warningCode)
+
+            val second = SpatialIcons.resolve("warn-once-other-icon").warning
+            assertNotNull(second)
+            SpatialIcons.reportWarning(second!!)
+            SpatialIcons.reportWarning(second)
+            assertEquals(2, captured.size)
+            assertEquals("warn-once-other-icon", captured.last().requestedName)
+        } finally {
+            SpatialIcons.warningSink = previousSink
+        }
+    }
+
+    @Test
+    fun resolveForRenderDoesNotReportOrLogByDefault() {
+        val previousSink = SpatialIcons.warningSink
+        var sinkCalls = 0
+        try {
+            SpatialIcons.warningSink = { sinkCalls++ }
+
+            val resolution = SpatialIcons.resolveForRender("default-no-report-probe")
+            assertTrue(resolution.fallbackUsed)
+            assertNotNull(resolution.warning)
+            assertEquals("resolveForRender must stay pure by default", 0, sinkCalls)
+
+            var explicit: SpatialIconWarning? = null
+            val forwarded = SpatialIcons.resolveForRender("explicit-sink-probe") { explicit = it }
+            assertTrue(forwarded.fallbackUsed)
+            assertNotNull(explicit)
+            assertEquals("explicit sink must not touch the global sink", 0, sinkCalls)
+        } finally {
+            SpatialIcons.warningSink = previousSink
+        }
+    }
+
+    @Test
+    fun spatialIconComposableReportsWarningsViaSideEffectOnly() {
+        val source = locateAppFile(MAIN_SPATIALKIT + "SpatialIcon.kt").readText()
+        val body = functionBody(source, "fun SpatialIcon(")
+
+        assertTrue(body.contains("SpatialIcons.resolve(name)"))
+        assertTrue(body.contains("SideEffect { SpatialIcons.reportWarning(warning) }"))
+        assertFalse("SpatialIcon must not log during composition", body.contains("Log."))
+        assertFalse("SpatialIcon must not resolve through the warning-forwarding helper", body.contains("resolveForRender"))
+
+        assertTrue(source.contains("fun reportWarning("))
+        assertTrue(source.contains("warnedNames"))
+        assertTrue(source.contains("never during composition"))
     }
 }

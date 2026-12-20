@@ -1,5 +1,7 @@
 package com.spatialworkbench.agentworkbench.spatialkit
 
+import androidx.compose.animation.core.SnapSpec
+import androidx.compose.animation.core.SpringSpec
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
@@ -278,6 +280,277 @@ class SpatialUiKitTokenTest {
     }
 
     @Test
+    fun tabStateMatrixCoversEverySelectedEnabledFocusedCombination() {
+        listOf(true, false).forEach { selected ->
+            listOf(true, false).forEach { enabled ->
+                listOf(true, false).forEach { focused ->
+                    val state = SpatialPrimitiveSemantics.tab(
+                        selected = selected,
+                        enabled = enabled,
+                        focused = focused,
+                    )
+                    assertEquals(Role.Tab, state.role)
+                    assertEquals(selected, state.semanticsSelected)
+                    assertEquals(selected, state.indicatorVisible)
+                    assertEquals(enabled && focused, state.focusRingVisible)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun controlStateMatrixCoversEveryInteractionCombination() {
+        listOf(true, false).forEach { enabled ->
+            listOf(true, false).forEach { loading ->
+                listOf(true, false).forEach { selected ->
+                    listOf(true, false).forEach { focused ->
+                        listOf(true, false).forEach { hovered ->
+                            listOf(true, false).forEach { pressed ->
+                                val state = SpatialPrimitiveSemantics.control(
+                                    enabled = enabled,
+                                    loading = loading,
+                                    selected = selected,
+                                    focused = focused,
+                                    hovered = hovered,
+                                    pressed = pressed,
+                                )
+                                val interactive = enabled && !loading
+                                assertEquals(interactive, state.interactiveEnabled)
+                                assertEquals(selected, state.selected)
+                                assertEquals(interactive && focused, state.focusRingVisible)
+                                assertEquals(if (enabled) 1f else 0.45f, state.disabledAlpha, 0f)
+                                val expectedScale = when {
+                                    !interactive -> 1f
+                                    pressed -> 0.97f
+                                    hovered -> 1.02f
+                                    else -> 1f
+                                }
+                                assertEquals(expectedScale, state.pressedScale, 0f)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun reducedMotionZeroesEveryMotionEntryPoint() {
+        assertEquals(150, SpatialMotion.tweenSpec<Float>(SpatialMotionTierV2.FAST, reducedMotion = false).durationMillis)
+        assertEquals(220, SpatialMotion.tweenSpec<Float>(SpatialMotionTierV2.BASE, reducedMotion = false).durationMillis)
+        assertEquals(0, SpatialMotion.tweenSpec<Float>(SpatialMotionTierV2.FAST, reducedMotion = true).durationMillis)
+        assertEquals(0, SpatialMotion.tweenSpec<Float>(SpatialMotionTierV2.BASE, reducedMotion = true).durationMillis)
+        assertTrue(SpatialMotion.springSnappy<Float>(reducedMotion = true) is SnapSpec<Float>)
+        assertTrue(SpatialMotion.springGentle<Float>(reducedMotion = true) is SnapSpec<Float>)
+        assertTrue(SpatialMotion.springSnappy<Float>(reducedMotion = false) is SpringSpec<Float>)
+        assertTrue(SpatialMotion.springGentle<Float>(reducedMotion = false) is SpringSpec<Float>)
+        assertEquals(16, SpatialMotion.eyeGazeHoverTween().durationMillis)
+    }
+
+    @Test
+    fun everyAnimationCallSiteDerivesSpecsFromSpatialMotion() {
+        val source = locateAppFile(MAIN_SPATIALKIT + "SpatialUiKit.kt").readText()
+        val specDrivenCalls = listOf(
+            "animateColorAsState(",
+            "animateFloatAsState(",
+            "animateDpAsState(",
+        )
+        val offsets = mutableListOf<Int>()
+        specDrivenCalls.forEach { call ->
+            var index = source.indexOf(call)
+            while (index >= 0) {
+                offsets += index
+                index = source.indexOf(call, index + call.length)
+            }
+        }
+        offsets.sort()
+        assertTrue("Expected at least 14 spec-driven animation call sites, found ${offsets.size}", offsets.size >= 14)
+        offsets.forEach { index ->
+            val nextBoundary = offsets.firstOrNull { it > index } ?: source.length
+            val argumentWindow = source.substring(index, minOf(nextBoundary, index + 800))
+            assertTrue(
+                "Animation call at offset $index must use a SpatialMotion spec",
+                argumentWindow.contains("animationSpec = SpatialMotion."),
+            )
+            assertTrue(
+                "Animation call at offset $index must honor reduced motion",
+                argumentWindow.contains("reducedMotion"),
+            )
+        }
+
+        val loopCalls = listOf("infiniteRepeatable(", "animateFloat(")
+        val loopOffsets = mutableListOf<Int>()
+        loopCalls.forEach { call ->
+            var index = source.indexOf(call)
+            while (index >= 0) {
+                loopOffsets += index
+                index = source.indexOf(call, index + call.length)
+            }
+        }
+        assertTrue("Expected the decorative spinner loop to be audited", loopOffsets.isNotEmpty())
+        loopOffsets.forEach { index ->
+            val window = source.substring(maxOf(0, index - 700), minOf(source.length, index + 700))
+            assertTrue(
+                "Decorative loop at offset $index must be guarded by reduced motion",
+                window.contains("reducedMotion"),
+            )
+        }
+    }
+
+    @Test
+    fun tabsApplySelectableAndSemanticsOnTheSameModifierChain() {
+        val source = locateAppFile(MAIN_SPATIALKIT + "SpatialUiKit.kt").readText()
+        val tabsBody = functionBody(source, "fun SpatialTabs(")
+        val tabBox = callArguments(tabsBody, "Box(")
+
+        assertTrue(tabBox.contains(".selectable("))
+        assertTrue(tabBox.contains(".semantics(mergeDescendants = true)"))
+        assertTrue(tabBox.contains(".hoverable(interactionSource)"))
+        assertTrue(tabBox.contains("enabled = tabState.enabled"))
+        assertTrue(tabBox.contains("role = tabState.role"))
+        assertTrue(tabBox.contains("this.selected = tabState.semanticsSelected"))
+        assertTrue(tabBox.contains("contentDescription = label"))
+        assertTrue(tabBox.contains("onClick = { onSelect(idx) }"))
+        assertFalse("The tab box must not be the outer selectable group", tabBox.contains("selectableGroup()"))
+
+        assertTrue(
+            "The tab selector must live inside the selectable group",
+            tabsBody.indexOf("selectableGroup()") < tabsBody.indexOf("Box("),
+        )
+        assertTrue(tabsBody.contains("if (tabState.indicatorVisible) accent else accent.copy(alpha = 0f)"))
+        val indicatorIndex = tabsBody.indexOf(".align(Alignment.BottomCenter)")
+        assertTrue("Tab indicator must be rendered unconditionally", indicatorIndex > 0)
+        val indicatorWindow = tabsBody.substring(indicatorIndex, minOf(tabsBody.length, indicatorIndex + 300))
+        assertTrue(indicatorWindow.contains(".background(indicatorColor)"))
+    }
+
+    @Test
+    fun panelAndCardRecipesComeFromV2TokensOnly() {
+        val spacing = SpatialDesignTokensV2.spacing
+        val radii = SpatialDesignTokensV2.radii
+
+        val regularPanel = SpatialPrimitiveTokens.panelRecipe(SpatialDensityV2.REGULAR)
+        assertEquals(spacing.cardPadLgDp, regularPanel.paddingXDp)
+        assertEquals(spacing.cardPadSmDp, regularPanel.paddingYDp)
+        assertEquals(spacing.cardPadSmDp, regularPanel.contentSpacingDp)
+        assertEquals(radii.cardLgDp, regularPanel.cornerRadiusDp)
+
+        val compactPanel = SpatialPrimitiveTokens.panelRecipe(SpatialDensityV2.COMPACT)
+        assertEquals(spacing.cardPadSmDp, compactPanel.paddingXDp)
+        assertEquals(spacing.bentoGridGapMobileDp, compactPanel.paddingYDp)
+        assertEquals(spacing.bentoGridGapMobileDp, compactPanel.contentSpacingDp)
+        assertEquals(radii.cardLgDp, compactPanel.cornerRadiusDp)
+
+        val regularCard = SpatialPrimitiveTokens.cardRecipe(SpatialDensityV2.REGULAR)
+        assertEquals(spacing.cardPadSmDp, regularCard.contentPaddingDp)
+        assertEquals(spacing.siblingControlsDp, regularCard.contentSpacingDp)
+        assertEquals(radii.cardMdDp, regularCard.cornerRadiusDp)
+
+        val compactCard = SpatialPrimitiveTokens.cardRecipe(SpatialDensityV2.COMPACT)
+        assertEquals(spacing.cardPadSmDp, compactCard.contentPaddingDp)
+        assertEquals(spacing.inlineIconTextDp, compactCard.contentSpacingDp)
+        assertEquals(radii.cardMdDp, compactCard.cornerRadiusDp)
+
+        assertEquals(2, SpatialDensityV2.entries.size)
+        assertTrue(compactPanel.paddingXDp < regularPanel.paddingXDp)
+        assertTrue(compactCard.contentSpacingDp < regularCard.contentSpacingDp)
+    }
+
+    @Test
+    fun panelAndCardNoLongerGateOnLegacyV1FlagsOrRawDpDefaults() {
+        val source = locateAppFile(MAIN_SPATIALKIT + "SpatialUiKit.kt").readText()
+        val panelBody = functionBody(source, "fun SpatialPanelScaffold(")
+        val cardBody = functionBody(source, "fun SpatialGlassCard(")
+
+        listOf("SpatialPanelScaffold" to panelBody, "SpatialGlassCard" to cardBody).forEach { (name, body) ->
+            assertFalse("$name must not read legacy compactDensity", body.contains("compactDensity"))
+            assertFalse("$name must not read legacy useAccentTopBar", body.contains("useAccentTopBar"))
+            assertFalse("$name must not read legacy theme tokens", body.contains("LocalSpatialThemeTokens"))
+            assertFalse("$name must not keep a raw 22.dp default", body.contains("22.dp"))
+            assertFalse("$name must not keep a raw 16.dp default", body.contains("16.dp"))
+        }
+
+        assertTrue(panelBody.contains("paddingDp: Dp? = null"))
+        assertTrue(panelBody.contains("density: SpatialDensityV2 = SpatialDensityV2.REGULAR"))
+        assertTrue(panelBody.contains("accentTopBar: Boolean = false"))
+        assertTrue(panelBody.contains("SpatialPrimitiveTokens.panelRecipe(density)"))
+        assertTrue(panelBody.contains("paddingDp?.let { Modifier.padding(it) }"))
+
+        assertTrue(cardBody.contains("contentPaddingDp: Dp? = null"))
+        assertTrue(cardBody.contains("density: SpatialDensityV2 = SpatialDensityV2.REGULAR"))
+        assertTrue(cardBody.contains("SpatialPrimitiveTokens.cardRecipe(density)"))
+        assertTrue(cardBody.contains("contentPaddingDp ?: recipe.contentPaddingDp.dp"))
+    }
+
+    @Test
+    fun legacyThemeAliasesMatchFrozenWp00DecisionAndRegistry() {
+        val expected = mapOf(
+            SpatialUiThemeId.ALPINE_GLASS to SpatialDesignThemeV2.SPATIAL_DARK,
+            SpatialUiThemeId.MIDNIGHT_COCKPIT to SpatialDesignThemeV2.SPATIAL_DARK,
+            SpatialUiThemeId.CYBER_HUD to SpatialDesignThemeV2.SPATIAL_DARK,
+            SpatialUiThemeId.MR_ADAPTIVE to SpatialDesignThemeV2.SPATIAL_DARK,
+            SpatialUiThemeId.WARM_ATELIER to SpatialDesignThemeV2.PORCELAIN_LIGHT,
+            SpatialUiThemeId.ZEN_PAPER to SpatialDesignThemeV2.PORCELAIN_LIGHT,
+        )
+        assertEquals(expected, SpatialThemeAliasesV2.LEGACY_TO_V2)
+        assertEquals(SpatialUiThemeId.entries.toSet(), SpatialThemeAliasesV2.LEGACY_TO_V2.keys)
+        assertEquals(
+            listOf(SpatialDesignThemeV2.SPATIAL_DARK, SpatialDesignThemeV2.PORCELAIN_LIGHT),
+            SpatialThemeAliasesV2.dualModes,
+        )
+
+        SpatialUiThemeId.entries.forEach { themeId ->
+            assertEquals(expected.getValue(themeId), SpatialThemeAliasesV2.v2ThemeFor(themeId))
+            assertEquals(
+                SpatialDesignSystemRegistry.resolveV2Theme(themeId),
+                SpatialThemeAliasesV2.v2ThemeFor(themeId),
+            )
+            val aliasTokens = SpatialThemeAliasesV2.v2TokensFor(themeId)
+            val registryTokens = SpatialDesignSystemRegistry.resolveV2Tokens(themeId)
+            assertEquals(registryTokens.theme, aliasTokens.theme)
+            assertEquals(registryTokens.colors.accent.canonical, aliasTokens.colors.accent.canonical)
+            assertEquals(registryTokens.colors.bg.canonical, aliasTokens.colors.bg.canonical)
+        }
+
+        assertEquals(
+            listOf(
+                SpatialUiThemeId.ALPINE_GLASS,
+                SpatialUiThemeId.MIDNIGHT_COCKPIT,
+                SpatialUiThemeId.CYBER_HUD,
+                SpatialUiThemeId.MR_ADAPTIVE,
+            ),
+            SpatialThemeAliasesV2.aliasesFor(SpatialDesignThemeV2.SPATIAL_DARK),
+        )
+        assertEquals(
+            listOf(SpatialUiThemeId.WARM_ATELIER, SpatialUiThemeId.ZEN_PAPER),
+            SpatialThemeAliasesV2.aliasesFor(SpatialDesignThemeV2.PORCELAIN_LIGHT),
+        )
+    }
+
+    @Test
+    fun aliasesOfTheSameModeShareIdenticalSwatchPreviews() {
+        val source = locateAppFile(MAIN_SPATIALKIT + "SpatialUiKit.kt").readText()
+        val swatchBody = functionBody(source, "fun SpatialThemeSwatchItem(")
+        assertTrue(swatchBody.contains("SpatialThemeAliasesV2.v2TokensFor(themeId)"))
+
+        val previews = SpatialUiThemeId.entries.associateWith { themeId ->
+            val tokens = SpatialThemeAliasesV2.v2TokensFor(themeId)
+            tokens.colors.accent.toComposeColor() to tokens.colors.bg.toComposeColor()
+        }
+        val darkPreview = previews.getValue(SpatialUiThemeId.ALPINE_GLASS)
+        listOf(
+            SpatialUiThemeId.MIDNIGHT_COCKPIT,
+            SpatialUiThemeId.CYBER_HUD,
+            SpatialUiThemeId.MR_ADAPTIVE,
+        ).forEach { alias ->
+            assertEquals("Alias $alias must render the same swatch as ALPINE_GLASS", darkPreview, previews.getValue(alias))
+        }
+        val lightPreview = previews.getValue(SpatialUiThemeId.WARM_ATELIER)
+        assertEquals(lightPreview, previews.getValue(SpatialUiThemeId.ZEN_PAPER))
+        assertNotEquals(darkPreview, lightPreview)
+    }
+
+    @Test
     fun primitivesHaveNoHardcodedColorLiterals() {
         val files = listOf(
             "SpatialUiKit.kt",
@@ -322,7 +595,7 @@ class SpatialUiKitTokenTest {
 
 private const val COLOR_CHANNEL_TOLERANCE = 0.005f
 
-private const val MAIN_SPATIALKIT =
+internal const val MAIN_SPATIALKIT =
     "src/main/java/com/spatialworkbench/agentworkbench/spatialkit/"
 
 internal fun locateAppFile(relativeToApp: String): File {
@@ -337,12 +610,36 @@ internal fun locateAppFile(relativeToApp: String): File {
         ?: error("Unable to locate app file '$relativeToApp' from ${File(".").absolutePath}")
 }
 
-private fun functionBody(source: String, declaration: String): String {
-    val start = source.indexOf(declaration)
+internal fun functionBody(source: String, declaration: String): String {
+    // The Kotlin sources are CRLF in this worktree; normalize so declaration boundaries match.
+    val normalized = source.replace("\r\n", "\n")
+    val start = normalized.indexOf(declaration)
     assertTrue("Missing declaration $declaration", start >= 0)
-    val nextComposable = source.indexOf("\n@Composable\nfun ", start + declaration.length)
-    val nextPrivate = source.indexOf("\nprivate ", start + declaration.length)
-    val candidates = listOf(nextComposable, nextPrivate).filter { it > start }
-    val end = candidates.minOrNull() ?: source.length
-    return source.substring(start, end)
+    val boundaries = listOf(
+        normalized.indexOf("\n@Composable\nfun ", start + declaration.length),
+        normalized.indexOf("\nprivate ", start + declaration.length),
+        normalized.indexOf("\n/**", start + declaration.length),
+    ).filter { it > start }
+    val end = boundaries.minOrNull() ?: normalized.length
+    return normalized.substring(start, end)
+}
+
+/** Returns the full argument list of the first [anchor] call, paren-matched. */
+private fun callArguments(body: String, anchor: String): String {
+    val anchorIndex = body.indexOf(anchor)
+    assertTrue("Missing anchor $anchor", anchorIndex >= 0)
+    val open = anchorIndex + anchor.length - 1
+    var depth = 0
+    var index = open
+    while (index < body.length) {
+        when (body[index]) {
+            '(' -> depth++
+            ')' -> {
+                depth--
+                if (depth == 0) return body.substring(open, index + 1)
+            }
+        }
+        index++
+    }
+    error("Unbalanced call arguments after $anchor")
 }

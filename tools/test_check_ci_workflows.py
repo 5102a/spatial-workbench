@@ -102,8 +102,10 @@ def validate_android_h1_sdk_pin(raw_text):
         errors.append("H1 SDK download step must declare pinned env constants")
         env = {}
 
-    if env.get("AETHER_SDK_COMMIT") != H1_SDK_COMMIT:
-        errors.append("AETHER_SDK_COMMIT must pin exact commit SHA")
+    if "AETHER_SDK_COMMIT" in raw_text:
+        errors.append(
+            "AETHER_SDK_COMMIT must not be declared: unused variable; commit is pinned in AETHER_SDK_BASE_URL"
+        )
     if env.get("AETHER_SDK_BASE_URL") != H1_SDK_BASE_URL:
         errors.append("AETHER_SDK_BASE_URL must pin exact raw aether-desk static dir URL")
     if env.get("EXPECTED_POM_SHA256") != H1_SDK_POM_RAW_LF_SHA256:
@@ -120,6 +122,27 @@ def validate_android_h1_sdk_pin(raw_text):
     run = step.get("run")
     if not isinstance(run, str):
         return errors + ["H1 SDK download step must define a shell run script"]
+
+    run_lines = [line.strip() for line in run.splitlines()]
+    curl_lines = [line for line in run_lines if "curl -fsS" in line]
+    if not curl_lines or any("||" not in line for line in curl_lines):
+        errors.append(
+            "H1 SDK curl failure must be captured explicitly for a fail-closed error annotation"
+        )
+    download_error_indexes = [
+        index
+        for index, line in enumerate(run_lines)
+        if "::error::H1_SDK_DOWNLOAD_FAILED" in line
+    ]
+    if not download_error_indexes:
+        errors.append(
+            "H1 SDK download script must emit ::error::H1_SDK_DOWNLOAD_FAILED when curl fails"
+        )
+    elif any(
+        index + 1 >= len(run_lines) or run_lines[index + 1] != "exit 1"
+        for index in download_error_indexes
+    ):
+        errors.append("::error::H1_SDK_DOWNLOAD_FAILED must be followed by exit 1")
 
     for required_token in (
         "set -euo pipefail",
@@ -352,6 +375,12 @@ class WorkflowStaticTest(unittest.TestCase):
         document = parse_yaml(DOCS_WORKFLOW.read_text(encoding="utf-8"))
         triggers = document["on"]
         self.assertEqual(triggers["pull_request"]["branches"], ["main"])
+        android_document = parse_yaml(ANDROID_WORKFLOW.read_text(encoding="utf-8"))
+        self.assertEqual(
+            triggers["pull_request"]["types"],
+            android_document["on"]["pull_request"]["types"],
+        )
+        self.assertNotIn("edited", triggers["pull_request"]["types"])
         for path in (DOCS_WORKFLOW, ANDROID_WORKFLOW):
             with self.subTest(path=path.name):
                 runs = [
@@ -385,11 +414,15 @@ class WorkflowStaticTest(unittest.TestCase):
         document = parse_yaml(DOCS_WORKFLOW.read_text(encoding="utf-8"))
         job = document["jobs"]["ci-complete"]
         self.assertEqual(job["name"], "CI Complete")
+        self.assertEqual(job["needs"], ["docs", "conventions"])
         self.assertEqual(job["timeout-minutes"], 50)
         step = next(
             row
             for row in job["steps"]
             if row.get("name") == "Verify every job in this run attempt"
+        )
+        self.assertEqual(
+            step["env"]["PR_HEAD"], "${{ github.event.pull_request.head.sha }}"
         )
         self.assertEqual(step["env"]["PR_MERGE_SHA"], "${{ github.sha }}")
         script = embedded_scripts(DOCS_WORKFLOW.read_text(encoding="utf-8"))[1]
@@ -456,6 +489,8 @@ class WorkflowStaticTest(unittest.TestCase):
         self.assertIn(H1_SDK_AAR_SHA256, raw_text)
         self.assertIn(H1_SDK_MODULE_SHA256, raw_text)
         self.assertNotIn(H1_SDK_POM_CRLF_SHA256, raw_text)
+        self.assertIn("::error::H1_SDK_DOWNLOAD_FAILED", raw_text)
+        self.assertNotIn("AETHER_SDK_COMMIT", raw_text)
 
     def test_h1_sdk_pin_validator_rejects_tampered_workflows(self):
         baseline = ANDROID_WORKFLOW.read_text(encoding="utf-8")
@@ -479,6 +514,17 @@ class WorkflowStaticTest(unittest.TestCase):
             "continue_on_error": baseline.replace(
                 "        id: download_aether_sdk\n",
                 "        id: download_aether_sdk\n        continue-on-error: true\n",
+            ),
+            "missing_download_error_annotation": baseline.replace(
+                'echo "::error::H1_SDK_DOWNLOAD_FAILED',
+                'echo "H1_SDK_DOWNLOAD_FAILED',
+            ),
+            "untrapped_curl_failure": baseline.replace(
+                " || download_exit=$?", ""
+            ),
+            "unused_sdk_commit_env": baseline.replace(
+                "          AETHER_SDK_BASE_URL:",
+                f'          AETHER_SDK_COMMIT: "{H1_SDK_COMMIT}"\n          AETHER_SDK_BASE_URL:',
             ),
             "secrets_reference": baseline.replace(
                 "curl -fsS", 'curl -fsS -H "X-Key: ${{ secrets.SDK_KEY }}"'

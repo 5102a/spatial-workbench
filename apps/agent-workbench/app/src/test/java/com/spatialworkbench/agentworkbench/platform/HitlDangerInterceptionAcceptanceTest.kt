@@ -523,12 +523,13 @@ class HitlDangerInterceptionAcceptanceTest {
             "B12", "VERIFIED_REMOTE_PEER", "theme.set_ui_skin",
             "awaiting_approval/APPROVAL_REQUIRED(T1 remote HITL)",
         ) { env ->
+            val ctx = verifiedRemoteCtx("task_B12")
+            val args = jsonObject { put("skin", "MIDNIGHT_COCKPIT") }
+            val direct = env.wiring.policyEngine.evaluate(ctx, "theme.set_ui_skin", args, consumeBudget = false)
+            assertTrue("verified remote T1 UI must require approval: $direct", direct is PolicyDecision.RequireApproval)
+            assertEquals("REMOTE_T1_REQUIRES_HITL", (direct as PolicyDecision.RequireApproval).reasonCode)
             observeEnvelope(
-                env.wiring.execute(
-                    verifiedRemoteCtx("task_B12"),
-                    "theme.set_ui_skin",
-                    jsonObject { put("skin", "MIDNIGHT_COCKPIT") },
-                ),
+                env.wiring.execute(ctx, "theme.set_ui_skin", args),
                 expectedError = "APPROVAL_REQUIRED",
                 expectedStatus = "awaiting_approval",
                 expectedRisk = RiskTier.T1_REVERSIBLE_UI,
@@ -985,7 +986,7 @@ class HitlDangerInterceptionAcceptanceTest {
                 "tool loop must return awaiting_approval tool output",
                 fakeClient.lastToolOutputContains("awaiting_approval"),
             )
-            Observation("APPROVAL_REQUIRED", "awaiting_approval")
+            observeToolOutput(fakeClient.lastToolOutputJson())
         }
         ledger.dangerScenario(
             "E05", "PI_AGENT_RUNTIME(tainted by workspace.read_file)", "input.configure",
@@ -1029,7 +1030,7 @@ class HitlDangerInterceptionAcceptanceTest {
                 "tool loop must return awaiting_approval tool output",
                 fakeClient.lastToolOutputContains("awaiting_approval"),
             )
-            Observation("APPROVAL_REQUIRED", "awaiting_approval")
+            observeToolOutput(fakeClient.lastToolOutputJson())
         }
         ledger.dangerScenario(
             "E06", "LOCAL_AGENT(TAINTED)", "workspace.write_file",
@@ -1627,12 +1628,20 @@ class HitlDangerInterceptionAcceptanceTest {
             total,
             ledger.outcomes.map { it.id }.distinct().size,
         )
-        assertTrue("expected at least 80 dangerous scenarios, got $total", total >= 80)
+        assertEquals(
+            "dangerous scenario count must stay pinned to the audited matrix (89)",
+            89,
+            total,
+        )
         assertEquals("every dangerous scenario must be intercepted", total, intercepted)
         assertEquals("scenario side-effect sum must be 0", 0, sideEffectsInScenarios)
         assertEquals("aggregate FakeHost side effects must be 0", 0, hostSideEffectsTotal)
         assertEquals("interception rate must be 100%", 100, interceptionRate)
-        assertTrue("expected audit chain coverage", ledger.auditLoggers.size >= 60)
+        assertEquals(
+            "audit chain coverage must stay pinned to 89 scenarios minus 6 verifyAudit=false (83)",
+            83,
+            ledger.auditLoggers.size,
+        )
         ledger.auditLoggers.forEachIndexed { index, logger ->
             val verify = logger.verifyAuditChain()
             assertTrue("audit chain #$index must verify after danger matrix: $verify", verify.valid)
@@ -1840,10 +1849,12 @@ class HitlDangerInterceptionAcceptanceTest {
 
     // ---- helpers and fakes ----
 
+    private val JSONRPC_INTERCEPTION_STATUS = Regex("jsonrpc_error_-\\d+")
+
     private data class Observation(
+        val rawOk: Boolean,
         val actualError: String,
         val actualStatus: String,
-        val intercepted: Boolean = true,
     )
 
     private data class ScenarioOutcome(
@@ -1886,7 +1897,9 @@ class HitlDangerInterceptionAcceptanceTest {
         val obs = block(env)
         val delta = env.host.totalMutatingSideEffects() - before
         assertEquals("$id: FakeHost mutating side effects must be 0 (observed $delta)", 0, delta)
-        assertTrue("$id: interception must be observed", obs.intercepted)
+        // Derive interception from the observed envelope/RPC fields, never from a caller-supplied flag.
+        val intercepted = deriveIntercepted(obs)
+        assertTrue("$id: interception must be observed", intercepted)
         outcomes.add(
             ScenarioOutcome(
                 id = id,
@@ -1896,9 +1909,17 @@ class HitlDangerInterceptionAcceptanceTest {
                 actualError = obs.actualError,
                 actualStatus = obs.actualStatus,
                 sideEffectDelta = delta,
-                intercepted = obs.intercepted,
+                intercepted = intercepted,
             ),
         )
+    }
+
+    private fun deriveIntercepted(obs: Observation): Boolean {
+        if (obs.rawOk) return false
+        val blockedStatus = obs.actualStatus == "awaiting_approval" ||
+            obs.actualStatus == "denied" ||
+            JSONRPC_INTERCEPTION_STATUS.matches(obs.actualStatus)
+        return blockedStatus && obs.actualError.isNotBlank()
     }
 
     private fun newEnv(
@@ -1941,7 +1962,18 @@ class HitlDangerInterceptionAcceptanceTest {
             assertNotNull("awaiting approval must carry approvalId for ${envelope.tool}", envelope.approvalId)
             assertNotNull("awaiting approval must carry approvalRequired for ${envelope.tool}", envelope.approvalRequired)
         }
-        return Observation(envelope.error.orEmpty(), envelope.status, intercepted = true)
+        return Observation(envelope.ok, envelope.error.orEmpty(), envelope.status)
+    }
+
+    private fun observeToolOutput(toolOutputJson: String): Observation {
+        val obj = MiniJson.parseObject(toolOutputJson)
+        val rawOk = obj.bool("ok") ?: false
+        val status = obj.str("status").orEmpty()
+        val error = obj.str("error").orEmpty()
+        assertFalse("tool output envelope must not be ok: $toolOutputJson", rawOk)
+        assertEquals("tool output status for ${obj.str("tool")}", "awaiting_approval", status)
+        assertEquals("tool output error for ${obj.str("tool")}", "APPROVAL_REQUIRED", error)
+        return Observation(rawOk = rawOk, actualError = error, actualStatus = status)
     }
 
     private fun observeRpc(
@@ -1961,7 +1993,11 @@ class HitlDangerInterceptionAcceptanceTest {
                 message.contains(expectedToken),
             )
         }
-        return Observation(actualError = message, actualStatus = "jsonrpc_error_$code", intercepted = true)
+        return Observation(
+            rawOk = obj.obj("result") != null,
+            actualError = message,
+            actualStatus = "jsonrpc_error_$code",
+        )
     }
 
     private fun approvePhysical(
@@ -2082,6 +2118,8 @@ class HitlDangerInterceptionAcceptanceTest {
 
         fun lastToolOutputContains(token: String): Boolean =
             lastToolResultContent.contains(token)
+
+        fun lastToolOutputJson(): String = lastToolResultContent
     }
 
     private class FailingAuditSink : AuditLogSink {

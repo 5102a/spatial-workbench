@@ -361,6 +361,8 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "0 1 * * *"
   workflow_dispatch:
 
 env:
@@ -377,6 +379,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
       - name: Check contract matrix
         run: |
           set +e
@@ -411,6 +415,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
       - name: Set up JDK 21
         uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
@@ -485,6 +491,151 @@ jobs:
         with:
           name: android-summary-${{ env.HEAD_SHA }}-${{ env.MERGE_SHA }}-${{ env.BASE_SHA }}-${{ github.run_id }}
           path: artifacts/build-summary.txt
+          if-no-files-found: error
+"""
+
+
+def gated_workflow_source():
+    return """\
+name: Android CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "0 1 * * *"
+  workflow_dispatch:
+
+env:
+  HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  MERGE_SHA: ${{ github.sha }}
+  BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || 'none' }}
+
+permissions:
+  contents: read
+
+jobs:
+  contract-matrix:
+    name: Contract matrix
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check contract matrix with external blocker gate
+        id: contracts
+        run: |
+          set +e
+          python3 -I -B tools/check_contract_gate.py --allowlist .github/scripts/contract-external-blockers.json --base-allowlist "$RUNNER_TEMP/gate/base-allowlist.json" --base-state "$RUNNER_TEMP/gate/base-state.txt" --gate-mode ci-allow-documented-blockers --matrix-out artifacts/contract-matrix.json --gate-out artifacts/contract-gate-result.json
+          code=$?
+          set -e
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit "$code"
+      - name: Write summary
+        if: always()
+        run: |
+          echo "- Head SHA: \\`$HEAD_SHA\\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Merge SHA: \\`$MERGE_SHA\\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Base SHA: \\`$BASE_SHA\\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "head_sha=$HEAD_SHA merge_sha=$MERGE_SHA base_sha=$BASE_SHA exit_code=$code" > artifacts/contract-summary.txt
+      - name: Assert contract matrix reports are non-empty
+        if: always()
+        run: |
+          set -euo pipefail
+          test -s artifacts/contract-matrix.json
+          test -s artifacts/contract-gate-result.json
+          test -s artifacts/contract-summary.txt
+      - name: Upload contract report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: contract-matrix-${{ env.HEAD_SHA }}-${{ env.MERGE_SHA }}-${{ env.BASE_SHA }}-${{ github.run_id }}
+          path: |
+            artifacts/contract-matrix.json
+            artifacts/contract-gate-result.json
+            artifacts/contract-summary.txt
+          if-no-files-found: error
+
+  android:
+    name: Android unit tests, lint and debug APK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 platform-tools"
+      - name: Preflight mavenLocal Aether SDK dependency
+        id: preflight
+        run: |
+          set +e
+          python3 -I -B tools/check_h1_preflight.py --sdk-dir "$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.8.4" --allowlist .github/scripts/contract-external-blockers.json --base-allowlist "$RUNNER_TEMP/gate/base-allowlist.json" --base-state "$RUNNER_TEMP/gate/base-state.txt" --status-out artifacts/h1-preflight-status.json --github-output "$GITHUB_OUTPUT"
+          code=$?
+          set -e
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit "$code"
+      - name: Run Gradle unit tests, lint and assembleDebug
+        id: gradle
+        working-directory: apps/agent-workbench
+        run: |
+          set +e
+          bash ./gradlew :spatial-core:test :spatial-agent-core:test :spatial-acp:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon --console=plain
+          code=$?
+          set -e
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit "$code"
+      - name: Assert expected APK and verification reports
+        run: |
+          set -euo pipefail
+          test -s apps/agent-workbench/app/build/outputs/apk/debug/app-debug.apk
+          test -s apps/agent-workbench/app/build/reports/tests/testDebugUnitTest/index.html
+          test -s apps/agent-workbench/app/build/reports/lint-results-debug.html
+          test -s apps/agent-workbench/app/build/reports/lint-results-debug.txt
+          test -s apps/agent-workbench/app/build/reports/lint-results-debug.xml
+          test -s packages/spatial-core/build/reports/tests/test/index.html
+          test -s packages/spatial-agent-core/build/reports/tests/test/index.html
+          test -s packages/spatial-acp/build/reports/tests/test/index.html
+      - name: Write Android CI summary
+        if: always()
+        run: |
+          echo "- Head SHA: \\`$HEAD_SHA\\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Merge SHA: \\`$MERGE_SHA\\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Base SHA: \\`$BASE_SHA\\`" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum app-debug.apk >> "$GITHUB_STEP_SUMMARY"
+          echo "head_sha=$HEAD_SHA merge_sha=$MERGE_SHA base_sha=$BASE_SHA exit_code=$code" > artifacts/build-summary.txt
+      - name: Upload debug APK
+        if: always() && steps.preflight.outputs.preflight_status == 'ready'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-apk-${{ env.HEAD_SHA }}-${{ env.MERGE_SHA }}-${{ env.BASE_SHA }}-${{ github.run_id }}
+          path: apps/agent-workbench/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - name: Assert H1 preflight and build summary are non-empty
+        if: always()
+        run: |
+          set -euo pipefail
+          test -s artifacts/h1-preflight-status.json
+          test -s artifacts/build-summary.txt
+      - name: Upload Android build summary and H1 preflight status
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-summary-${{ env.HEAD_SHA }}-${{ env.MERGE_SHA }}-${{ env.BASE_SHA }}-${{ github.run_id }}
+          path: |
+            artifacts/build-summary.txt
+            artifacts/h1-preflight-status.json
           if-no-files-found: error
 """
 
@@ -2375,6 +2526,113 @@ class SpatialAgentCoordinator {}
         self.assertFalse(report.ok)
         self.assertEqual(self.status(report, "contract.acp.catalog")["status"], "missing")
         self.assertEqual(self.status(report, "contract.acp.selfDescription")["status"], "missing")
+
+    def test_gated_workflow_passes_and_rejects_bypass_variants(self):
+        base = gated_workflow_source()
+        self.write(".github/workflows/android.yml", base)
+        report = build_report(self.root)
+        self.assertTrue(report.ok, report.errors())
+        self.assertEqual(self.status(report, "contract.android.workflow")["status"], "ok")
+
+        variants = (
+            (
+                "stderr_dev_null",
+                base.replace(
+                    "          test -s artifacts/contract-summary.txt\n",
+                    "          git show HEAD:x 2>/dev/null\n          test -s artifacts/contract-summary.txt\n",
+                    1,
+                ),
+                "workflow bypass pattern is forbidden: 2>/dev/null",
+            ),
+            (
+                "python_dash_c",
+                base.replace(
+                    "          test -s artifacts/contract-summary.txt\n",
+                    "          python3 -c 'print(1)'\n          test -s artifacts/contract-summary.txt\n",
+                    1,
+                ),
+                "workflow bypass pattern is forbidden: python -c",
+            ),
+            (
+                "ld_preload_run",
+                base.replace(
+                    "          test -s artifacts/contract-summary.txt\n",
+                    "          LD_PRELOAD=/tmp/fake.so test -s artifacts/contract-summary.txt\n",
+                    1,
+                ),
+                "workflow bypass pattern is forbidden: LD_PRELOAD",
+            ),
+            (
+                "ld_preload_env",
+                base.replace(
+                    "  BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || 'none' }}\n",
+                    "  BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || 'none' }}\n"
+                    "  LD_PRELOAD: /tmp/fake.so\n",
+                    1,
+                ),
+                "workflow bypass pattern is forbidden: LD_PRELOAD",
+            ),
+            (
+                "faketime",
+                base.replace(
+                    "          test -s artifacts/contract-summary.txt\n",
+                    "          faketime '2026-12-20' test -s artifacts/contract-summary.txt\n",
+                    1,
+                ),
+                "workflow bypass pattern is forbidden: faketime",
+            ),
+            (
+                "missing_fetch_depth_contract",
+                base.replace("          fetch-depth: 0\n", "", 1),
+                "job contract-matrix actions/checkout must set fetch-depth: 0",
+            ),
+            (
+                "missing_schedule",
+                base.replace('  schedule:\n    - cron: "0 1 * * *"\n', "", 1),
+                'schedule trigger with cron "0 1 * * *" is required',
+            ),
+            (
+                "gate_missing_base_state",
+                base.replace(' --base-state "$RUNNER_TEMP/gate/base-state.txt"', "", 1),
+                "contract gate command missing required argument: --base-state",
+            ),
+            (
+                "gate_missing_base_allowlist",
+                base.replace(' --base-allowlist "$RUNNER_TEMP/gate/base-allowlist.json"', "", 1),
+                "contract gate command missing required argument: --base-allowlist",
+            ),
+            (
+                "gate_missing_report_assertion",
+                base.replace("          test -s artifacts/contract-gate-result.json\n", "", 1),
+                "contract gate result must be asserted non-empty before upload",
+            ),
+            (
+                "h1_missing_sdk_dir",
+                base.replace(
+                    '--sdk-dir "$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.8.4"',
+                    '--sdk-dir "$HOME/other"',
+                    1,
+                ),
+                "H1 preflight command must target pinned SDK path",
+            ),
+            (
+                "h1_missing_status_assertion",
+                base.replace("          test -s artifacts/h1-preflight-status.json\n", "", 1),
+                "H1 preflight status must be asserted non-empty before upload",
+            ),
+        )
+        for name, text, expected in variants:
+            with self.subTest(case=name):
+                self.assertNotEqual(text, base, name)
+                self.write(".github/workflows/android.yml", text)
+                bad_report = build_report(self.root)
+                item = self.status(bad_report, "contract.android.workflow")
+                self.assertEqual(item["status"], "drift", name)
+                self.assertTrue(
+                    any(expected in problem for problem in item["problems"]),
+                    f"{name}: expected {expected!r} in {item['problems']!r}",
+                )
+                self.assertFalse(bad_report.ok, name)
 
     def test_repository_reports_exact_merged_status(self):
         repo = Path(__file__).resolve().parents[1]

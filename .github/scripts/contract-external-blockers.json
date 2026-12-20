@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "policyVersion": "1.0.0",
+  "updatedAt": "2026-12-20",
+  "approvedBy": "chief:msg_233117bfc4b1",
+  "maxWindowDays": 14,
+  "contractBlockers": [
+    {
+      "id": "contract.a2a.baselineVersion",
+      "expectedStatus": "missing",
+      "expectedValue": "0.3.0",
+      "blockerType": "external_upstream",
+      "upstreamOwner": "AD / AetherDesk",
+      "reason": "M1 frozen constant A2A_BASELINE=0.3.0 awaiting upstream delivery",
+      "firstRecordedOn": "2026-12-20",
+      "entryUpdatedAt": "2026-12-20",
+      "upstreamCommittedEta": "2026-12-23",
+      "expiresOn": "2026-12-27",
+      "renewalCount": 0,
+      "trackingItem": "item-29",
+      "owner": "@5102a",
+      "escalationTarget": "chief-assistant"
+    },
+    {
+      "id": "contract.tunnel.alpn",
+      "expectedStatus": "missing",
+      "expectedValue": "aether-tunnel/1",
+      "blockerType": "external_upstream",
+      "upstreamOwner": "AD / AetherDesk",
+      "reason": "M1 frozen constant TUNNEL_ALPN=aether-tunnel/1 awaiting upstream delivery",
+      "firstRecordedOn": "2026-12-20",
+      "entryUpdatedAt": "2026-12-20",
+      "upstreamCommittedEta": "2026-12-23",
+      "expiresOn": "2026-12-27",
+      "renewalCount": 0,
+      "trackingItem": "item-29",
+      "owner": "@5102a",
+      "escalationTarget": "chief-assistant"
+    },
+    {
+      "id": "contract.gateway.loopback",
+      "expectedStatus": "missing",
+      "expectedValue": "127.0.0.1:17860",
+      "blockerType": "external_upstream",
+      "upstreamOwner": "AD / AetherDesk",
+      "reason": "M1 frozen constant GATEWAY_ADDRESS=127.0.0.1:17860 awaiting upstream delivery",
+      "firstRecordedOn": "2026-12-20",
+      "entryUpdatedAt": "2026-12-20",
+      "upstreamCommittedEta": "2026-12-23",
+      "expiresOn": "2026-12-27",
+      "renewalCount": 0,
+      "trackingItem": "item-29",
+      "owner": "@5102a",
+      "escalationTarget": "chief-assistant"
+    }
+  ],
+  "h1PreflightBlocker": {
+    "id": "preflight.mavenLocal.aetherClientSdk",
+    "coordinate": "com.aetherdesk:aether-client-sdk:0.8.4",
+    "mode": "keep_fail",
+    "blockerType": "external_upstream",
+    "upstreamOwner": "AD / AetherDesk",
+    "reason": "H1 pinned SDK 0.8.4 (authoritative SHA-256 b1ea910625662f50da6220f95f5456b9e446b0f370678c5e1f5232f2183dfce9, 9019170 bytes, aether-desk PR #68 d08e1fd; without HITL T+1) lacks a controlled Maven repository for hosted runners",
+    "firstRecordedOn": "2026-12-20",
+    "entryUpdatedAt": "2026-12-20",
+    "upstreamCommittedEta": "2026-12-23",
+    "expiresOn": "2026-12-27",
+    "renewalCount": 0,
+    "trackingItem": "item-29",
+    "owner": "@5102a",
+    "escalationTarget": "chief-assistant"
+  },
+  "retiredBlockerHistory": {},
+  "changelog": [
+    {
+      "version": "1.0.0",
+      "date": "2026-12-20",
+      "author": "@5102a",
+      "rulingRef": "chief:msg_233117bfc4b1",
+      "summary": "Initial M1 external blocker allowlist and H1 Option A keep_fail record per Chief ruling msg_233117bfc4b1; ACP drifts explicitly excluded."
+    }
+  ]
+}

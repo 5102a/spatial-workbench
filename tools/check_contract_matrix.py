@@ -871,9 +871,22 @@ SET_PLUS_E_PATTERN = re.compile(
 )
 SHELL_CHAINING_PATTERN = re.compile(r"\|\||&&|;")
 DIRECT_CONTRACT_COMMAND = re.compile(
-    r"^python3?\s+(?:-[A-Za-z]+\s+)*tools/check_contract_matrix\.py(?:\s|$)"
+    r"^python3?\s+(?:-[A-Za-z]+\s+)*tools/check_contract_(?:matrix|gate)\.py(?:\s|$)"
+)
+DIRECT_CONTRACT_GATE_COMMAND = re.compile(
+    r"^python3?\s+(?:-[A-Za-z]+\s+)*tools/check_contract_gate\.py(?:\s|$)"
+)
+DIRECT_H1_PREFLIGHT_COMMAND = re.compile(
+    r"^python3?\s+(?:-[A-Za-z]+\s+)*tools/check_h1_preflight\.py(?:\s|$)"
 )
 DIRECT_GRADLE_COMMAND = re.compile(r"^bash\s+\./gradlew(?:\s|$)")
+WORKFLOW_BYPASS_PATTERNS = (
+    ("2>/dev/null", re.compile(r"(?:^|[\s;|&(])2>\s*/dev/null\b")),
+    ("python -c", re.compile(r"\bpython3?\s+(?:-[A-Za-z]+\s+)*-c\b")),
+    ("LD_PRELOAD", re.compile(r"\bLD_PRELOAD\b")),
+    ("faketime", re.compile(r"\bfaketime\b")),
+)
+CONTRACT_GATE_ALLOWLIST = ".github/scripts/contract-external-blockers.json"
 FAILURE_SWALLOW_PATTERNS = (
     ("|| :", re.compile(r"\|\|\s*:(?:\s|$|;|\)|})")),
     (
@@ -1116,10 +1129,12 @@ def exit_capture_problems(run):
             continue
         if (
             not DIRECT_CONTRACT_COMMAND.match(command)
+            and not DIRECT_H1_PREFLIGHT_COMMAND.match(command)
             and not DIRECT_GRADLE_COMMAND.match(command)
         ):
             problems.append(
-                "set +e must wrap the contract checker or the direct bash ./gradlew command"
+                "set +e must wrap the contract checker, H1 preflight gate, "
+                "or the direct bash ./gradlew command"
             )
         variable = capture.group(1)
         exit_pattern = re.compile(
@@ -3043,6 +3058,16 @@ def check_android_build(report, root):
         problems.append("pull_request must target branches: [main]")
     if "workflow_dispatch" not in triggers:
         problems.append("workflow_dispatch trigger is required")
+    schedule = triggers.get("schedule")
+    if not isinstance(schedule, list) or not any(
+        isinstance(entry, dict) and entry.get("cron") == "0 1 * * *"
+        for entry in schedule
+    ):
+        problems.append('schedule trigger with cron "0 1 * * *" is required')
+
+    workflow_env = document.get("env")
+    if isinstance(workflow_env, dict) and "LD_PRELOAD" in workflow_env:
+        problems.append("workflow bypass pattern is forbidden: LD_PRELOAD")
 
     jobs = document.get("jobs")
     if not isinstance(jobs, dict):
@@ -3082,6 +3107,9 @@ def check_android_build(report, root):
         problem = _defaults_shell_problem(job.get("defaults"), f"job {job_id}")
         if problem:
             problems.append(problem)
+        job_env = job.get("env")
+        if isinstance(job_env, dict) and "LD_PRELOAD" in job_env:
+            problems.append("workflow bypass pattern is forbidden: LD_PRELOAD")
         job_steps = job.get("steps")
         if job_steps is None:
             continue
@@ -3111,6 +3139,9 @@ def check_android_build(report, root):
                 problems.append(
                     f"job {job_id} step must not be disabled with if: {step.get('if')!r}"
                 )
+            step_env = step.get("env")
+            if isinstance(step_env, dict) and "LD_PRELOAD" in step_env:
+                problems.append("workflow bypass pattern is forbidden: LD_PRELOAD")
             run = step.get("run")
             if not isinstance(run, str):
                 continue
@@ -3119,6 +3150,9 @@ def check_android_build(report, root):
                 for label, pattern in FAILURE_SWALLOW_PATTERNS:
                     if pattern.search(unquoted):
                         problems.append(f"failure swallowing is forbidden: {label}")
+                for label, pattern in WORKFLOW_BYPASS_PATTERNS:
+                    if pattern.search(unquoted):
+                        problems.append(f"workflow bypass pattern is forbidden: {label}")
                 if DEAD_SHELL_BRANCH_PATTERN.search(unquoted):
                     problems.append(f"dead shell branch is forbidden: {stripped}")
                 if UNCONDITIONAL_EXIT_PATTERN.match(unquoted):
@@ -3130,6 +3164,24 @@ def check_android_build(report, root):
                         )
             if any(SET_PLUS_E_PATTERN.search(unquoted) for _, unquoted in _shell_lines(run)):
                 problems.extend(exit_capture_problems(run))
+
+    for job_id in expected_jobs:
+        job = jobs.get(job_id)
+        if not isinstance(job, dict) or not isinstance(job.get("steps"), list):
+            continue
+        checkout_steps = [
+            step
+            for step in job["steps"]
+            if isinstance(step, dict)
+            and str(step.get("uses", "")).startswith("actions/checkout@")
+        ]
+        if not checkout_steps or not all(
+            isinstance(step.get("with"), dict)
+            and type(step["with"].get("fetch-depth")) is int
+            and step["with"].get("fetch-depth") == 0
+            for step in checkout_steps
+        ):
+            problems.append(f"job {job_id} actions/checkout must set fetch-depth: 0")
 
     steps = []
     for job_id in expected_jobs:
@@ -3146,7 +3198,11 @@ def check_android_build(report, root):
     gradle_lines = []
     gradle_positions = []
     contract_positions = []
+    contract_gate_used = False
+    h1_script_positions = []
     contract_assertion_positions = []
+    contract_gate_assertion_positions = []
+    h1_assertion_positions = []
     assertion_positions = {}
     combined_lines = []
 
@@ -3171,6 +3227,41 @@ def check_android_build(report, root):
                     problems.append(problem)
                 if CRITICAL_CHAINING_PATTERN.search(unquoted):
                     problems.append(f"contract checker command must not chain or pipe: {stripped}")
+                if DIRECT_CONTRACT_GATE_COMMAND.match(unquoted):
+                    contract_gate_used = True
+                    for required_flag in (
+                        f"--allowlist {CONTRACT_GATE_ALLOWLIST}",
+                        "--base-allowlist",
+                        "--base-state",
+                        "--matrix-out artifacts/contract-matrix.json",
+                        "--gate-out artifacts/contract-gate-result.json",
+                    ):
+                        if required_flag not in stripped:
+                            problems.append(
+                                f"contract gate command missing required argument: {required_flag}"
+                            )
+            elif DIRECT_H1_PREFLIGHT_COMMAND.match(unquoted):
+                h1_script_positions.append(index)
+                problem = _step_condition_problem(step, "H1 dependency preflight")
+                if problem:
+                    problems.append(problem)
+                if CRITICAL_CHAINING_PATTERN.search(unquoted):
+                    problems.append(f"H1 preflight command must not chain or pipe: {stripped}")
+                if MAVEN_LOCAL_SDK_PATH not in stripped:
+                    problems.append(
+                        f"H1 preflight command must target pinned SDK path: {MAVEN_LOCAL_SDK_PATH}"
+                    )
+                for required_flag in (
+                    "--sdk-dir",
+                    f"--allowlist {CONTRACT_GATE_ALLOWLIST}",
+                    "--base-allowlist",
+                    "--base-state",
+                    "--status-out artifacts/h1-preflight-status.json",
+                ):
+                    if required_flag not in stripped:
+                        problems.append(
+                            f"H1 preflight command missing required argument: {required_flag}"
+                        )
             elif SHELL_ASSERTION_PATTERN.match(unquoted):
                 problem = _step_condition_problem(step, "artifact assertion")
                 if problem:
@@ -3182,6 +3273,10 @@ def check_android_build(report, root):
                         assertion_positions[artifact] = index
                 if "artifacts/contract-matrix.json" in stripped:
                     contract_assertion_positions.append(index)
+                if "artifacts/contract-gate-result.json" in stripped:
+                    contract_gate_assertion_positions.append(index)
+                if "artifacts/h1-preflight-status.json" in stripped:
+                    h1_assertion_positions.append(index)
 
     if not gradle_positions:
         problems.append("missing Gradle execution step")
@@ -3211,33 +3306,37 @@ def check_android_build(report, root):
         elif gradle_position is None or position <= gradle_position:
             problems.append(f"artifact assertion must run after Gradle: {artifact}")
 
-    preflight_index = next(
-        (
-            index
-            for index, (step, run) in enumerate(all_runs)
-            if any(MAVEN_LOCAL_SDK_PATH in stripped for stripped, _ in _shell_lines(run))
-            and any(re.match(r"^exit\s+1\b", unquoted) for _, unquoted in _shell_lines(run))
-        ),
-        None,
-    )
-    if preflight_index is None:
-        problems.append("missing H1 mavenLocal dependency preflight")
-    else:
-        problem = _step_condition_problem(all_runs[preflight_index][0], "H1 dependency preflight")
-        if problem:
-            problems.append(problem)
-        if not gradle_positions or preflight_index >= min(gradle_positions):
+    if h1_script_positions:
+        if not gradle_positions or min(h1_script_positions) >= min(gradle_positions):
             problems.append("H1 dependency preflight must run before Gradle")
-        preflight_run = all_runs[preflight_index][1]
-        if not _preflight_guards_dependency(preflight_run):
-            problems.append(
-                "H1 dependency preflight must exit 1 on a failed dependency existence test"
-            )
-        if not _preflight_checks_pinned_artifacts(preflight_run):
-            problems.append(
-                "H1 dependency preflight must check exact pinned artifact files: "
-                f"{PINNED_SDK_POM}, {' or '.join(PINNED_SDK_ARCHIVES)}"
-            )
+    else:
+        preflight_index = next(
+            (
+                index
+                for index, (step, run) in enumerate(all_runs)
+                if any(MAVEN_LOCAL_SDK_PATH in stripped for stripped, _ in _shell_lines(run))
+                and any(re.match(r"^exit\s+1\b", unquoted) for _, unquoted in _shell_lines(run))
+            ),
+            None,
+        )
+        if preflight_index is None:
+            problems.append("missing H1 mavenLocal dependency preflight")
+        else:
+            problem = _step_condition_problem(all_runs[preflight_index][0], "H1 dependency preflight")
+            if problem:
+                problems.append(problem)
+            if not gradle_positions or preflight_index >= min(gradle_positions):
+                problems.append("H1 dependency preflight must run before Gradle")
+            preflight_run = all_runs[preflight_index][1]
+            if not _preflight_guards_dependency(preflight_run):
+                problems.append(
+                    "H1 dependency preflight must exit 1 on a failed dependency existence test"
+                )
+            if not _preflight_checks_pinned_artifacts(preflight_run):
+                problems.append(
+                    "H1 dependency preflight must check exact pinned artifact files: "
+                    f"{PINNED_SDK_POM}, {' or '.join(PINNED_SDK_ARCHIVES)}"
+                )
 
     combined_runs = "\n".join(combined_lines)
 
@@ -3274,6 +3373,26 @@ def check_android_build(report, root):
         problems.append("APK upload must include app-debug.apk")
     if not contract_assertion_positions:
         problems.append("contract matrix report must be asserted non-empty before upload")
+    if contract_gate_used:
+        if not contract_gate_assertion_positions:
+            problems.append("contract gate result must be asserted non-empty before upload")
+        if not any(
+            "artifacts/contract-gate-result.json" in str(step.get("with", {}).get("path", ""))
+            for step in upload_steps
+        ):
+            problems.append(
+                "contract matrix upload must include artifacts/contract-gate-result.json"
+            )
+    if h1_script_positions:
+        if not h1_assertion_positions:
+            problems.append("H1 preflight status must be asserted non-empty before upload")
+        if not any(
+            "artifacts/h1-preflight-status.json" in str(step.get("with", {}).get("path", ""))
+            for step in upload_steps
+        ):
+            problems.append(
+                "Android summary upload must include artifacts/h1-preflight-status.json"
+            )
 
     for marker in ("HEAD_SHA", "MERGE_SHA", "BASE_SHA", "head_sha", "merge_sha", "base_sha"):
         if marker not in combined_runs:

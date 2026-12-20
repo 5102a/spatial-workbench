@@ -157,6 +157,53 @@ class WorkflowStaticTest(unittest.TestCase):
         self.assertIn("HTTPSConnection", script)
         self.assertNotIn("subprocess", script)
 
+    def test_android_workflow_fetches_full_history_schedules_utc_and_runs_gate_tests(self):
+        raw_text = ANDROID_WORKFLOW.read_text(encoding="utf-8")
+        document = parse_yaml(raw_text)
+        schedule = document["on"].get("schedule")
+        self.assertIsInstance(schedule, list)
+        self.assertIn({"cron": "0 1 * * *"}, schedule)
+
+        jobs = document["jobs"]
+        self.assertEqual(jobs["contract-matrix"]["name"], "Contract matrix")
+        self.assertEqual(
+            jobs["android"]["name"], "Android unit tests, lint and debug APK"
+        )
+        for job_id in ("contract-matrix", "android"):
+            steps = jobs[job_id]["steps"]
+            checkouts = [
+                step
+                for step in steps
+                if str(step.get("uses", "")).startswith("actions/checkout@")
+            ]
+            self.assertTrue(checkouts, f"{job_id} missing actions/checkout")
+            for step in checkouts:
+                fetch_depth = step.get("with", {}).get("fetch-depth")
+                self.assertIs(type(fetch_depth), int, job_id)
+                self.assertEqual(fetch_depth, 0, job_id)
+
+        matrix_runs = "\n".join(
+            step.get("run", "") for step in jobs["contract-matrix"]["steps"]
+        )
+        self.assertIn("tools/test_check_contract_gate.py", matrix_runs)
+        self.assertIn("tools/check_contract_gate.py", matrix_runs)
+        self.assertIn("--allowlist .github/scripts/contract-external-blockers.json", matrix_runs)
+        self.assertIn("--base-allowlist", matrix_runs)
+        self.assertIn("--base-state", matrix_runs)
+
+        android_runs = "\n".join(
+            step.get("run", "") for step in jobs["android"]["steps"]
+        )
+        self.assertIn("tools/test_check_h1_preflight.py", android_runs)
+        self.assertIn("tools/check_h1_preflight.py", android_runs)
+        self.assertIn("--allowlist .github/scripts/contract-external-blockers.json", android_runs)
+        self.assertIn("--base-allowlist", android_runs)
+        self.assertIn("--base-state", android_runs)
+
+        scripts = embedded_scripts(raw_text)
+        self.assertEqual(len(scripts), 1)
+        compile(scripts[0], "android-embedded-0.py", "exec")
+
 
 class CompleteTest(unittest.TestCase):
     def setUp(self):

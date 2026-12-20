@@ -81,7 +81,6 @@ import com.spatialworkbench.agentworkbench.platform.AetherStreamBridge
 import com.spatialworkbench.agentworkbench.platform.AgentCoordinatorUiState
 import com.spatialworkbench.agentworkbench.platform.CompanionBridgeClient
 import com.spatialworkbench.agentworkbench.platform.SpatialAgentCoordinator
-import com.spatialworkbench.agentworkbench.platform.SpaceSnapshotLoadResult
 import com.spatialworkbench.agentworkbench.platform.SpatialUiBridge
 import com.spatialworkbench.agentworkbench.platform.VoiceAssistantUiState
 import com.spatialworkbench.agentworkbench.platform.WorkspacePrefsStore
@@ -94,6 +93,8 @@ import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSourceType
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec
 import com.spatialworkbench.agentworkbench.spatialkit.GlassButtonVariant
 import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialV2Tokens
+import com.spatialworkbench.agentworkbench.spatialkit.SpaceLifecycleController
+import com.spatialworkbench.agentworkbench.spatialkit.SpaceLifecycleEvent
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialColorTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialControlSizeV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignSystemRegistry
@@ -132,8 +133,6 @@ import com.spatialworkbench.agentworkbench.spatialkit.openPicoSystemEnvironmentP
 import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
 import com.spatialworkbench.agentworkbench.workspace.AgentSession
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
-import com.spatialworkbench.agentworkbench.workspace.ReentryStatus
-import com.spatialworkbench.agentworkbench.workspace.SpaceLeaveTrigger
 import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerForm
@@ -382,7 +381,7 @@ fun HomePage() {
     var showCustomDrawer by remember { mutableStateOf(false) }
     val latestApprovalId by rememberUpdatedState(approvalHost.sheetState.active?.snapshot?.approvalId)
     val latestHostOnline by rememberUpdatedState(state.companionState.connected || aetherHost.connected)
-    val latestPrefsRestored by rememberUpdatedState(preferencesRestored)
+    val latestNavigator by rememberUpdatedState(navigator)
 
     LaunchedEffect(Unit) {
         AetherStreamBridge.client(context)
@@ -504,65 +503,63 @@ fun HomePage() {
             action = action,
             dispatch = { SpatialWorkspaceStore.dispatch(it) },
             openWindowContainer = { baseId, tag ->
-                navigator.openWindowContainer(baseId, tag, Bundle().apply { putInt("STREAM_INDEX", 1) })
+                latestNavigator.openWindowContainer(baseId, tag, Bundle().apply { putInt("STREAM_INDEX", 1) })
             },
-            closeWindowContainer = { baseId -> navigator.closeWindowContainer(baseId) },
+            closeWindowContainer = { baseId -> latestNavigator.closeWindowContainer(baseId) },
         )
     }
 
-    fun saveSpaceLeaveSnapshot(trigger: SpaceLeaveTrigger) {
-        val nowMs = System.currentTimeMillis()
-        val snapshot = SpatialWorkspaceStore.captureSpaceLeaveSnapshot(
-            trigger = trigger,
-            nowMs = nowMs,
-            snapshotId = "leave-${trigger.name.lowercase()}-$nowMs",
-            pendingDecision = SpatialWorkspaceStore.pendingSpaceDecision(latestApprovalId),
-        )
-        WorkspacePrefsStore.saveSpaceSnapshot(context, snapshot)
-    }
-
-    fun performSpaceReentry() {
-        when (val loaded = WorkspacePrefsStore.loadSpaceSnapshot(context)) {
-            is SpaceSnapshotLoadResult.Absent -> Unit
-            is SpaceSnapshotLoadResult.Degraded ->
-                SpatialWorkspaceStore.markSpaceSnapshotDegraded(loaded.reason)
-
-            is SpaceSnapshotLoadResult.Loaded -> {
-                val pending = SpatialWorkspaceStore.pendingSpaceDecision(latestApprovalId)
-                val availability = SpatialWorkspaceStore.resolveSpaceAvailability(
+    val spaceLifecycleController = remember {
+        SpaceLifecycleController(
+            loadSnapshot = { WorkspacePrefsStore.loadSpaceSnapshot(context) },
+            saveSnapshot = { snapshot -> WorkspacePrefsStore.saveSpaceSnapshot(context, snapshot) },
+            captureSnapshot = { trigger, nowMs, snapshotId, pending ->
+                SpatialWorkspaceStore.captureSpaceLeaveSnapshot(
+                    trigger = trigger,
+                    nowMs = nowMs,
+                    snapshotId = snapshotId,
                     pendingDecision = pending,
-                    hostOnline = latestHostOnline,
                 )
-                val result = SpatialWorkspaceStore.reenterSpace(
-                    snapshot = loaded.snapshot,
+            },
+            pendingDecision = { SpatialWorkspaceStore.pendingSpaceDecision(latestApprovalId) },
+            hostOnline = { latestHostOnline },
+            resolveAvailability = { pending, online ->
+                SpatialWorkspaceStore.resolveSpaceAvailability(pendingDecision = pending, hostOnline = online)
+            },
+            reenter = { snapshot, availability, nowMs ->
+                SpatialWorkspaceStore.reenterSpace(
+                    snapshot = snapshot,
                     availability = availability,
-                    nowMs = System.currentTimeMillis(),
+                    nowMs = nowMs,
                 )
-                if (!result.outcome.alreadyApplied) {
-                    SpatialWorkspaceStore.spaceReentryActions(result.outcome).forEach { action ->
-                        applySpaceRestoreAction(action)
-                    }
-                }
-            }
-        }
+            },
+            actionsForReentry = { outcome -> SpatialWorkspaceStore.spaceReentryActions(outcome) },
+            degradedActions = { SpatialWorkspaceStore.spaceDegradedActions() },
+            applyActions = { actions -> actions.forEach { applySpaceRestoreAction(it) } },
+            markDegraded = { reason -> SpatialWorkspaceStore.markSpaceSnapshotDegraded(reason) },
+            nowMs = { System.currentTimeMillis() },
+        )
     }
 
     DisposableEffect(lifecycleOwner) {
+        spaceLifecycleController.syncResumed(
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
+        )
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     SpatialAgentCoordinator.refreshVoicePermissions()
                     SpatialAgentCoordinator.setForegroundActive(true)
-                    if (latestPrefsRestored) performSpaceReentry()
+                    spaceLifecycleController.onLifecycleEvent(SpaceLifecycleEvent.RESUME)
                 }
 
                 Lifecycle.Event.ON_PAUSE -> {
-                    saveSpaceLeaveSnapshot(SpaceLeaveTrigger.FOCUS_LOST)
+                    spaceLifecycleController.onLifecycleEvent(SpaceLifecycleEvent.PAUSE)
                     SpatialAgentCoordinator.setForegroundActive(false)
                 }
 
                 Lifecycle.Event.ON_STOP -> {
-                    saveSpaceLeaveSnapshot(SpaceLeaveTrigger.BACKGROUND)
+                    spaceLifecycleController.onLifecycleEvent(SpaceLifecycleEvent.STOP)
                     SpatialAgentCoordinator.setForegroundActive(false)
                 }
 
@@ -586,10 +583,7 @@ fun HomePage() {
     }
 
     LaunchedEffect(preferencesRestored) {
-        if (!preferencesRestored) return@LaunchedEffect
-        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-            performSpaceReentry()
-        }
+        if (preferencesRestored) spaceLifecycleController.onPrefsRestored()
     }
 
     LaunchedEffect(
@@ -599,10 +593,7 @@ fun HomePage() {
         preferencesRestored,
     ) {
         if (!preferencesRestored) return@LaunchedEffect
-        if (spaceReentry.status != ReentryStatus.OFFLINE_RETAINED) return@LaunchedEffect
-        if (!latestHostOnline) return@LaunchedEffect
-        if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@LaunchedEffect
-        performSpaceReentry()
+        spaceLifecycleController.onHostConnectivityChanged()
     }
 
     val dispatch: (WorkspaceAction) -> Unit = { action ->

@@ -342,12 +342,12 @@ class SpaceLayoutLifecycleCoordinatorTest {
     }
 
     @Test
-    fun availabilityPrefersPendingDecisionThenOfflineThenOnline() {
+    fun availabilityPrefersOfflineThenPendingDecisionThenOnline() {
         val coordinator = SpaceLayoutLifecycleCoordinator()
         val state = workspaceWithState()
         val pending = coordinator.pendingDecisionFor(state, "req-1")
         assertEquals(
-            ReentryAvailability.PENDING_DECISION,
+            ReentryAvailability.OFFLINE,
             coordinator.resolveAvailability(state, pending, hostOnline = false),
         )
         assertEquals(
@@ -355,9 +355,125 @@ class SpaceLayoutLifecycleCoordinatorTest {
             coordinator.resolveAvailability(state, null, hostOnline = false),
         )
         assertEquals(
+            ReentryAvailability.PENDING_DECISION,
+            coordinator.resolveAvailability(state, pending, hostOnline = true),
+        )
+        assertEquals(
             ReentryAvailability.ONLINE,
             coordinator.resolveAvailability(state, null, hostOnline = true),
         )
+    }
+
+    @Test
+    fun offlineWithPendingDecisionRetainsSnapshotWithoutClaimingOnline() {
+        val coordinator = SpaceLayoutLifecycleCoordinator()
+        val state = workspaceWithState()
+        val pending = coordinator.pendingDecisionFor(state, "req-offline-pending")
+        assertNotNull(pending)
+        val snapshot = coordinator.captureLeaveSnapshot(
+            state = state,
+            snapshotId = "leave-offline-pending",
+            trigger = SpaceLeaveTrigger.BACKGROUND,
+            nowMs = nowMs,
+            pendingDecision = pending,
+        )
+        val target = WorkspaceState.initial().copy(
+            openWindowIds = setOf(WorkspaceContainerId.MAIN_PLANAR),
+            leftWingVisible = false,
+        )
+        val availability = coordinator.resolveAvailability(state, pending, hostOnline = false)
+        assertEquals(ReentryAvailability.OFFLINE, availability)
+        val result = coordinator.reenter(
+            state = target,
+            snapshot = snapshot,
+            availability = availability,
+            nowMs = nowMs + 1_000L,
+        )
+        val outcome = result.outcome
+        assertEquals(ReentryStatus.OFFLINE_RETAINED, outcome.status)
+        assertFalse(outcome.online)
+        assertNull(outcome.selectedObject)
+        assertNull(outcome.playback)
+        assertEquals(pending, outcome.pendingDecision)
+        assertFalse(outcome.decisionAutoApproved)
+        assertFalse(outcome.autoPlay)
+        assertTrue(outcome.effects.any { it.name == "HOLD_PENDING_DECISION" })
+        assertFalse(outcome.effects.any { it.name.contains("APPROVE") })
+        assertTrue(SpaceLayoutLifecycleCoordinator.actionsForReentry(target, outcome).isEmpty())
+
+        val ui = coordinator.uiState.value
+        assertEquals(ReentryStatus.OFFLINE_RETAINED, ui.status)
+        assertFalse(ui.online)
+        assertTrue(ui.pendingDecisionHeld)
+        assertFalse(ui.autoPlay)
+    }
+
+    @Test
+    fun currentPendingNotInLeaveSnapshotDegradesToSafeDefaultsWithoutAutoApproval() {
+        val coordinator = SpaceLayoutLifecycleCoordinator()
+        val state = workspaceWithState()
+        val snapshotWithoutPending = capture(coordinator, state)
+        assertNull(snapshotWithoutPending.pendingDecision)
+        val currentPending = coordinator.pendingDecisionFor(state, "req-new-during-pause")
+        assertNotNull(currentPending)
+        val availability = coordinator.resolveAvailability(state, currentPending, hostOnline = true)
+        assertEquals(ReentryAvailability.PENDING_DECISION, availability)
+
+        val target = WorkspaceState.initial().copy(
+            openWindowIds = setOf(
+                WorkspaceContainerId.MAIN_PLANAR,
+                WorkspaceContainerId.AUX_LOG_PLANAR,
+            ),
+            leftWingModule = WingSlotModule.CINEMA_NOW_PLAYING,
+            rightWingModule = WingSlotModule.TELEMETRY_SUMMARY,
+            leftWingVisible = false,
+            rightWingVisible = false,
+        )
+        val result = coordinator.reenter(
+            state = target,
+            snapshot = snapshotWithoutPending,
+            availability = availability,
+            nowMs = nowMs + 1_000L,
+        )
+        val outcome = result.outcome
+        assertEquals(ReentryStatus.DEGRADED_SAFE_DEFAULT, outcome.status)
+        assertEquals(ReentryDegradeReason.SNAPSHOT_INCOMPLETE, outcome.degradedReason)
+        assertTrue(outcome.online)
+        assertNull(outcome.pendingDecision)
+        assertFalse(outcome.decisionAutoApproved)
+        assertFalse(outcome.autoPlay)
+
+        val actions = SpaceLayoutLifecycleCoordinator.actionsForReentry(target, outcome)
+        assertTrue(actions.none { it is WorkspaceAction.ApproveActiveAgent })
+        val restored = reduced(target, actions)
+        assertEquals(setOf(WorkspaceContainerId.MAIN_PLANAR), restored.openWindowIds)
+        assertEquals(WingSlotModule.AGENT_QUEUE, restored.leftWingModule)
+        assertEquals(WingSlotModule.ENVIRONMENT_CONTROLS, restored.rightWingModule)
+        assertTrue(restored.leftWingVisible)
+        assertTrue(restored.rightWingVisible)
+        assertTrue(actions.none { it is WorkspaceAction.UpdateCinemaState })
+    }
+
+    @Test
+    fun degradedLoadActionsCloseAuxWindowsAndRestoreDefaultWings() {
+        val state = workspaceWithState().copy(
+            leftWingModule = WingSlotModule.CINEMA_NOW_PLAYING,
+            rightWingModule = WingSlotModule.TELEMETRY_SUMMARY,
+            leftWingVisible = false,
+            rightWingVisible = false,
+        )
+        val actions = SpaceLayoutLifecycleCoordinator.actionsForDegradedState(state)
+        assertTrue(actions.any { it is WorkspaceAction.CloseAuxWindow })
+        assertTrue(actions.any { it is WorkspaceAction.BindWingSlot })
+        assertTrue(actions.any { it is WorkspaceAction.SetWingVisible })
+        assertTrue(actions.none { it is WorkspaceAction.ApproveActiveAgent })
+        val restored = reduced(state, actions)
+        assertEquals(setOf(WorkspaceContainerId.MAIN_PLANAR), restored.openWindowIds)
+        assertEquals(WingSlotModule.AGENT_QUEUE, restored.leftWingModule)
+        assertEquals(WingSlotModule.ENVIRONMENT_CONTROLS, restored.rightWingModule)
+        assertTrue(restored.leftWingVisible)
+        assertTrue(restored.rightWingVisible)
+        assertTrue(SpaceLayoutLifecycleCoordinator.actionsForDegradedState(restored).isEmpty())
     }
 
     @Test

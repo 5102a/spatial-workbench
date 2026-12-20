@@ -185,6 +185,24 @@ class SpaceSnapshotPrefsCodecTest {
         val result = WorkspacePrefsStore.loadSpaceSnapshot(prefs)
         assertTrue(result is SpaceSnapshotLoadResult.Degraded)
         assertEquals(SpaceDecodeFailure.MALFORMED, (result as SpaceSnapshotLoadResult.Degraded).reason)
+        assertEquals(0, prefs.editCount)
+    }
+
+    @Test
+    fun wrongTypeStoredPayloadDegradesInsteadOfCrashing() {
+        val prefs = FakeSharedPreferences(
+            mapOf(
+                "language" to "CHINESE",
+                SpaceSnapshotPrefsCodec.KEY_VERSION to SpaceSnapshotPrefsCodec.VERSION,
+                SpaceSnapshotPrefsCodec.KEY_PAYLOAD to 42,
+            ),
+        )
+        val result = WorkspacePrefsStore.loadSpaceSnapshot(prefs)
+        assertTrue(result is SpaceSnapshotLoadResult.Degraded)
+        assertEquals(SpaceDecodeFailure.MALFORMED, (result as SpaceSnapshotLoadResult.Degraded).reason)
+        assertEquals("CHINESE", prefs.getString("language", null))
+        assertEquals(42, prefs.getAll()[SpaceSnapshotPrefsCodec.KEY_PAYLOAD])
+        assertEquals(0, prefs.editCount)
     }
 
     @Test
@@ -209,8 +227,10 @@ class SpaceSnapshotPrefsCodecTest {
 
         override fun getAll(): MutableMap<String, *> = LinkedHashMap(values)
 
-        override fun getString(key: String, defValue: String?): String? =
-            (values[key] as? String) ?: defValue
+        override fun getString(key: String, defValue: String?): String? {
+            val value = values[key] ?: return defValue
+            return value as? String ?: throw ClassCastException("$key is ${value.javaClass.name}")
+        }
 
         override fun getStringSet(key: String, defValues: MutableSet<String>?): MutableSet<String>? {
             val value = values[key]

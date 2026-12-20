@@ -33,31 +33,49 @@ class SpaceLayoutWiringSourceTest {
         assertTrue(home.contains("Lifecycle.Event.ON_PAUSE ->"))
         assertTrue(home.contains("Lifecycle.Event.ON_STOP ->"))
         assertTrue(home.contains("Lifecycle.Event.ON_RESUME ->"))
-        assertTrue(home.contains("saveSpaceLeaveSnapshot(SpaceLeaveTrigger.FOCUS_LOST)"))
-        assertTrue(home.contains("saveSpaceLeaveSnapshot(SpaceLeaveTrigger.BACKGROUND)"))
+        assertTrue(home.contains("spaceLifecycleController.onLifecycleEvent(SpaceLifecycleEvent.PAUSE)"))
+        assertTrue(home.contains("spaceLifecycleController.onLifecycleEvent(SpaceLifecycleEvent.STOP)"))
+        assertTrue(home.contains("spaceLifecycleController.onLifecycleEvent(SpaceLifecycleEvent.RESUME)"))
+        assertTrue(home.contains("spaceLifecycleController.onPrefsRestored()"))
+        assertTrue(home.contains("spaceLifecycleController.onHostConnectivityChanged()"))
+        assertTrue(home.contains("SpaceLifecycleController("))
         assertTrue(home.contains("WorkspacePrefsStore.saveSpaceSnapshot(context, snapshot)"))
         assertTrue(home.contains("WorkspacePrefsStore.loadSpaceSnapshot(context)"))
         assertTrue(home.contains("SpatialWorkspaceStore.captureSpaceLeaveSnapshot("))
         assertTrue(home.contains("SpatialWorkspaceStore.reenterSpace("))
         assertTrue(home.contains("SpatialWorkspaceStore.spaceReentryActions("))
+        assertTrue(home.contains("SpatialWorkspaceStore.spaceDegradedActions()"))
         assertTrue(home.contains("SpaceReentryNoticeCard("))
         assertTrue(home.contains("SpatialWorkspaceStore.spaceReentry.collectAsState()"))
-        assertTrue(home.contains("if (latestPrefsRestored) performSpaceReentry()"))
         assertTrue(home.contains("LaunchedEffect(preferencesRestored)"))
+
+        val controller = readSource(
+            "src/main/java/com/spatialworkbench/agentworkbench/spatialkit/SpaceLifecycleController.kt",
+        )
+        assertTrue(controller.contains("SpaceLifecycleEvent.PAUSE ->"))
+        assertTrue(controller.contains("SpaceLifecycleEvent.STOP ->"))
+        assertTrue(controller.contains("SpaceLifecycleEvent.RESUME ->"))
+        assertTrue(controller.contains("if (!prefsRestored) return"))
+        assertTrue(controller.contains("SpaceLeaveTrigger.FOCUS_LOST"))
+        assertTrue(controller.contains("SpaceLeaveTrigger.BACKGROUND"))
     }
 
     @Test
     fun reentryFlowNeverAutoApprovesReplaysOrAutoPlays() {
         val home = readSource("src/main/java/com/spatialworkbench/agentworkbench/content/HomePage.kt")
-        val reentryBody = localBody(
-            home,
-            "fun performSpaceReentry()",
-            "DisposableEffect(lifecycleOwner)",
+        val controller = readSource(
+            "src/main/java/com/spatialworkbench/agentworkbench/spatialkit/SpaceLifecycleController.kt",
         )
-        assertTrue(reentryBody.contains("loadSpaceSnapshot"))
-        assertTrue(reentryBody.contains("resolveSpaceAvailability"))
-        assertTrue(reentryBody.contains("reenterSpace"))
-        assertTrue(reentryBody.contains("spaceReentryActions"))
+        val reentryBody = localBody(
+            controller,
+            "fun reenterNow()",
+            "\n}",
+        )
+        assertTrue(reentryBody.contains("loadSnapshot()"))
+        assertTrue(reentryBody.contains("resolveAvailability(pending, hostOnline())"))
+        assertTrue(reentryBody.contains("reenter(loaded.snapshot, availability, nowMs())"))
+        assertTrue(reentryBody.contains("actionsForReentry(result.outcome)"))
+        assertTrue(reentryBody.contains("degradedActions()"))
         assertFalse(reentryBody.contains("ApproveActiveAgent"))
         assertFalse(reentryBody.contains("SubmitPrompt"))
         assertFalse(reentryBody.contains("CompanionBridgeClient"))
@@ -65,13 +83,24 @@ class SpaceLayoutWiringSourceTest {
         assertFalse(reentryBody.contains("Approve"))
 
         val captureBody = localBody(
-            home,
-            "fun saveSpaceLeaveSnapshot(",
-            "fun performSpaceReentry()",
+            controller,
+            "fun saveLeaveSnapshot(",
+            "fun reenterNow()",
         )
-        assertTrue(captureBody.contains("captureSpaceLeaveSnapshot"))
-        assertTrue(captureBody.contains("saveSpaceSnapshot"))
+        assertTrue(captureBody.contains("if (!prefsRestored) return"))
+        assertTrue(captureBody.contains("captureSnapshot("))
+        assertTrue(captureBody.contains("saveSnapshot(snapshot)"))
         assertFalse(captureBody.contains("Approve"))
+
+        val homeControllerBinding = localBody(
+            home,
+            "val spaceLifecycleController = remember {",
+            "DisposableEffect(lifecycleOwner)",
+        )
+        assertTrue(homeControllerBinding.contains("captureSpaceLeaveSnapshot("))
+        assertTrue(homeControllerBinding.contains("saveSpaceSnapshot(context, snapshot)"))
+        assertTrue(homeControllerBinding.contains("spaceReentryActions(outcome)"))
+        assertFalse(homeControllerBinding.contains("Approve"))
 
         val coordinator = readSource(
             "src/main/java/com/spatialworkbench/agentworkbench/spatialkit/SpaceLayoutLifecycleCoordinator.kt",

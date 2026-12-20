@@ -103,13 +103,18 @@ class SpaceLayoutLifecycleCoordinator {
         )
     }
 
+    /**
+     * Offline takes priority over a pending decision: a disconnected host must never be
+     * reported as online, so offline + pending resolves to OFFLINE and the engine retains the
+     * snapshot while still holding the pending decision (no auto-approval, no replay).
+     */
     fun resolveAvailability(
         state: WorkspaceState,
         pendingDecision: PendingDecision?,
         hostOnline: Boolean,
     ): ReentryAvailability = when {
-        pendingDecision != null -> ReentryAvailability.PENDING_DECISION
         !hostOnline -> ReentryAvailability.OFFLINE
+        pendingDecision != null -> ReentryAvailability.PENDING_DECISION
         else -> ReentryAvailability.ONLINE
     }
 
@@ -233,6 +238,14 @@ class SpaceLayoutLifecycleCoordinator {
 
         fun actionsForScene(state: WorkspaceState, sceneState: SpaceSceneState): List<WorkspaceAction> =
             layoutActions(state, sceneState.layout, sceneState.selectedObject, sceneState.playback)
+
+        /**
+         * Safe-default actions for a degraded snapshot load (corrupt/legacy/incomplete record):
+         * closes auxiliary windows and restores the default wings so the "safe defaults" notice
+         * matches what the workspace actually does.
+         */
+        fun actionsForDegradedState(state: WorkspaceState): List<WorkspaceAction> =
+            safeDefaultActions(state, SpaceLayout.safeDefault(SpaceLayoutBounds()))
 
         private fun safeDefaultActions(state: WorkspaceState, safeLayout: SpaceLayout): List<WorkspaceAction> {
             val actions = mutableListOf<WorkspaceAction>()

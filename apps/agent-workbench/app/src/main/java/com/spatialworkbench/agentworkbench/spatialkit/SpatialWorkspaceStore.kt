@@ -128,6 +128,9 @@ object SpatialWorkspaceStore {
         spaceLayoutCoordinator.markSnapshotDegraded(reason)
     }
 
+    fun spaceDegradedActions(): List<WorkspaceAction> =
+        SpaceLayoutLifecycleCoordinator.actionsForDegradedState(mutableState.value)
+
     fun switchSpaceScene(
         targetSceneId: String,
         bounds: SpaceLayoutBounds = SpaceLayoutBounds(),

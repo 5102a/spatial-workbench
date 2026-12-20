@@ -137,8 +137,9 @@ class MediaErrorRedactionTest {
             }
         }
 
+        val fakeApiKey = "sk-" + "1234567890abcdefghijklmnop"
         val secretCase = MediaDiagnosticRedactor.redactDiagnostic(
-            "Authorization: Bearer abcdefghijklmnop password=hunter2 token=hidden123 sk-1234567890abcdefghijklmnop",
+            "Authorization: Bearer abcdefghijklmnop password=hunter2 token=hidden123 $fakeApiKey",
         )
         for (needle in listOf("abcdefghijklmnop", "hunter2", "hidden123", "sk-1234567890")) {
             assertFalse("secret leaked $needle -> $secretCase", secretCase.contains(needle))

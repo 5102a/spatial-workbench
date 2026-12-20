@@ -50,19 +50,6 @@
       }
     },
     {
-      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/DevToolsWindow.kt",
-      "owner": "WP-07A-diagnostics",
-      "expiresOn": "2027-03-31",
-      "ticket": "KR1.1-WP-08",
-      "reason": "WP-07A Diagnostics migration debt; replace with WP-01 semantic tokens.",
-      "literals": {
-        "Color(0xFF101520)": 1,
-        "Color(0xFF7FD1AE)": 1,
-        "Color(0xFF94A3B8)": 1,
-        "Color(0xFFFCA5A5)": 1
-      }
-    },
-    {
       "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/EmbeddedCockpitDecks.kt",
       "owner": "WP-04-stream-cockpit",
       "expiresOn": "2027-03-31",

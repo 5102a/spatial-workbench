@@ -147,6 +147,55 @@ class MediaErrorRedactionTest {
     }
 
     @Test
+    fun redactorCoversSlashDriveColonPrefixedAndSpacedPathVariants() {
+        val localCases = listOf(
+            "cannot open C:/Users/alice/Videos/tax.mp4" to listOf("C:/Users", "Users", "alice", "tax.mp4"),
+            "open:/data/user/0/app/secret.mp4" to listOf("/data/user", "app/secret.mp4"),
+            "cannot open file:/sdcard/DCIM/private.mp4" to listOf("file:", "sdcard", "private.mp4"),
+            "cannot open C:\\Program Files\\alice\\secret.mp4" to listOf("Program", "Files", "alice", "secret.mp4"),
+            "cannot open \\\\fileserver\\share\\my file.mp4" to listOf("fileserver", "share", "my file", "file.mp4"),
+        )
+        for ((raw, forbidden) in localCases) {
+            val redacted = MediaDiagnosticRedactor.redactDiagnostic(raw)
+            assertTrue("redacted should keep context for $raw", redacted.isNotBlank())
+            assertFalse("$raw must not fail closed -> $redacted", redacted == MediaDiagnosticRedactor.REDACTION_FAILED)
+            assertTrue(
+                "$raw should be replaced -> $redacted",
+                redacted.contains("[LOCAL_PATH]") || redacted.contains("[LOCAL_URI]"),
+            )
+            for (needle in forbidden) {
+                assertFalse("$raw leaked $needle -> $redacted", redacted.contains(needle))
+            }
+        }
+        assertEquals(
+            "cannot open [LOCAL_PATH]",
+            MediaDiagnosticRedactor.redactDiagnostic("cannot open C:/Users/alice/Videos/tax.mp4"),
+        )
+        assertEquals(
+            "open:[LOCAL_PATH]",
+            MediaDiagnosticRedactor.redactDiagnostic("open:/data/user/0/app/secret.mp4"),
+        )
+        assertEquals(
+            "cannot open [LOCAL_URI]",
+            MediaDiagnosticRedactor.redactDiagnostic("cannot open file:/sdcard/DCIM/private.mp4"),
+        )
+        assertEquals(
+            "cannot open [LOCAL_PATH]",
+            MediaDiagnosticRedactor.redactDiagnostic("cannot open C:\\Program Files\\alice\\secret.mp4"),
+        )
+        assertEquals(
+            "cannot open [LOCAL_PATH]",
+            MediaDiagnosticRedactor.redactDiagnostic("cannot open \\\\fileserver\\share\\my file.mp4"),
+        )
+        for (publicText in listOf(
+            "Playback failed: unsupported codec (status 500)",
+            "Media source requires a local pick: permission denied (status 403)",
+        )) {
+            assertEquals(publicText, MediaDiagnosticRedactor.redactDiagnostic(publicText))
+        }
+    }
+
+    @Test
     fun redactorFailsClosedWhenTextRedactorThrowsOrLeaksResidual() {
         assertEquals(
             MediaDiagnosticRedactor.REDACTION_FAILED,
@@ -161,6 +210,14 @@ class MediaErrorRedactionTest {
         assertEquals(
             MediaDiagnosticRedactor.REDACTION_FAILED,
             MediaDiagnosticRedactor.redactWith("benign", 200) { _, _ -> "path /data/user/0/secret" },
+        )
+        assertEquals(
+            MediaDiagnosticRedactor.REDACTION_FAILED,
+            MediaDiagnosticRedactor.redactWith("benign", 200) { _, _ -> "path C:/Users/alice/secret.mp4" },
+        )
+        assertEquals(
+            MediaDiagnosticRedactor.REDACTION_FAILED,
+            MediaDiagnosticRedactor.redactWith("benign", 200) { _, _ -> "path file:/sdcard/secret.mp4" },
         )
         assertEquals(
             MediaDiagnosticRedactor.REDACTION_FAILED,

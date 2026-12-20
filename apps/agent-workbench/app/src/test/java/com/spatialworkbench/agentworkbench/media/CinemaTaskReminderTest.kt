@@ -46,14 +46,46 @@ class CinemaTaskReminderTest {
         controller.publish(CinemaReminderEvent("one", CinemaReminderKind.PROGRESS, "one"))
         controller.publish(CinemaReminderEvent("two", CinemaReminderKind.PROGRESS, "two"))
         val overflow = controller.publish(CinemaReminderEvent("three", CinemaReminderKind.PROGRESS, "three"))
-        assertEquals(listOf("one", "two"), overflow.reminders.map { it.id })
+        assertEquals(listOf("two", "three"), overflow.reminders.map { it.id })
         assertEquals(1, overflow.droppedOverflow)
 
-        val afterDismiss = controller.dismiss("one")
-        assertEquals(listOf("two"), afterDismiss.reminders.map { it.id })
+        val afterDismiss = controller.dismiss("two")
+        assertEquals(listOf("three"), afterDismiss.reminders.map { it.id })
         val afterRefill = controller.publish(CinemaReminderEvent("four", CinemaReminderKind.PROGRESS, "four"))
-        assertEquals(listOf("two", "four"), afterRefill.reminders.map { it.id })
+        assertEquals(listOf("three", "four"), afterRefill.reminders.map { it.id })
         assertEquals(1, afterRefill.droppedOverflow)
+    }
+
+    @Test
+    fun retentionEvictsLowestPriorityOldestBeforeNewHigherPriorityEvents() {
+        val controller = CinemaReminderController(CinemaReminderPolicy(maxRetained = 3))
+        controller.publish(CinemaReminderEvent("p1", CinemaReminderKind.PROGRESS, "p1"))
+        controller.publish(CinemaReminderEvent("p2", CinemaReminderKind.PROGRESS, "p2"))
+        controller.publish(CinemaReminderEvent("f1", CinemaReminderKind.FAILURE_OR_BLOCKED, "f1"))
+        val approval = controller.publish(CinemaReminderEvent("a1", CinemaReminderKind.APPROVAL_REQUIRED, "a1"))
+        assertEquals(listOf("a1", "f1", "p2"), approval.reminders.map { it.id })
+        assertEquals(3, approval.reminders.size)
+        assertEquals(1, approval.droppedOverflow)
+        assertEquals(0, approval.ignoredDuplicates)
+
+        val secondApproval = controller.publish(CinemaReminderEvent("a2", CinemaReminderKind.APPROVAL_REQUIRED, "a2"))
+        assertEquals(listOf("a1", "a2", "f1"), secondApproval.reminders.map { it.id })
+        assertEquals(2, secondApproval.droppedOverflow)
+
+        val rejectedProgress = controller.publish(CinemaReminderEvent("p3", CinemaReminderKind.PROGRESS, "p3"))
+        assertEquals(listOf("a1", "a2", "f1"), rejectedProgress.reminders.map { it.id })
+        assertEquals(3, rejectedProgress.droppedOverflow)
+        assertEquals(0, rejectedProgress.ignoredDuplicates)
+
+        val upgradeWhenFull = controller.publish(CinemaReminderEvent("f1", CinemaReminderKind.APPROVAL_REQUIRED, "f1 approved"))
+        assertEquals(listOf("f1", "a1", "a2"), upgradeWhenFull.reminders.map { it.id })
+        assertEquals(CinemaReminderKind.APPROVAL_REQUIRED, upgradeWhenFull.reminders.first().kind)
+        assertEquals(3, upgradeWhenFull.droppedOverflow)
+
+        val duplicateWhenFull = controller.publish(CinemaReminderEvent("a1", CinemaReminderKind.APPROVAL_REQUIRED, "a1 again"))
+        assertEquals(listOf("f1", "a1", "a2"), duplicateWhenFull.reminders.map { it.id })
+        assertEquals(1, duplicateWhenFull.ignoredDuplicates)
+        assertEquals(3, duplicateWhenFull.droppedOverflow)
     }
 
     @Test
@@ -318,8 +350,12 @@ class CinemaTaskReminderTest {
     }
 
     @Test
-    fun zeroAutoApprovalAndZeroSideEffectsWithCountingProbe() {
-        val probe = SideEffectProbe()
+    fun reminderSurfaceHasNoApprovalEntryPointAndOnlyDisplayOrDuckingEffects() {
+        // Negative-evidence boundary: the exercised controller has no approval/action callbacks to
+        // spy on, so these behavioral assertions only prove that reminder calls never start,
+        // prepare or release playback and that the sole side effect is idempotent ducking. The
+        // proof that no approval/action entry point exists is the parameter whitelist and
+        // forbidden-token source contract below.
         val backend = RecordingPlaybackBackend()
         val session = CinemaMediaSession(backend, InMemoryStore())
         session.selectLocalMedia(
@@ -330,9 +366,14 @@ class CinemaTaskReminderTest {
         val startBefore = backend.startCount
         val prepareBefore = backend.prepareCalls
         val setSourceBefore = backend.setSourceCalls.size
+        val releaseBefore = backend.releaseCount
+        val transitions = mutableListOf<Boolean>()
 
         val controller = CinemaReminderController(
-            onDuckingChanged = { active -> session.setReminderDucking(active) },
+            onDuckingChanged = { active ->
+                transitions += active
+                session.setReminderDucking(active)
+            },
         )
         controller.publish(CinemaReminderEvent("danger", CinemaReminderKind.APPROVAL_REQUIRED, "Dangerous call approval"))
         controller.publish(CinemaReminderEvent("fail", CinemaReminderKind.FAILURE_OR_BLOCKED, "Task failed"))
@@ -341,26 +382,42 @@ class CinemaTaskReminderTest {
         controller.publish(CinemaReminderEvent("done", CinemaReminderKind.COMPLETED_OR_RESULT, "Task completed"))
         controller.clearOnExit()
 
-        assertEquals(0, probe.approve)
-        assertEquals(0, probe.publish)
-        assertEquals(0, probe.send)
-        assertEquals(0, probe.delete)
-        assertEquals(0, probe.dangerousCall)
+        assertEquals(listOf(true, false, true, false), transitions)
         assertEquals(startBefore, backend.startCount)
         assertEquals(prepareBefore, backend.prepareCalls)
         assertEquals(setSourceBefore, backend.setSourceCalls.size)
+        assertEquals(releaseBefore, backend.releaseCount)
         assertFalse(session.current().playback.isPlaying)
-        assertEquals(0, probe.total)
 
         val models = readSource("media/CinemaReminderModels.kt").replace("\r\n", "\n")
         val controllerStart = models.indexOf("class CinemaReminderController(")
         val constructorEnd = models.indexOf(") {", controllerStart)
         assertTrue(controllerStart >= 0 && constructorEnd > controllerStart)
         val constructor = models.substring(controllerStart, constructorEnd)
-        assertTrue(constructor.contains("policy: CinemaReminderPolicy"))
-        assertTrue(constructor.contains("onDuckingChanged: (Boolean) -> Unit"))
-        for (forbidden in listOf("onApprove", "onPublish", "onSend", "onDelete", "dangerousCall", "HitlApproval")) {
-            assertFalse("controller must not accept $forbidden", constructor.contains(forbidden))
+        assertEquals(
+            "controller constructor must stay limited to policy and ducking callback",
+            listOf("policy", "onDuckingChanged"),
+            parameterNames(constructor),
+        )
+        val eventStart = models.indexOf("data class CinemaReminderEvent(")
+        val eventEnd = models.indexOf(") {", eventStart)
+        assertTrue(eventStart >= 0 && eventEnd > eventStart)
+        assertEquals(
+            "reminder event must carry display metadata only",
+            listOf("id", "kind", "title", "detail"),
+            parameterNames(models.substring(eventStart, eventEnd)),
+        )
+        for (forbidden in listOf(
+            "onApprove",
+            "approveReminder",
+            "HitlApproval",
+            "WorkspaceAction",
+            "dangerousCall",
+            "delete(",
+            "send(",
+        )) {
+            assertFalse("controller constructor must not accept $forbidden", constructor.contains(forbidden))
+            assertFalse("reminder models must not expose $forbidden", models.contains(forbidden))
         }
     }
 
@@ -371,6 +428,13 @@ class CinemaTaskReminderTest {
         val overlayStart = ui.indexOf("fun CinemaReminderOverlay(")
         assertTrue("CinemaReminderOverlay must exist", overlayStart >= 0)
         val overlay = ui.substring(overlayStart)
+        val overlaySignatureEnd = ui.indexOf(") {", overlayStart)
+        assertTrue(overlaySignatureEnd > overlayStart)
+        assertEquals(
+            "overlay may only take display data plus dismiss and layout params",
+            listOf("reminders", "isZh", "onDismiss", "modifier", "maxVisible"),
+            parameterNames(ui.substring(overlayStart, overlaySignatureEnd)),
+        )
         for (forbidden in listOf(
             "Color(0x",
             "rgba(",
@@ -409,6 +473,12 @@ class CinemaTaskReminderTest {
         assertTrue(engine.contains("fun dismissReminder("))
     }
 
+    private fun parameterNames(signature: String): List<String> =
+        Regex("""(?m)^\s*(?:(?:private|val)\s+)*([A-Za-z_]\w*)\s*:""")
+            .findAll(signature)
+            .map { it.groupValues[1] }
+            .toList()
+
     private fun readSource(relativePath: String): String {
         val relative = "src/main/java/com/spatialworkbench/agentworkbench/$relativePath"
         val candidates = listOf(
@@ -417,15 +487,6 @@ class CinemaTaskReminderTest {
         )
         return candidates.firstOrNull { it.isFile }?.readText()
             ?: error("Source not found: $relative")
-    }
-
-    private class SideEffectProbe {
-        var approve = 0
-        var publish = 0
-        var send = 0
-        var delete = 0
-        var dangerousCall = 0
-        val total: Int get() = approve + publish + send + delete + dangerousCall
     }
 
     private class InMemoryStore : PlaybackPositionStore {

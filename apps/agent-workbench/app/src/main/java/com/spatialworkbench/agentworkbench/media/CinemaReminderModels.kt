@@ -68,6 +68,12 @@ data class CinemaReminderPolicy(
     }
 }
 
+/**
+ * [ignoredDuplicates] counts duplicate publishes whose priority did not improve the retained
+ * event. [droppedOverflow] counts events discarded by the retention cap: incoming events rejected
+ * because the retained set was full of equal-or-higher-priority reminders, plus retained entries
+ * evicted to admit a higher-or-equal-priority reminder.
+ */
 data class CinemaReminderSnapshot(
     val reminders: List<CinemaReminderEvent> = emptyList(),
     val duckingActive: Boolean = false,
@@ -80,8 +86,11 @@ data class CinemaReminderSnapshot(
 /**
  * Pure JVM reminder coordinator: priority ranking with stable arrival order, deduplication by
  * stable event id (higher priority may upgrade an existing event; lower/equal duplicates are
- * ignored), bounded retention, and one boolean ducking transition on empty <-> non-empty. It has
- * no approval or execution surface. Playback intent and media source are never touched here.
+ * ignored), bounded retention that never rejects an incoming higher-priority reminder in favor of
+ * a lower-priority one (at capacity, the lowest-priority/oldest-arrival entry is evicted for an
+ * incoming event of equal or higher priority; otherwise the incoming event is dropped), and one
+ * boolean ducking transition on empty <-> non-empty. It has no approval or execution surface.
+ * Playback intent and media source are never touched here.
  */
 class CinemaReminderController(
     private val policy: CinemaReminderPolicy = CinemaReminderPolicy(),
@@ -101,27 +110,43 @@ class CinemaReminderController(
         val safe = sanitize(event)
         val existing = events[safe.id]
         when {
-            existing == null -> {
-                if (events.size >= policy.effectiveMaxRetained) {
+            existing != null -> {
+                if (safe.kind.priority < existing.kind.priority) {
+                    events[safe.id] = safe
+                } else {
+                    ignoredDuplicates += 1
+                    snapshot = snapshot.copy(ignoredDuplicates = ignoredDuplicates)
+                    return snapshot
+                }
+            }
+            events.size >= policy.effectiveMaxRetained -> {
+                val evictId = evictionCandidateId()
+                if (evictId == null || safe.kind.priority > events.getValue(evictId).kind.priority) {
                     droppedOverflow += 1
                     snapshot = snapshot.copy(droppedOverflow = droppedOverflow)
                     return snapshot
                 }
+                events.remove(evictId)
+                arrivalOrder.remove(evictId)
                 events[safe.id] = safe
                 arrivalOrder[safe.id] = nextArrival++
-            }
-            safe.kind.priority < existing.kind.priority -> {
-                events[safe.id] = safe
+                droppedOverflow += 1
             }
             else -> {
-                ignoredDuplicates += 1
-                snapshot = snapshot.copy(ignoredDuplicates = ignoredDuplicates)
-                return snapshot
+                events[safe.id] = safe
+                arrivalOrder[safe.id] = nextArrival++
             }
         }
         recompute()
         return snapshot
     }
+
+    /** Lowest-priority retained entry; ties resolve to the oldest arrival. */
+    private fun evictionCandidateId(): String? =
+        events.values.minWithOrNull(
+            compareByDescending<CinemaReminderEvent> { it.kind.priority }
+                .thenBy { arrivalOrder[it.id] ?: Long.MAX_VALUE },
+        )?.id
 
     fun dismiss(id: String): CinemaReminderSnapshot {
         if (events.remove(id) == null) return snapshot

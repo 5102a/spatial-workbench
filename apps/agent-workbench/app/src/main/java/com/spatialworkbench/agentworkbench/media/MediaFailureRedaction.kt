@@ -181,18 +181,26 @@ object MediaDiagnosticRedactor {
     const val REDACTION_FAILED: String = "Playback diagnostic withheld (redaction failed)"
     const val MAX_DETAIL_CHARS: Int = 200
 
-    private val SCHEME_URI = Regex("(?i)\\b(?:https?|rtsp|rtsps|file|content)://[^\\s\"'<>]+")
-    private val USERINFO = Regex("(?i)\\b([a-z][a-z0-9+.-]*://)([^/\\s@]+)@")
-    private val WINDOWS_PATH = Regex("(?i)\\b[a-z]:\\\\[^\\s\"'<>]+")
-    private val UNC_PATH = Regex("(?i)\\\\\\\\[^\\s\\\\\"'<>]+\\\\[^\\s\"'<>]+")
-    private val POSIX_PATH = Regex("(?<![\\w/:])\\/(?:[A-Za-z0-9_.-]+\\/)+[A-Za-z0-9_.-]*")
+    private val PATH_SEGMENT = """[^\s"'<>\\/]+"""
+    private val FINAL_PATH_SEGMENT =
+        """$PATH_SEGMENT(?: [^\s"'<>\\/]*\.[A-Za-z0-9]{1,16})?"""
+    private val PATH_TAIL = """(?:$PATH_SEGMENT(?: $PATH_SEGMENT)*[\\/])*$FINAL_PATH_SEGMENT"""
 
-    private val RESIDUAL_USERINFO = Regex("(?i)\\b[a-z][a-z0-9+.-]*://(?!\\[REDACTED\\]@)[^/\\s@]+@")
-    private val RESIDUAL_LOCAL_URI = Regex("(?i)\\b(?:file|content)://")
-    private val RESIDUAL_WINDOWS_PATH = Regex("(?i)\\b[a-z]:\\\\")
-    private val RESIDUAL_UNC_PATH = Regex("(?i)\\\\\\\\[^\\s\\\\\"'<>]+\\\\")
+    // `file:/` (single slash) is accepted alongside standard `scheme://` URIs.
+    private val SCHEME_URI = Regex(
+        """(?i)\b(?:https?|rtsp|rtsps|content)://[^\s"'<>]+|\bfile:/{1,2}[^\s"'<>]+""",
+    )
+    private val USERINFO = Regex("""(?i)\b([a-z][a-z0-9+.-]*://)([^/\s@]+)@""")
+    private val WINDOWS_PATH = Regex("""(?i)\b[a-z]:[\\/]$PATH_TAIL""")
+    private val UNC_PATH = Regex("""(?i)\\\\$PATH_SEGMENT\\$PATH_TAIL""")
+    private val POSIX_PATH = Regex("""(?<![\w/])/$PATH_TAIL""")
+
+    private val RESIDUAL_USERINFO = Regex("""(?i)\b[a-z][a-z0-9+.-]*://(?!\[REDACTED\]@)[^/\s@]+@""")
+    private val RESIDUAL_LOCAL_URI = Regex("""(?i)\b(?:file|content):/+""")
+    private val RESIDUAL_WINDOWS_PATH = Regex("""(?i)\b[a-z]:[\\/]""")
+    private val RESIDUAL_UNC_PATH = Regex("""(?i)\\\\[^\s\\"'<>]+\\""")
     private val RESIDUAL_POSIX_PATH = Regex(
-        "(?i)(?<![\\w/:])/(?:data|storage|sdcard|mnt|home|Users|var|tmp|system|private|root)/",
+        """(?i)(?<![\w/])/(?:data|storage|sdcard|mnt|home|Users|var|tmp|system|private|root)/""",
     )
     private val RESIDUAL_QUERY_SECRET = Regex(
         "(?i)[?&](?:token|access_token|refresh_token|auth_token|authorization|auth|key|api_key|" +

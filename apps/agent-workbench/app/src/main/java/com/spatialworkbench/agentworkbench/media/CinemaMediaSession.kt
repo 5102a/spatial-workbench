@@ -79,10 +79,28 @@ class CinemaMediaSession(
     }
 
     fun dismissSelectionError(): CinemaMediaState {
-        state = state.copy(
-            selection = LocalMediaSelectionState(),
-            errorMessage = if (state.status == PlaybackStatus.ERROR) null else state.errorMessage,
-        )
+        val failedClosed = state.status == PlaybackStatus.ERROR ||
+            (state.status == PlaybackStatus.IDLE && state.selection.error != null)
+        if (failedClosed) {
+            state = state.copy(
+                source = MediaSource.BuiltInDemo,
+                playback = state.playback.copy(
+                    sourceUrl = "",
+                    activeTitle = MediaSource.DEFAULT_DEMO_TITLE,
+                    isPlaying = false,
+                    positionMs = 0L,
+                    durationMs = 6000L,
+                ),
+                status = PlaybackStatus.IDLE,
+                selection = LocalMediaSelectionState(),
+                errorMessage = null,
+            )
+        } else {
+            state = state.copy(
+                selection = LocalMediaSelectionState(),
+                errorMessage = if (state.status == PlaybackStatus.ERROR) null else state.errorMessage,
+            )
+        }
         notifyState()
         return state
     }
@@ -146,11 +164,16 @@ class CinemaMediaSession(
         if (state.playback.isPlaying) pause() else resume()
 
     fun pause(): CinemaMediaState {
-        if (!state.playback.isPlaying && state.status == PlaybackStatus.PAUSED) return state
+        if (!state.playback.isPlaying) {
+            val alreadyStopped = state.status == PlaybackStatus.PAUSED ||
+                state.status == PlaybackStatus.ERROR ||
+                state.selection.error != null
+            if (alreadyStopped) return state
+        }
         runCatching { backend.pause() }
         state = state.copy(
             playback = state.playback.copy(isPlaying = false),
-            status = PlaybackStatus.PAUSED,
+            status = if (state.status == PlaybackStatus.ERROR) PlaybackStatus.ERROR else PlaybackStatus.PAUSED,
         )
         saveSnapshot()
         notifyState()
@@ -158,6 +181,7 @@ class CinemaMediaSession(
     }
 
     fun resume(): CinemaMediaState {
+        if (state.selection.error != null || state.status == PlaybackStatus.ERROR) return state
         if (state.playback.isPlaying && backendPrepared) return state
         state = state.copy(playback = state.playback.copy(isPlaying = true))
         when {
@@ -396,13 +420,14 @@ class CinemaMediaSession(
         cinema: CinemaPlaybackState,
         validateLocal: (String) -> Boolean = { true },
     ): CinemaMediaState {
+        val rejected = state.selection.error != null || state.status == PlaybackStatus.ERROR
         val playChanged = cinema.isPlaying != state.playback.isPlaying
         if (playChanged && !cinema.isPlaying) {
             captureBackendPosition()
         }
         val current = state.playback
         var sourceChanged = false
-        if (cinema.sourceUrl != current.sourceUrl) {
+        if (!rejected && cinema.sourceUrl != current.sourceUrl) {
             val targetSource = CinemaPlaybackMapping.sourceFromUrl(cinema.sourceUrl, cinema.activeTitle)
             if (targetSource == null) {
                 state = state.copy(
@@ -437,12 +462,15 @@ class CinemaMediaSession(
         }
         val volumeChanged = cinema.volume.coerceIn(0f, 1f) != current.volume ||
             cinema.audioDuckingEnabled != current.audioDuckingEnabled
+        // A rejected/error session must never be nudged into PREPARING or playback by an
+        // external isPlaying=true (ACP cinema.control or wing panel play); it may only stop.
+        val nextIsPlaying = if (rejected) state.playback.isPlaying && cinema.isPlaying else cinema.isPlaying
         val nextPlayback = state.playback.copy(
             volume = cinema.volume.coerceIn(0f, 1f),
             aspectRatio = cinema.aspectRatio,
             theaterDimming = cinema.theaterDimming,
             audioDuckingEnabled = cinema.audioDuckingEnabled,
-            isPlaying = cinema.isPlaying,
+            isPlaying = nextIsPlaying,
             durationMs = if (sourceChanged) 0L else state.playback.durationMs,
             positionMs = if (sourceChanged) 0L else state.playback.positionMs,
         )
@@ -456,7 +484,8 @@ class CinemaMediaSession(
         if (!stateChanged && !volumeChanged && !playChanged) return state
         state = state.copy(playback = nextPlayback)
         if (volumeChanged) applyVolume()
-        if (playChanged) {
+        val playbackToggled = nextPlayback.isPlaying != current.isPlaying
+        if (playbackToggled) {
             if (state.playback.isPlaying) {
                 when {
                     backendPrepared && state.activeSurfaceOwner != null -> {
@@ -464,11 +493,36 @@ class CinemaMediaSession(
                         state = state.copy(status = PlaybackStatus.PLAYING)
                     }
                     backendPrepared -> state = state.copy(status = PlaybackStatus.READY)
+                    state.status == PlaybackStatus.IDLE -> {
+                        val source = state.source
+                        if (source is MediaSource.LocalDocument && !validateLocal(source.uri)) {
+                            state = state.copy(
+                                playback = state.playback.copy(isPlaying = false),
+                                selection = LocalMediaSelectionState(
+                                    error = LocalMediaSelectionError.URI_UNREADABLE,
+                                    detail = "Local video access is not authorized; no content was read.",
+                                ),
+                            )
+                        } else {
+                            state = state.copy(
+                                status = PlaybackStatus.PREPARING,
+                                selection = LocalMediaSelectionState(),
+                                errorMessage = null,
+                            )
+                            prepareSourceInternal(source, pendingSeek = null)
+                        }
+                    }
                     else -> state = state.copy(status = PlaybackStatus.PREPARING)
                 }
             } else {
                 runCatching { backend.pause() }
-                state = state.copy(status = PlaybackStatus.PAUSED)
+                state = state.copy(
+                    status = if (state.status == PlaybackStatus.ERROR) {
+                        PlaybackStatus.ERROR
+                    } else {
+                        PlaybackStatus.PAUSED
+                    },
+                )
                 saveSnapshot()
             }
         }

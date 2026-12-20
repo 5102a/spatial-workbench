@@ -488,6 +488,220 @@ class LocalMediaPlaybackSessionTest {
         assertEquals(1, backend.prepareCalls)
         assertEquals(0.35f, backend.volumeCalls.last(), 0.0001f)
     }
+
+    @Test
+    fun rejectedRestoreIgnoresExternalPlayAndDismissReturnsToRecoverableIdle() {
+        val backend = FakePlaybackBackend()
+        val saved = SavedPlaybackState(
+            source = MediaSource.LocalDocument(
+                "content://docs/private.mp4",
+                "private.mp4",
+                "video/mp4",
+            ),
+            positionMs = 15_000L,
+            durationMs = 60_000L,
+            volume = 0.6f,
+            isPlaying = true,
+            theaterDimming = true,
+            audioDuckingEnabled = true,
+            aspectRatio = CinemaAspectRatio.WIDESCREEN_16_9,
+        )
+        val store = InMemoryPlaybackStore().apply { this.saved = saved }
+        val announcements = mutableListOf<CinemaMediaState>()
+        val session = CinemaMediaSession(backend, store) { announcements += it }
+        session.attachSurface("cinema_window", "surface")
+
+        val rejected = session.restoreSaved { false }
+        assertEquals(PlaybackStatus.ERROR, rejected.status)
+        assertEquals(LocalMediaSelectionError.URI_UNREADABLE, rejected.selection.error)
+        assertFalse(rejected.playback.isPlaying)
+        val setSourceCount = backend.setSourceCalls.size
+        assertEquals(0, backend.prepareCalls)
+        assertEquals(0, backend.startCount)
+        assertTrue(backend.volumeCalls.isEmpty())
+
+        // ACP cinema.control playing=true / wing panel play dispatches workspace isPlaying=true
+        // while sourceUrl is unchanged; the rejected state must ignore it.
+        val synced = session.syncFromWorkspace(rejected.playback.copy(isPlaying = true)) { false }
+        assertEquals(PlaybackStatus.ERROR, synced.status)
+        assertEquals(LocalMediaSelectionError.URI_UNREADABLE, synced.selection.error)
+        assertFalse(synced.playback.isPlaying)
+        assertFalse(backend.isPlaying)
+        assertEquals(setSourceCount, backend.setSourceCalls.size)
+        assertEquals(0, backend.prepareCalls)
+        assertEquals(0, backend.startCount)
+        assertTrue(backend.volumeCalls.isEmpty())
+        assertEquals(synced, announcements.last())
+
+        // Direct session play toggle must not enter PREPARING either.
+        val toggled = session.togglePlayPause()
+        assertEquals(PlaybackStatus.ERROR, toggled.status)
+        assertEquals(LocalMediaSelectionError.URI_UNREADABLE, toggled.selection.error)
+        assertFalse(toggled.playback.isPlaying)
+        assertEquals(0, backend.prepareCalls)
+        assertEquals(0, backend.startCount)
+
+        val dismissed = session.dismissSelectionError()
+        assertEquals(PlaybackStatus.IDLE, dismissed.status)
+        assertNull(dismissed.selection.error)
+        assertFalse(dismissed.playback.isPlaying)
+        assertEquals(MediaSourceKind.BUILTIN_DEMO, dismissed.source.kind)
+        assertEquals("", dismissed.playback.sourceUrl)
+        assertFalse(backend.isPlaying)
+        assertEquals(setSourceCount, backend.setSourceCalls.size)
+        assertEquals(0, backend.prepareCalls)
+        assertEquals(0, backend.startCount)
+        assertEquals(saved, store.saved)
+
+        // After dismiss the picker path works again and prepares the newly authorized file.
+        val retried = session.selectLocalMedia(
+            LocalMediaPickResult.Authorized("content://docs/new.mp4", "new.mp4", "video/mp4"),
+        )
+        assertEquals(PlaybackStatus.PREPARING, retried.status)
+        assertNull(retried.selection.error)
+        assertEquals(MediaSourceKind.LOCAL_DOCUMENT, retried.source.kind)
+        assertEquals("content://docs/new.mp4", retried.playback.sourceUrl)
+        assertEquals(1, backend.setSourceCalls.size)
+        assertEquals(1, backend.prepareCalls)
+        assertEquals(1, backend.createdPlayerCount)
+    }
+
+    @Test
+    fun idleSelectionErrorIgnoresExternalPlayWithoutPreparing() {
+        val backend = FakePlaybackBackend()
+        val session = CinemaMediaSession(backend, InMemoryPlaybackStore())
+        session.attachSurface("cinema_window", "surface")
+        session.pause()
+        session.release()
+        val rejected = session.loadNetworkUrl("file://host/share/x.mp4")
+        assertEquals(PlaybackStatus.IDLE, rejected.status)
+        assertEquals(LocalMediaSelectionError.INVALID_URI, rejected.selection.error)
+        assertFalse(rejected.playback.isPlaying)
+        val setSourceCount = backend.setSourceCalls.size
+        val prepareCount = backend.prepareCalls
+
+        val synced = session.syncFromWorkspace(rejected.playback.copy(isPlaying = true)) { true }
+
+        assertEquals(PlaybackStatus.IDLE, synced.status)
+        assertEquals(LocalMediaSelectionError.INVALID_URI, synced.selection.error)
+        assertFalse(synced.playback.isPlaying)
+        assertFalse(backend.isPlaying)
+        assertEquals(setSourceCount, backend.setSourceCalls.size)
+        assertEquals(prepareCount, backend.prepareCalls)
+        assertEquals(0, backend.createdPlayerCount)
+    }
+
+    @Test
+    fun idleSelectionErrorBlocksEnsurePreparedAndPrepareCurrentSource() {
+        val backend = FakePlaybackBackend()
+        val session = CinemaMediaSession(backend, InMemoryPlaybackStore())
+        session.attachSurface("cinema_window", "surface")
+        val rejected = session.selectLocalMedia(LocalMediaPickResult.PermissionDenied("denied"))
+        assertEquals(PlaybackStatus.IDLE, rejected.status)
+        assertEquals(LocalMediaSelectionError.PERMISSION_DENIED, rejected.selection.error)
+        val before = session.current()
+
+        session.ensurePrepared()
+        val afterEnsure = session.current()
+        assertEquals(before, afterEnsure)
+        assertEquals(PlaybackStatus.IDLE, afterEnsure.status)
+        assertEquals(LocalMediaSelectionError.PERMISSION_DENIED, afterEnsure.selection.error)
+        assertTrue(backend.setSourceCalls.isEmpty())
+        assertEquals(0, backend.prepareCalls)
+        assertEquals(0, backend.createdPlayerCount)
+
+        session.prepareCurrentSource()
+        val afterPrepare = session.current()
+        assertEquals(before, afterPrepare)
+        assertEquals(PlaybackStatus.IDLE, afterPrepare.status)
+        assertEquals(LocalMediaSelectionError.PERMISSION_DENIED, afterPrepare.selection.error)
+        assertTrue(backend.setSourceCalls.isEmpty())
+        assertEquals(0, backend.prepareCalls)
+        assertEquals(0, backend.createdPlayerCount)
+        assertFalse(backend.isPlaying)
+    }
+
+    @Test
+    fun networkUrlValidationPinsSchemeWhitelistAuthorityAndWhitespaceControls() {
+        val allowed = listOf(
+            "http://example.com/a.mp4",
+            "https://example.com/a.mp4",
+            "rtsp://example.com/live",
+            "rtsps://example.com/live",
+            "https://example.com/a.mp4?x=1#y",
+            "  https://example.com/a.mp4  ",
+        )
+        for (url in allowed) {
+            assertTrue("allowed $url", LocalMediaValidation.isAllowedNetworkUrl(url))
+        }
+
+        val rejected = listOf(
+            "file://host/share/x.mp4",
+            "file:///sdcard/x.mp4",
+            "content://docs/x.mp4",
+            "ftp://example.com/x.mp4",
+            "javascript:alert(1)",
+            "http:///x",
+            "rtsp:///x",
+            "https://",
+            "https:///path",
+            "https://?x=1",
+            "https://#frag",
+            "http://",
+            "http:/example.com/x.mp4",
+            "https://example.com/a b.mp4",
+            "https://example.com/a\tb.mp4",
+            "https://example.com/a\nb.mp4",
+            "https://example.com/a\u0001b.mp4",
+            "https://example.com/a\u0000b.mp4",
+            "",
+            "   ",
+        )
+        for (url in rejected) {
+            assertFalse("rejected $url", LocalMediaValidation.isAllowedNetworkUrl(url))
+        }
+        for (url in listOf(
+            "file://host/share/x.mp4",
+            "file:///sdcard/x.mp4",
+            "http:///x",
+            "rtsp:///x",
+            "https://",
+            "https:///path",
+            "https://?x=1",
+            "https://example.com/a b.mp4",
+            "https://example.com/a\u0001b.mp4",
+            "ftp://example.com/x.mp4",
+            "javascript:alert(1)",
+        )) {
+            assertNull("mapping $url", CinemaPlaybackMapping.sourceFromUrl(url, "x.mp4"))
+        }
+
+        for (url in listOf("file://host/share/x.mp4", "http:///x", "rtsp:///x")) {
+            val backend = FakePlaybackBackend()
+            val session = CinemaMediaSession(backend, InMemoryPlaybackStore())
+            val before = session.current()
+            val rejectedState = session.loadNetworkUrl(url)
+            assertEquals("load case $url", LocalMediaSelectionError.INVALID_URI, rejectedState.selection.error)
+            assertEquals("load case $url source", before.source, rejectedState.source)
+            assertEquals("load case $url playback", before.playback, rejectedState.playback)
+            assertTrue("load case $url backend", backend.setSourceCalls.isEmpty())
+            assertEquals(0, backend.prepareCalls)
+            assertEquals(0, backend.createdPlayerCount)
+
+            val syncBackend = FakePlaybackBackend()
+            val syncSession = CinemaMediaSession(syncBackend, InMemoryPlaybackStore())
+            val syncBefore = syncSession.current()
+            val synced = syncSession.syncFromWorkspace(
+                syncBefore.playback.copy(sourceUrl = url, activeTitle = "x.mp4", isPlaying = true),
+            ) { true }
+            assertEquals("sync case $url", LocalMediaSelectionError.INVALID_URI, synced.selection.error)
+            assertEquals("sync case $url source", syncBefore.source, synced.source)
+            assertEquals("sync case $url playback", syncBefore.playback, synced.playback)
+            assertTrue("sync case $url backend", syncBackend.setSourceCalls.isEmpty())
+            assertEquals(0, syncBackend.prepareCalls)
+            assertEquals(0, syncBackend.createdPlayerCount)
+        }
+    }
 }
 
 private class InMemoryPlaybackStore : PlaybackPositionStore {

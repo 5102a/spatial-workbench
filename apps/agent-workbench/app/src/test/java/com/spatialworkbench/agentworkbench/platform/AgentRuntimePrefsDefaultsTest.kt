@@ -82,4 +82,38 @@ class AgentRuntimePrefsDefaultsTest {
         assertFalse(resolution.needsMigration)
         assertEquals(false, resolution.upgradeNoticePending)
     }
+
+    @Test
+    fun autoPairMissingSecurityFieldsFailClosedEvenWhenBaseEnabled() {
+        val base = AgentRuntimeSettings(a2aHostEnabled = true, allowRemoteControl = true)
+        val imported = applyAutoPairSecurityPrefs(
+            base = base,
+            explicitA2aHostEnabled = null,
+            explicitAllowRemoteControl = null,
+        )
+        assertFalse("Missing a2aHostEnabled must fail closed", imported.a2aHostEnabled)
+        assertFalse("Missing allowRemoteControl must fail closed", imported.allowRemoteControl)
+        assertEquals(AgentRuntimeSettings.DEFAULT_AGENT_ID, imported.a2aAgentId)
+        assertEquals(AgentRuntimeSettings.DEFAULT_AGENT_NAME, imported.a2aAgentName)
+    }
+
+    @Test
+    fun autoPairExplicitSecurityFieldsAreHonored() {
+        val base = AgentRuntimeSettings(a2aHostEnabled = false, allowRemoteControl = false)
+        val imported = applyAutoPairSecurityPrefs(
+            base = base,
+            explicitA2aHostEnabled = true,
+            explicitAllowRemoteControl = false,
+        )
+        assertTrue(imported.a2aHostEnabled)
+        assertFalse(imported.allowRemoteControl)
+
+        val partial = applyAutoPairSecurityPrefs(
+            base = AgentRuntimeSettings(a2aHostEnabled = true, allowRemoteControl = true),
+            explicitA2aHostEnabled = false,
+            explicitAllowRemoteControl = null,
+        )
+        assertFalse(partial.a2aHostEnabled)
+        assertFalse(partial.allowRemoteControl)
+    }
 }

@@ -106,6 +106,20 @@ internal fun resolveSecurityPrefsForLoad(
 }
 
 /**
+ * Applies one-shot auto-pair security toggles fail-closed: when `a2aHostEnabled` or
+ * `allowRemoteControl` is omitted from the auto-pair JSON, the result is `false` even if
+ * [base] had previously enabled it. Only an explicit field in the auto-pair file can set `true`.
+ */
+internal fun applyAutoPairSecurityPrefs(
+    base: AgentRuntimeSettings,
+    explicitA2aHostEnabled: Boolean?,
+    explicitAllowRemoteControl: Boolean?,
+): AgentRuntimeSettings = base.copy(
+    a2aHostEnabled = explicitA2aHostEnabled ?: false,
+    allowRemoteControl = explicitAllowRemoteControl ?: false,
+)
+
+/**
  * Persists Pi-Core LLM API configuration, Voice STT/TTS engine settings, and AetherDesk A2A Hub
  * registration toggles in app-private SharedPreferences (excluded from Android Cloud Backup &
  * Device Transfer), with one-shot local provisioning via `agent_llm_autopair.json` that deletes
@@ -289,38 +303,46 @@ object AgentRuntimePrefsStore {
                 }
                 if (baseUrl.isBlank() || model.isBlank()) return@runCatching null
                 Log.i(TAG, "Imported one-shot local agent LLM profile (provider=${provider.wireId}, model=$model, effort=${reasoningEffort.wireId})")
-                Triple(
-                    base.copy(
-                        llmConfig = base.llmConfig.copy(
-                            provider = provider,
-                            baseUrl = baseUrl,
-                            apiKey = apiKey,
-                            model = model,
-                            reasoningEffort = reasoningEffort,
-                            streamingEnabled = if (json.has("streamingEnabled")) json.optBoolean("streamingEnabled", true) else base.llmConfig.streamingEnabled,
-                        ),
-                        voiceEngineMode = if (json.has("voiceEngineMode")) VoiceEngineMode.parse(json.optString("voiceEngineMode")) else base.voiceEngineMode,
-                        voiceApiBaseUrl = if (json.has("voiceApiBaseUrl")) json.optString("voiceApiBaseUrl", "").trim() else base.voiceApiBaseUrl,
-                        voiceApiKey = if (json.has("voiceApiKey")) json.optString("voiceApiKey", "").trim() else base.voiceApiKey,
-                        sttModel = if (json.has("sttModel")) json.optString("sttModel", "").trim().ifBlank { base.sttModel } else base.sttModel,
-                        ttsModel = if (json.has("ttsModel")) json.optString("ttsModel", "").trim().ifBlank { base.ttsModel } else base.ttsModel,
-                        ttsVoice = if (json.has("ttsVoice")) json.optString("ttsVoice", "").trim().ifBlank { base.ttsVoice } else base.ttsVoice,
-                        ttsReplyEnabled = if (json.has("ttsReplyEnabled")) json.optBoolean("ttsReplyEnabled", true) else base.ttsReplyEnabled,
-                        wakeWordEnabled = if (json.has("wakeWordEnabled")) json.optBoolean("wakeWordEnabled", true) else base.wakeWordEnabled,
-                        wakeWords = if (json.has("wakeWords")) {
-                            json.optString("wakeWords", "").trim().ifBlank { WakeWordMatcher.DEFAULT_WAKE_WORDS }
-                        } else {
-                            base.wakeWords
-                        },
-                        a2aHostEnabled = if (json.has("a2aHostEnabled")) json.optBoolean("a2aHostEnabled", false) else base.a2aHostEnabled,
-                        a2aAgentId = if (json.has("a2aAgentId")) json.optString("a2aAgentId", "").trim().ifBlank { base.a2aAgentId } else base.a2aAgentId,
-                        a2aAgentName = if (json.has("a2aAgentName")) json.optString("a2aAgentName", "").trim().ifBlank { base.a2aAgentName } else base.a2aAgentName,
-                        allowRemoteControl = if (json.has("allowRemoteControl")) json.optBoolean("allowRemoteControl", false) else base.allowRemoteControl,
-                        mcpServersSpec = if (json.has("mcpServersSpec")) json.optString("mcpServersSpec", "").trim() else base.mcpServersSpec,
+                val importedWithoutSecurity = base.copy(
+                    llmConfig = base.llmConfig.copy(
+                        provider = provider,
+                        baseUrl = baseUrl,
+                        apiKey = apiKey,
+                        model = model,
+                        reasoningEffort = reasoningEffort,
+                        streamingEnabled = if (json.has("streamingEnabled")) json.optBoolean("streamingEnabled", true) else base.llmConfig.streamingEnabled,
                     ),
-                    file,
-                    file.lastModified(),
+                    voiceEngineMode = if (json.has("voiceEngineMode")) VoiceEngineMode.parse(json.optString("voiceEngineMode")) else base.voiceEngineMode,
+                    voiceApiBaseUrl = if (json.has("voiceApiBaseUrl")) json.optString("voiceApiBaseUrl", "").trim() else base.voiceApiBaseUrl,
+                    voiceApiKey = if (json.has("voiceApiKey")) json.optString("voiceApiKey", "").trim() else base.voiceApiKey,
+                    sttModel = if (json.has("sttModel")) json.optString("sttModel", "").trim().ifBlank { base.sttModel } else base.sttModel,
+                    ttsModel = if (json.has("ttsModel")) json.optString("ttsModel", "").trim().ifBlank { base.ttsModel } else base.ttsModel,
+                    ttsVoice = if (json.has("ttsVoice")) json.optString("ttsVoice", "").trim().ifBlank { base.ttsVoice } else base.ttsVoice,
+                    ttsReplyEnabled = if (json.has("ttsReplyEnabled")) json.optBoolean("ttsReplyEnabled", true) else base.ttsReplyEnabled,
+                    wakeWordEnabled = if (json.has("wakeWordEnabled")) json.optBoolean("wakeWordEnabled", true) else base.wakeWordEnabled,
+                    wakeWords = if (json.has("wakeWords")) {
+                        json.optString("wakeWords", "").trim().ifBlank { WakeWordMatcher.DEFAULT_WAKE_WORDS }
+                    } else {
+                        base.wakeWords
+                    },
+                    a2aAgentId = if (json.has("a2aAgentId")) json.optString("a2aAgentId", "").trim().ifBlank { base.a2aAgentId } else base.a2aAgentId,
+                    a2aAgentName = if (json.has("a2aAgentName")) json.optString("a2aAgentName", "").trim().ifBlank { base.a2aAgentName } else base.a2aAgentName,
+                    mcpServersSpec = if (json.has("mcpServersSpec")) json.optString("mcpServersSpec", "").trim() else base.mcpServersSpec,
                 )
+                val imported = applyAutoPairSecurityPrefs(
+                    base = importedWithoutSecurity,
+                    explicitA2aHostEnabled = if (json.has("a2aHostEnabled")) {
+                        json.optBoolean("a2aHostEnabled", false)
+                    } else {
+                        null
+                    },
+                    explicitAllowRemoteControl = if (json.has("allowRemoteControl")) {
+                        json.optBoolean("allowRemoteControl", false)
+                    } else {
+                        null
+                    },
+                )
+                Triple(imported, file, file.lastModified())
             }.getOrNull()
             if (parsed != null) return parsed
         }

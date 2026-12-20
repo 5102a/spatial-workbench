@@ -30,6 +30,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.util.ArrayDeque
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
@@ -206,9 +207,7 @@ class SpatialAgentSecurityWiringTest {
         assertNotNull(writeEnv.approvalId)
         assertEquals(0, host.writeCalls.get())
         val wireJson = writeEnv.toJson().stringify()
-        assertFalse(wireJson.contains("nonce"))
-        assertFalse(wireJson.contains("binding_mac"))
-        assertFalse(wireJson.contains("approverSessionProof"))
+        assertNoSecretWireFields(wireJson)
 
         val deleteEnv = wiring.execute(
             deleteCtx,
@@ -433,6 +432,38 @@ class SpatialAgentSecurityWiringTest {
     }
 
     @Test
+    fun subagentContextInheritsTaintedParentFlagAndTrace() {
+        val sink = InMemoryAuditSink()
+        val host = FakeSpatialAcpHost()
+        val wiring = AgentSecurityWiring(host = host, allowRemoteControl = { true }, auditSink = sink)
+        val traceId = newUuidV7TraceId()
+        val parentCtx = ExecutionContext.localAgent(
+            callerAgentId = "xinglan",
+            traceId = traceId,
+            taskId = "task_parent_tainted",
+            contextId = "ctx_parent_tainted",
+            tainted = true,
+        )
+
+        val childCtx = wiring.subagentContext(parentCtx, "Researcher", 0)
+        assertTrue("Tainted parent must propagate taint to child", childCtx.tainted)
+        assertEquals(traceId, childCtx.traceId)
+        assertEquals("task_parent_tainted", childCtx.taskId)
+        assertEquals("ctx_parent_tainted", childCtx.contextId)
+        assertEquals(CallerKind.SUBAGENT, childCtx.callerKind)
+        assertEquals("subagent-researcher", childCtx.callerAgentId)
+        assertEquals(parentCtx.hopCount + 1, childCtx.hopCount)
+
+        val allowed = wiring.execute(childCtx, "workspace.get_state")
+        assertTrue(allowed.ok)
+        assertEquals(traceId, allowed.traceId)
+        val subagentEvents = auditEvents(sink).filter { it.str("caller_kind") == "SUBAGENT" }
+        assertTrue(subagentEvents.isNotEmpty())
+        assertTrue(subagentEvents.all { it.str("trace_id") == traceId })
+        assertTrue(subagentEvents.all { it.bool("tainted") == true })
+    }
+
+    @Test
     fun subagentContextPreservesParentTraceAndRemainsReadOnly() {
         val sink = InMemoryAuditSink()
         val host = FakeSpatialAcpHost()
@@ -547,8 +578,7 @@ class SpatialAgentSecurityWiringTest {
         val parsed = MiniJson.parseObject(response)
         val state = parsed.obj("result")?.obj("status")?.str("state")
         assertEquals("input-required", state)
-        assertFalse(response.contains("nonce"))
-        assertFalse(response.contains("binding_mac"))
+        assertNoSecretWireFields(response)
         assertEquals(0, host.dispatchCalls.get())
 
         val normalized = parseA2aTaskRpcReply(ok = true, jsonRpcBody = response, transportError = null)
@@ -573,6 +603,19 @@ class SpatialAgentSecurityWiringTest {
 
     private fun auditEvents(sink: InMemoryAuditSink): List<JsonObject> =
         sink.readLines().map { MiniJson.parseObject(it) }
+
+    private fun assertNoSecretWireFields(payload: String) {
+        val normalized = payload.lowercase(Locale.ROOT).replace("_", "").replace("-", "")
+        listOf(
+            "nonce",
+            "bindingmac",
+            "uisessiontoken",
+            "approversessionproof",
+            "approvalnonce",
+        ).forEach { key ->
+            assertFalse("Wire JSON leaked sensitive key '$key': $payload", normalized.contains(key))
+        }
+    }
 
     private class ScriptedAiClient(
         private val results: List<PiAiTurnResult>,

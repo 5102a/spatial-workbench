@@ -201,6 +201,12 @@ class AetherSpatialVideoSlot internal constructor(
     private val _state = MutableStateFlow(AetherStreamState(slotId = slotId))
     val state: StateFlow<AetherStreamState> = _state.asStateFlow()
 
+    /**
+     * Remote clipboard text pushed by the host.
+     *
+     * API-only: no UI surface collects this flow and there is no clipboard control in WP-04. See
+     * [AetherSpatialVideoSlotCapabilities] — exposing the SDK event is not a wired feature.
+     */
     private val _clipboardEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val clipboardEvents: SharedFlow<String> = _clipboardEvents.asSharedFlow()
 
@@ -966,6 +972,11 @@ class AetherSpatialVideoSlot internal constructor(
         }
     }
 
+    /**
+     * API-only: no UI control calls this. [sendText] falls back to the SDK clipboard call only for
+     * characters that cannot be mapped to HID usages; that internal fallback is not a clipboard
+     * feature and must not be presented as one.
+     */
     fun sendClipboardText(text: String): Boolean {
         if (text.isEmpty()) return false
         synchronized(lock) {
@@ -975,6 +986,7 @@ class AetherSpatialVideoSlot internal constructor(
         }
     }
 
+    /** API-only: no UI control calls this; host power actions are not wired in WP-04. */
     fun sendPowerAction(action: String): Boolean {
         synchronized(lock) {
             val s = activeSessionLocked() ?: return false
@@ -1018,6 +1030,11 @@ class AetherSpatialVideoSlot internal constructor(
         }
     }
 
+    /**
+     * API-only: no UI control calls this. [connect] honors `AetherConnectTarget.viewOnly`, which
+     * every current UI caller leaves at its default `false`, so the stream surface is never
+     * read-only from the UI.
+     */
     fun setViewOnly(viewOnly: Boolean) {
         synchronized(lock) {
             if (released) return
@@ -1044,6 +1061,10 @@ class AetherSpatialVideoSlot internal constructor(
         }
     }
 
+    /**
+     * API-only: no UI control calls this. The resulting [AetherStreamState.privacyActive] value is
+     * only observable state; observing it does not wire the privacy screen.
+     */
     fun setPrivacyScreen(enabled: Boolean) {
         synchronized(lock) {
             if (released) return
@@ -1112,6 +1133,124 @@ internal data class DecodeOutcome(
     val hevcFallbackRequested: Boolean = false,
     val error: String? = null,
 )
+
+/**
+ * Honest UI wiring state of an AetherDesk SDK 0.8.4 capability exposed by [AetherSpatialVideoSlot].
+ */
+internal enum class AetherSdkCapabilityWiring(val wireId: String) {
+    /** A UI surface in this app really calls the capability. */
+    WIRED_IN_UI("wired-in-ui"),
+
+    /** The SDK call exists on the slot but no UI surface calls it. */
+    API_ONLY_NOT_WIRED("api-only-not-wired"),
+}
+
+/**
+ * One declared capability of [AetherSpatialVideoSlot] together with its real wiring state.
+ *
+ * This is a statement of fact about this repository, not a feature flag: it never enables,
+ * disables or proxies an SDK call.
+ */
+internal data class AetherSdkCapabilityStatus(
+    val id: String,
+    val sdkApi: String,
+    val wiring: AetherSdkCapabilityWiring,
+    val note: String,
+) {
+    init {
+        require(id.isNotBlank()) { "Capability id must not be blank" }
+        require(sdkApi.isNotBlank()) { "Capability sdkApi must not be blank" }
+        require(note.isNotBlank()) { "Capability note must not be blank" }
+    }
+
+    val isApiOnly: Boolean
+        get() = wiring == AetherSdkCapabilityWiring.API_ONLY_NOT_WIRED
+}
+
+/**
+ * WP-04 wiring ledger for the AetherDesk SDK 0.8.4 viewer capabilities.
+ *
+ * WP-00 decision 7 and the alignment plan forbid treating an exposed SDK API as a wired feature.
+ * Every capability below therefore records whether a UI surface actually calls it; the four
+ * capabilities that no UI surface calls are declared
+ * [AetherSdkCapabilityWiring.API_ONLY_NOT_WIRED] and any UI that pre-wires them must render
+ * [API_ONLY_UI_LABEL_ZH] / [API_ONLY_UI_LABEL_EN].
+ *
+ * The wiring state was read from the WP-04 stream surfaces only
+ * (`StreamSurfaceWindow.kt`, `EmbeddedCockpitDecks.kt`); no Host or SDK capability is invented here.
+ */
+internal object AetherSpatialVideoSlotCapabilities {
+    const val API_ONLY_UI_LABEL_ZH = "仅 UI 预接线 / API-only 未接线"
+    const val API_ONLY_UI_LABEL_EN = "UI pre-wiring only / API-only, not wired"
+
+    const val POINTER_AND_KEYBOARD = "pointerAndKeyboard"
+    const val QUALITY_AND_FPS = "qualityAndFps"
+    const val DISPLAY_SELECTION = "displaySelection"
+    const val KEYFRAME_REQUEST = "keyframeRequest"
+    const val CLIPBOARD = "clipboard"
+    const val PRIVACY_SCREEN = "privacyScreen"
+    const val VIEW_ONLY = "viewOnly"
+    const val POWER = "power"
+
+    val entries: List<AetherSdkCapabilityStatus> = listOf(
+        AetherSdkCapabilityStatus(
+            id = POINTER_AND_KEYBOARD,
+            sdkApi = "sendPointerMove/sendMouseButton/sendMouseScroll/sendAndroidKeyCode/sendText/sendVirtualShortcut",
+            wiring = AetherSdkCapabilityWiring.WIRED_IN_UI,
+            note = "Both stream surfaces forward pointer, key and shortcut input to the remote host.",
+        ),
+        AetherSdkCapabilityStatus(
+            id = QUALITY_AND_FPS,
+            sdkApi = "updateQuality",
+            wiring = AetherSdkCapabilityWiring.WIRED_IN_UI,
+            note = "Both stream surfaces expose the quality preset segmented control.",
+        ),
+        AetherSdkCapabilityStatus(
+            id = DISPLAY_SELECTION,
+            sdkApi = "selectDisplay",
+            wiring = AetherSdkCapabilityWiring.WIRED_IN_UI,
+            note = "StreamSurfaceWindow exposes one button per host display.",
+        ),
+        AetherSdkCapabilityStatus(
+            id = KEYFRAME_REQUEST,
+            sdkApi = "requestKeyframe",
+            wiring = AetherSdkCapabilityWiring.WIRED_IN_UI,
+            note = "Both stream surfaces expose an IDR/keyframe button.",
+        ),
+        AetherSdkCapabilityStatus(
+            id = CLIPBOARD,
+            sdkApi = "sendClipboardText/clipboardEvents",
+            wiring = AetherSdkCapabilityWiring.API_ONLY_NOT_WIRED,
+            note = "No clipboard UI and no clipboardEvents collector; sendText only falls back to " +
+                "the SDK clipboard call for characters without a HID mapping.",
+        ),
+        AetherSdkCapabilityStatus(
+            id = PRIVACY_SCREEN,
+            sdkApi = "setPrivacyScreen/privacyActive",
+            wiring = AetherSdkCapabilityWiring.API_ONLY_NOT_WIRED,
+            note = "No UI control calls setPrivacyScreen; privacyActive is observed as state only.",
+        ),
+        AetherSdkCapabilityStatus(
+            id = VIEW_ONLY,
+            sdkApi = "setViewOnly/viewOnly",
+            wiring = AetherSdkCapabilityWiring.API_ONLY_NOT_WIRED,
+            note = "No UI control calls setViewOnly and no UI passes viewOnly = true to connect().",
+        ),
+        AetherSdkCapabilityStatus(
+            id = POWER,
+            sdkApi = "sendPowerAction",
+            wiring = AetherSdkCapabilityWiring.API_ONLY_NOT_WIRED,
+            note = "No UI control calls sendPowerAction; host power actions are not offered.",
+        ),
+    )
+
+    val apiOnlyIds: List<String> = entries.filter { it.isApiOnly }.map { it.id }
+
+    fun statusFor(id: String): AetherSdkCapabilityStatus? = entries.firstOrNull { it.id == id }
+
+    fun requireStatus(id: String): AetherSdkCapabilityStatus =
+        statusFor(id) ?: error("Unknown AetherDesk SDK capability: $id")
+}
 
 private class SpatialMediaCodecDecoder {
     companion object {

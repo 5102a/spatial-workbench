@@ -63,26 +63,6 @@
       }
     },
     {
-      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/EmbeddedCockpitDecks.kt",
-      "owner": "WP-04-stream-cockpit",
-      "expiresOn": "2027-03-31",
-      "ticket": "KR1.1-WP-08",
-      "reason": "WP-04 Stream and embedded cockpit migration debt; replace with WP-01 semantic tokens.",
-      "literals": {
-        "Color(0xEC04070E)": 1,
-        "Color(0xF004060C)": 1,
-        "Color(0xFF060912)": 1,
-        "Color(0xFF23D19E)": 4,
-        "Color(0xFF38BDF8)": 1,
-        "Color(0xFF38F2FF)": 1,
-        "Color(0xFF60A5FA)": 1,
-        "Color(0xFF7FA6D6)": 1,
-        "Color(0xFFEB4752)": 4,
-        "Color(0xFFF5A629)": 6,
-        "Color(0xFFFCA5A5)": 1
-      }
-    },
-    {
       "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/HomePage.kt",
       "owner": "WP-03-control-center-home",
       "expiresOn": "2027-03-31",
@@ -95,23 +75,6 @@
         "Color(0xFF7FA6D6)": 2,
         "Color(0xFFEB4752)": 1,
         "Color(0xFFF5A629)": 6
-      }
-    },
-    {
-      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/StreamSurfaceWindow.kt",
-      "owner": "WP-04-stream-cockpit",
-      "expiresOn": "2027-03-31",
-      "ticket": "KR1.1-WP-08",
-      "reason": "WP-04 StreamSurfaceWindow migration debt; replace with WP-01 semantic tokens.",
-      "literals": {
-        "Color(0x3823D19E)": 1,
-        "Color(0xEA050811)": 1,
-        "Color(0xFF060912)": 1,
-        "Color(0xFF23D19E)": 3,
-        "Color(0xFF7FA6D6)": 1,
-        "Color(0xFFEB4752)": 3,
-        "Color(0xFFF5A629)": 5,
-        "Color(0xFFFCA5A5)": 2
       }
     },
     {

@@ -45,7 +45,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.nativeKeyCode
@@ -86,6 +85,11 @@ import com.spatialworkbench.agentworkbench.spatialkit.CenterDeckModule
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec
 import com.spatialworkbench.agentworkbench.spatialkit.GlassButtonVariant
 import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialThemeTokens
+import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialV2Tokens
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignThemeV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignTokensV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialErrorActionKind
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialErrorBanner
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialEyeGazeCursorGrid
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGhostIconButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassButton
@@ -95,7 +99,8 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialLoadingTask
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSegmentedControl
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSpinner
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialStatusDot
-import com.spatialworkbench.agentworkbench.spatialkit.SpatialStatusTag
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialTelemetryHudOverlay
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialTelemetryHudSpec
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialTypography
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
 import com.spatialworkbench.agentworkbench.spatialkit.openPicoInteractionModeDialog
@@ -162,6 +167,7 @@ fun EmbeddedAetherDesktopDeck(
 ) {
     val context = LocalContext.current
     val tokens = LocalSpatialThemeTokens.current
+    val v2Colors = LocalSpatialV2Tokens.current.colors
     val isZh = strings.language == ResolvedLanguage.ZH_CN
     val state by SpatialWorkspaceStore.state.collectAsState()
 
@@ -463,10 +469,10 @@ fun EmbeddedAetherDesktopDeck(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val dotColor = when (aetherState.connectionState) {
-                    AetherConnectionState.CONNECTED -> Color(0xFF23D19E)
-                    AetherConnectionState.CONNECTING -> Color(0xFFF5A629)
-                    AetherConnectionState.ERROR -> Color(0xFFEB4752)
-                    else -> Color(0xFF7FA6D6)
+                    AetherConnectionState.CONNECTED -> v2Colors.success.toComposeColor()
+                    AetherConnectionState.CONNECTING -> v2Colors.warn.toComposeColor()
+                    AetherConnectionState.ERROR -> v2Colors.danger.toComposeColor()
+                    else -> v2Colors.accentCyan.toComposeColor()
                 }
                 SpatialStatusDot(color = dotColor, sizeDp = 8.dp)
                 val hostLabel = aetherState.hostName.ifBlank { restoredTarget.hostName.ifBlank { "Windows PC" } }
@@ -619,13 +625,13 @@ fun EmbeddedAetherDesktopDeck(
                 .fillMaxWidth()
                 .weight(1f)
                 .clip(surfaceShape)
-                .background(Color(0xEC04070E))
+                .background(StreamSurfaceAlwaysDark.canvasBackground.toComposeColor())
                 .border(
                     width = if (pointerHovered || pointerPressed) 1.8.dp else tokens.cardBorderWidthDp.dp,
                     color = if (pointerHovered || pointerPressed) {
-                        tokens.accent.toComposeColor(alphaScale = 0.92f)
+                        StreamSurfaceAlwaysDark.colors.accent.toComposeColor()
                     } else {
-                        tokens.borderColor.toComposeColor(alphaScale = 0.85f)
+                        StreamSurfaceAlwaysDark.colors.border.toComposeColor()
                     },
                     shape = surfaceShape,
                 ),
@@ -647,8 +653,8 @@ fun EmbeddedAetherDesktopDeck(
                 modifier = Modifier
                     .width(fittedWidth)
                     .height(fittedHeight)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xFF060912))
+                    .clip(RoundedCornerShape(SpatialDesignTokensV2.radii.cardSmDp.dp))
+                    .background(StreamSurfaceAlwaysDark.canvasBackground.toComposeColor())
                     .focusRequester(streamFocusRequester)
                     .focusable()
                     .onFocusChanged { focusState ->
@@ -871,38 +877,56 @@ fun EmbeddedAetherDesktopDeck(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         if (aetherState.connectionState == AetherConnectionState.CONNECTING) {
-                            SpatialSpinner(sizeDp = 28.dp, color = tokens.accent.toComposeColor(), strokeWidthDp = 2.8.dp)
+                            SpatialSpinner(
+                                sizeDp = 28.dp,
+                                color = StreamSurfaceAlwaysDark.colors.accentCyan.toComposeColor(),
+                                strokeWidthDp = 2.8.dp,
+                            )
                         } else if (reconnectState.isRetrying) {
-                            SpatialSpinner(sizeDp = 24.dp, color = Color(0xFFF5A629), strokeWidthDp = 2.6.dp)
+                            SpatialSpinner(
+                                sizeDp = 24.dp,
+                                color = StreamSurfaceAlwaysDark.colors.warn.toComposeColor(),
+                                strokeWidthDp = 2.6.dp,
+                            )
                         }
-                        SpatialStatusTag(
-                            text = when {
-                                reconnectState.isRetrying -> if (isZh) {
-                                    "自动重连 ${reconnectState.attempt}/${reconnectState.maxAttempts} · ${reconnectState.nextRetryInMs / 1000}s"
-                                } else {
-                                    "Reconnecting ${reconnectState.attempt}/${reconnectState.maxAttempts} · ${reconnectState.nextRetryInMs / 1000}s"
-                                }
-                                aetherState.connectionState == AetherConnectionState.CONNECTING ->
-                                    if (isZh) "正在连接 ${restoredTarget.hostName.ifBlank { "Windows PC" }}…" else "Connecting PC…"
-                                aetherState.connectionState == AetherConnectionState.ERROR ->
-                                    if (isZh) "连接中断 · 点击重连" else "Connection Error"
-                                else -> if (isZh) "16:9 4K 电脑串流就绪" else "16:9 4K Stream Ready"
-                            },
-                            accent = when {
-                                reconnectState.isRetrying -> Color(0xFFF5A629)
-                                aetherState.connectionState == AetherConnectionState.ERROR -> Color(0xFFEB4752)
-                                else -> tokens.accent.toComposeColor()
-                            },
+                        val statusText = when {
+                            reconnectState.isRetrying -> if (isZh) {
+                                "自动重连 ${reconnectState.attempt}/${reconnectState.maxAttempts} · ${reconnectState.nextRetryInMs / 1000}s"
+                            } else {
+                                "Reconnecting ${reconnectState.attempt}/${reconnectState.maxAttempts} · ${reconnectState.nextRetryInMs / 1000}s"
+                            }
+                            aetherState.connectionState == AetherConnectionState.CONNECTING ->
+                                if (isZh) "正在连接 ${restoredTarget.hostName.ifBlank { "Windows PC" }}…" else "Connecting PC…"
+                            aetherState.connectionState == AetherConnectionState.ERROR ->
+                                if (isZh) "连接中断 · 点击重连" else "Connection Error"
+                            else -> if (isZh) "16:9 4K 电脑串流就绪" else "16:9 4K Stream Ready"
+                        }
+                        StreamSurfaceStatusBadge(
+                            model = StreamSurfaceBadges.connection(
+                                kind = when {
+                                    reconnectState.isRetrying -> StreamSurfaceBadgeKind.RECONNECTING
+                                    aetherState.connectionState == AetherConnectionState.CONNECTING -> StreamSurfaceBadgeKind.CONNECTING
+                                    aetherState.connectionState == AetherConnectionState.ERROR -> StreamSurfaceBadgeKind.ERROR
+                                    else -> StreamSurfaceBadgeKind.READY
+                                },
+                                text = statusText,
+                            ),
                         )
                         val detailError = reconnectState.lastError ?: aetherState.lastError
                         if (!detailError.isNullOrBlank()) {
-                            Text(
-                                text = detailError,
-                                color = Color(0xFFFCA5A5),
-                                style = SpatialTypography.meta,
+                            SpatialErrorBanner(
+                                model = StreamSurfaceErrorModels.detailError(detailError, isZh),
+                                theme = SpatialDesignThemeV2.SPATIAL_DARK,
+                                onAction = { kind ->
+                                    when (kind) {
+                                        SpatialErrorActionKind.RETRY -> connectNow()
+                                        SpatialErrorActionKind.CANCEL -> aetherSlot?.disconnect()
+                                        SpatialErrorActionKind.ROLLBACK -> Unit
+                                    }
+                                },
                             )
                         }
-                        if (reconnectState.isRetrying) {
+                        if (detailError.isNullOrBlank() && reconnectState.isRetrying) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 SpatialGlassButton(
                                     text = if (isZh) "立即重连" else "Retry Now",
@@ -916,7 +940,10 @@ fun EmbeddedAetherDesktopDeck(
                                     onClick = { aetherSlot?.disconnect() },
                                 )
                             }
-                        } else if (aetherState.connectionState != AetherConnectionState.CONNECTING && restoredTarget.hostId.isNotBlank()) {
+                        } else if (detailError.isNullOrBlank() &&
+                            aetherState.connectionState != AetherConnectionState.CONNECTING &&
+                            restoredTarget.hostId.isNotBlank()
+                        ) {
                             SpatialGlassButton(
                                 text = if (isZh) "连接 ${restoredTarget.hostName.ifBlank { "Windows PC" }}" else "Connect PC",
                                 variant = GlassButtonVariant.PRIMARY,
@@ -937,13 +964,15 @@ fun EmbeddedAetherDesktopDeck(
                                 rightClickActive = rightClickFlash,
                             )
                         } else {
-                            SpatialStatusTag(
-                                text = when {
-                                    !handPermissionGranted -> if (isZh) "请先允许手势追踪权限，或点「系统射线」切换 PICO 原生 3D 手势射线" else "Grant Hand Tracking or tap OS Ray"
-                                    !handLaser.supported -> if (isZh) "共享空间由系统接管 3D 射线 · 点「系统射线」开启 PICO 原生手势激光" else "Tap OS Ray for native PICO 3D Hand Laser"
-                                    else -> if (isZh) "手势激光就绪 · 抬手对准画面（或点「系统射线」切原生 3D 射线）" else "Hand Laser Ready · Raise hand or tap OS Ray"
-                                },
-                                accent = Color(0xFF38F2FF),
+                            StreamSurfaceStatusBadge(
+                                model = StreamSurfaceBadges.connection(
+                                    kind = StreamSurfaceBadgeKind.READY,
+                                    text = when {
+                                        !handPermissionGranted -> if (isZh) "请先允许手势追踪权限，或点「系统射线」切换 PICO 原生 3D 手势射线" else "Grant Hand Tracking or tap OS Ray"
+                                        !handLaser.supported -> if (isZh) "共享空间由系统接管 3D 射线 · 点「系统射线」开启 PICO 原生手势激光" else "Tap OS Ray for native PICO 3D Hand Laser"
+                                        else -> if (isZh) "手势激光就绪 · 抬手对准画面（或点「系统射线」切原生 3D 射线）" else "Hand Laser Ready · Raise hand or tap OS Ray"
+                                    },
+                                ),
                             )
                         }
                     } else {
@@ -962,7 +991,11 @@ fun EmbeddedAetherDesktopDeck(
                         val reticlePx = with(density) { reticleSizeDp.roundToPx() }
                         val px = (nx * canvasSize.width).roundToInt() - reticlePx / 2
                         val py = (ny * canvasSize.height).roundToInt() - reticlePx / 2
-                        val pulseColor = if (rightClickFlash) Color(0xFFF5A629) else Color(0xFF23D19E)
+                        val pulseColor = if (rightClickFlash) {
+                            StreamSurfaceAlwaysDark.colors.warn.toComposeColor()
+                        } else {
+                            StreamSurfaceAlwaysDark.colors.success.toComposeColor()
+                        }
                         Box(
                             modifier = Modifier
                                 .offset { IntOffset(px, py) }
@@ -976,7 +1009,7 @@ fun EmbeddedAetherDesktopDeck(
                                 modifier = Modifier
                                     .size(5.dp)
                                     .clip(CircleShape)
-                                    .background(Color.White),
+                                    .background(StreamSurfaceAlwaysDark.colors.fg.toComposeColor()),
                             )
                         }
                     }
@@ -990,12 +1023,42 @@ fun EmbeddedAetherDesktopDeck(
                                 .align(Alignment.TopCenter)
                                 .padding(8.dp),
                         ) {
-                            SpatialStatusTag(
-                                text = liveNotice,
-                                accent = if (liveIssue != null) Color(0xFFEB4752) else Color(0xFFF5A629),
+                            StreamSurfaceStatusBadge(
+                                model = StreamSurfaceBadges.connection(
+                                    kind = if (liveIssue != null) {
+                                        StreamSurfaceBadgeKind.LIVE_ERROR
+                                    } else {
+                                        StreamSurfaceBadgeKind.HOST_NOTICE
+                                    },
+                                    text = liveNotice,
+                                ),
                             )
                         }
                     }
+
+                    // WP-04 API-only labelling: these badges only mirror SDK state; no UI control
+                    // wires the view-only or privacy-screen capability.
+                    val apiOnlyBadges = buildList {
+                        if (aetherState.viewOnly) add(StreamSurfaceBadges.readOnly(isZh))
+                        if (aetherState.privacyActive) add(StreamSurfaceBadges.privacyScreen(isZh))
+                    }
+                    if (apiOnlyBadges.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(SpatialTelemetryHudSpec.EDGE_INSET_DP.dp),
+                            verticalArrangement = Arrangement.spacedBy(
+                                SpatialDesignTokensV2.spacing.siblingControlsDp.dp,
+                            ),
+                        ) {
+                            apiOnlyBadges.forEach { badge -> StreamSurfaceStatusBadge(badge) }
+                        }
+                    }
+                    // WP-02B telemetry HUD: neither this call site nor the overlay attaches
+                    // pointer/clickable/focusable/semantics modifiers, so remote input is not
+                    // intercepted at source level. Compose runtime hit-testing and accessibility
+                    // tree semantics are unverified in JVM tests (see SpatialTelemetryHudSpec).
+                    SpatialTelemetryHudOverlay(snapshot = streamTelemetrySnapshot(aetherState))
                 }
             }
         }
@@ -1147,7 +1210,7 @@ fun EmbeddedCinemaTheaterDeck(
                 .fillMaxWidth()
                 .weight(1f)
                 .clip(shape)
-                .background(Color(0xF004060C))
+                .background(StreamSurfaceAlwaysDark.canvasBackground.toComposeColor())
                 .border(tokens.cardBorderWidthDp.dp, tokens.borderColor.toComposeColor(), shape),
             contentAlignment = Alignment.Center,
         ) {
@@ -1194,13 +1257,14 @@ fun OverheadCockpitDashboardDeck(
     onQuickCycleTheme: () -> Unit,
 ) {
     val tokens = LocalSpatialThemeTokens.current
+    val v2Colors = LocalSpatialV2Tokens.current.colors
     val isZh = strings.language == ResolvedLanguage.ZH_CN
     val shape = RoundedCornerShape(tokens.cardCornerRadiusDp.dp)
     val healthColor = when (summary.health) {
-        AppHealthState.NOMINAL -> Color(0xFF60A5FA)
-        AppHealthState.ACTIVE_WORK -> Color(0xFF23D19E)
-        AppHealthState.ATTENTION_NEEDED -> Color(0xFFF5A629)
-        AppHealthState.INTERRUPTED -> Color(0xFFEB4752)
+        AppHealthState.NOMINAL -> v2Colors.accent.toComposeColor()
+        AppHealthState.ACTIVE_WORK -> v2Colors.success.toComposeColor()
+        AppHealthState.ATTENTION_NEEDED -> v2Colors.warn.toComposeColor()
+        AppHealthState.INTERRUPTED -> v2Colors.danger.toComposeColor()
     }
 
     Row(
@@ -1252,7 +1316,11 @@ fun OverheadCockpitDashboardDeck(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 SpatialStatusDot(
-                    color = if (aetherHost.connected) Color(0xFF23D19E) else Color(0xFF38BDF8),
+                    color = if (aetherHost.connected) {
+                        v2Colors.success.toComposeColor()
+                    } else {
+                        v2Colors.accentCyan.toComposeColor()
+                    },
                     sizeDp = 8.dp,
                 )
                 Text(

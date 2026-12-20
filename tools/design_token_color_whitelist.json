@@ -3,27 +3,6 @@
   "description": "KR1.1 WP-08 migration debt whitelist for hardcoded UI colors in apps/. Entries must carry owner, expiry date and ticket; expired entries fail close. Remove literals as WP-02A/WP-03/WP-04/WP-06/WP-07A migrate to SpatialDesignTokensV2.",
   "entries": [
     {
-      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/AgentVoiceAndHubUi.kt",
-      "owner": "WP-06-agent-hub-hitl",
-      "expiresOn": "2027-03-31",
-      "ticket": "KR1.1-WP-08",
-      "reason": "WP-06 Agent Hub and HITL migration debt; replace with WP-01 semantic tokens.",
-      "literals": {
-        "Color(0xFF0E172A)": 1,
-        "Color(0xFF23D19E)": 6,
-        "Color(0xFF34D399)": 2,
-        "Color(0xFF38BDF8)": 1,
-        "Color(0xFF38D9C0)": 3,
-        "Color(0xFF60A5FA)": 2,
-        "Color(0xFF7C8CFF)": 1,
-        "Color(0xFFA78BFA)": 1,
-        "Color(0xFFEB4752)": 3,
-        "Color(0xFFF5A629)": 7,
-        "Color(0xFFFF7A90)": 2,
-        "Color(0xFFFFB86C)": 1
-      }
-    },
-    {
       "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/CinemaPlayerWindow.kt",
       "owner": "workbench-ui-maintainers",
       "expiresOn": "2027-03-31",
@@ -32,35 +11,6 @@
       "literals": {
         "Color(0xFF07090F)": 1,
         "Color(0xFFFCA5A5)": 1
-      }
-    },
-    {
-      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/VisualDashboardWindow.kt",
-      "owner": "WP-06-agent-hub-hitl",
-      "expiresOn": "2027-03-31",
-      "ticket": "KR1.1-WP-08",
-      "reason": "WP-06 VisualDashboardWindow migration debt; replace Compose colors and CSS hex literals with WP-01 tokens.",
-      "literals": {
-        "#065f46": 1,
-        "#0b1120": 1,
-        "#1e293b": 1,
-        "#334155": 1,
-        "#38bdf8": 1,
-        "#6ee7b7": 1,
-        "#cbd5e1": 1,
-        "#e2e8f0": 1,
-        "Color(0xFF0F172A)": 1,
-        "Color(0xFF10B981)": 2,
-        "Color(0xFF1F2937)": 1,
-        "Color(0xFF23D19E)": 1,
-        "Color(0xFF38BDF8)": 2,
-        "Color(0xFF3B82F6)": 1,
-        "Color(0xFF5B8FD1)": 1,
-        "Color(0xFF64748B)": 1,
-        "Color(0xFFA855F7)": 1,
-        "Color(0xFFEF4444)": 1,
-        "Color(0xFFF59E0B)": 1,
-        "Color(0xFFF5A629)": 1
       }
     },
     {

@@ -28,8 +28,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,6 +58,7 @@ import com.spatialworkbench.agentcore.ai.LlmReasoningEffort
 import com.spatialworkbench.agentworkbench.platform.WakeWordMatcher
 import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
 import com.spatialworkbench.agentworkbench.i18n.WorkbenchStrings
+import com.spatialworkbench.agentworkbench.platform.A2aTaskState
 import com.spatialworkbench.agentworkbench.platform.AgentChatEntry
 import com.spatialworkbench.agentworkbench.platform.AgentCoordinatorUiState
 import com.spatialworkbench.agentworkbench.platform.AgentMessageRole
@@ -63,10 +67,30 @@ import com.spatialworkbench.agentworkbench.platform.VoiceAssistantPhase
 import com.spatialworkbench.agentworkbench.platform.VoiceAssistantUiState
 import com.spatialworkbench.agentworkbench.platform.VoiceEngineMode
 import com.spatialworkbench.agentworkbench.spatialkit.GlassButtonVariant
-import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialThemeTokens
+import com.spatialworkbench.agentworkbench.spatialkit.HitlApprovalCard
+import com.spatialworkbench.agentworkbench.spatialkit.HitlApprovalDecision
+import com.spatialworkbench.agentworkbench.spatialkit.HitlApprovalDecisionFlow
+import com.spatialworkbench.agentworkbench.spatialkit.HitlApprovalRequest
+import com.spatialworkbench.agentworkbench.spatialkit.HitlApprovalRisk
+import com.spatialworkbench.agentworkbench.spatialkit.HitlApprovalSpec
+import com.spatialworkbench.agentworkbench.spatialkit.HitlApprovalStatus
+import com.spatialworkbench.agentworkbench.spatialkit.HitlApprovalSubmissionGuard
+import com.spatialworkbench.agentworkbench.spatialkit.HitlApprovalSubmitResult
+import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialV2Tokens
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialColorTokenV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialColorTokensV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignTokensV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialErrorActionKind
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialErrorBanner
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialErrorBannerAction
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialErrorBannerModel
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialErrorBannerSeverity
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialErrorBannerSpec
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGhostIconButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassCard
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialIcon
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialIconSize
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialLoadingPill
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSectionHeader
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSegmentedControl
@@ -77,6 +101,613 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialToggleRow
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialTypography
 import com.spatialworkbench.agentworkbench.spatialkit.spatialInteractiveHover
 import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
+import java.util.Locale
+
+/** Color role resolved against the active WP-01 v2 semantic palette (never a raw literal). */
+enum class AgentHubColorRole {
+    ACCENT,
+    CYAN,
+    SUCCESS,
+    WARN,
+    DANGER,
+    MUTED,
+    AI_ACCENT,
+    ;
+
+    fun token(colors: SpatialColorTokensV2): SpatialColorTokenV2 = when (this) {
+        ACCENT -> colors.accent
+        CYAN -> colors.accentCyan
+        SUCCESS -> colors.success
+        WARN -> colors.warn
+        DANGER -> colors.danger
+        MUTED -> colors.muted
+        AI_ACCENT -> colors.aiAccent
+    }
+
+    fun accent(colors: SpatialColorTokensV2): Color = token(colors).toComposeColor()
+}
+
+/**
+ * Agent Hub status matrix for the local Nova agent. Every state carries a label, a marker and a
+ * v2 token role (triple-coded), and [UNKNOWN] is never treated as success or completion.
+ */
+enum class AgentHubAgentStatus(
+    val wireId: String,
+    val marker: String,
+    val iconName: String,
+    val colorRole: AgentHubColorRole,
+    val terminal: Boolean,
+) {
+    IDLE("idle", "IDLE", "clock-counter-clockwise", AgentHubColorRole.MUTED, false),
+    WORKING("working", "WORK", "arrows-clockwise", AgentHubColorRole.SUCCESS, false),
+    LISTENING("listening", "LISTEN", "broadcast", AgentHubColorRole.CYAN, false),
+    SPEAKING("speaking", "SPEAK", "speaker-high", AgentHubColorRole.ACCENT, false),
+    AWAITING_APPROVAL("awaiting-approval", "APPROVAL", "shield-check", AgentHubColorRole.WARN, false),
+    COMPLETED("completed", "DONE", "check-circle", AgentHubColorRole.CYAN, true),
+    FAILED("failed", "FAILED", "warning-circle", AgentHubColorRole.DANGER, true),
+    CANCELED("canceled", "CANCELED", "stop", AgentHubColorRole.MUTED, true),
+    UNKNOWN("unknown", "UNKNOWN", "info", AgentHubColorRole.MUTED, false),
+    ;
+
+    companion object {
+        fun fromWire(value: String?): AgentHubAgentStatus {
+            val normalized = value?.trim()?.lowercase(Locale.ROOT)
+            if (normalized.isNullOrEmpty()) return UNKNOWN
+            return entries.firstOrNull { it != UNKNOWN && it.wireId == normalized } ?: UNKNOWN
+        }
+    }
+}
+
+/**
+ * Pure Agent Hub state matrix mapping coordinator/voice state and A2A task states to triple-coded
+ * labels, markers and v2 semantic color roles. `input-required` is surfaced as a pending-approval
+ * state (never success); unrecognized A2A states map to `UNKNOWN` and must not be shown as success.
+ */
+object AgentHubStateMatrix {
+    fun agentLabel(status: AgentHubAgentStatus, isZh: Boolean): String = when (status) {
+        AgentHubAgentStatus.IDLE -> if (isZh) "空闲" else "Idle"
+        AgentHubAgentStatus.WORKING -> if (isZh) "工作中" else "Working"
+        AgentHubAgentStatus.LISTENING -> if (isZh) "聆听中" else "Listening"
+        AgentHubAgentStatus.SPEAKING -> if (isZh) "说话中" else "Speaking"
+        AgentHubAgentStatus.AWAITING_APPROVAL -> if (isZh) "等待审批" else "Awaiting approval"
+        AgentHubAgentStatus.COMPLETED -> if (isZh) "已完成" else "Completed"
+        AgentHubAgentStatus.FAILED -> if (isZh) "失败" else "Failed"
+        AgentHubAgentStatus.CANCELED -> if (isZh) "已取消" else "Canceled"
+        AgentHubAgentStatus.UNKNOWN -> if (isZh) "未知" else "Unknown"
+    }
+
+    fun agentDescription(status: AgentHubAgentStatus, isZh: Boolean): String = when (status) {
+        AgentHubAgentStatus.IDLE -> if (isZh) "等待语音或任务输入" else "Waiting for voice or task input"
+        AgentHubAgentStatus.WORKING -> if (isZh) "正在执行本地工具或任务" else "Running a local tool or task"
+        AgentHubAgentStatus.LISTENING -> if (isZh) "正在采集语音" else "Capturing voice input"
+        AgentHubAgentStatus.SPEAKING -> if (isZh) "正在播报回复" else "Speaking a reply"
+        AgentHubAgentStatus.AWAITING_APPROVAL ->
+            if (isZh) "等待本机用户确认（仅 UI 预接线）" else "Waiting for local user confirmation (UI pre-wiring only)"
+        AgentHubAgentStatus.COMPLETED -> if (isZh) "任务已成功完成" else "Task completed successfully"
+        AgentHubAgentStatus.FAILED -> if (isZh) "任务失败，可重试" else "Task failed and can be retried"
+        AgentHubAgentStatus.CANCELED -> if (isZh) "任务已取消，可重新发起" else "Task canceled and can be restarted"
+        AgentHubAgentStatus.UNKNOWN -> if (isZh) "状态未知，不代表成功" else "State unknown; must not be read as success"
+    }
+
+    fun a2aLabel(state: A2aTaskState, isZh: Boolean): String = when (state) {
+        A2aTaskState.SUBMITTED -> if (isZh) "已提交" else "Submitted"
+        A2aTaskState.WORKING -> if (isZh) "执行中" else "Working"
+        A2aTaskState.INPUT_REQUIRED -> if (isZh) "需要人工审批/输入" else "Input required"
+        A2aTaskState.COMPLETED -> if (isZh) "已完成" else "Completed"
+        A2aTaskState.FAILED -> if (isZh) "失败" else "Failed"
+        A2aTaskState.CANCELED -> if (isZh) "已取消" else "Canceled"
+        A2aTaskState.UNKNOWN -> if (isZh) "未知" else "Unknown"
+    }
+
+    fun a2aColorRole(state: A2aTaskState): AgentHubColorRole = when (state) {
+        A2aTaskState.SUBMITTED -> AgentHubColorRole.CYAN
+        A2aTaskState.WORKING -> AgentHubColorRole.SUCCESS
+        A2aTaskState.INPUT_REQUIRED -> AgentHubColorRole.WARN
+        A2aTaskState.COMPLETED -> AgentHubColorRole.CYAN
+        A2aTaskState.FAILED -> AgentHubColorRole.DANGER
+        A2aTaskState.CANCELED -> AgentHubColorRole.MUTED
+        A2aTaskState.UNKNOWN -> AgentHubColorRole.MUTED
+    }
+
+    fun a2aIconName(state: A2aTaskState): String = when (state) {
+        A2aTaskState.SUBMITTED -> "clock-counter-clockwise"
+        A2aTaskState.WORKING -> "arrows-clockwise"
+        A2aTaskState.INPUT_REQUIRED -> "shield-check"
+        A2aTaskState.COMPLETED -> "check-circle"
+        A2aTaskState.FAILED -> "warning-circle"
+        A2aTaskState.CANCELED -> "stop"
+        A2aTaskState.UNKNOWN -> "info"
+    }
+
+    fun a2aRecoveryHint(state: A2aTaskState, isZh: Boolean): String? = when (state) {
+        A2aTaskState.FAILED, A2aTaskState.CANCELED ->
+            if (isZh) "可重新发送任务恢复（仅 UI 状态提示）。" else "Recoverable: send the task again from the hub."
+        A2aTaskState.INPUT_REQUIRED ->
+            if (isZh) {
+                "等待本机审批；后端未强制审批，不得视为已放行。"
+            } else {
+                "Waiting for local approval; the backend does not enforce approvals, so never treat this as granted."
+            }
+        A2aTaskState.UNKNOWN ->
+            if (isZh) "无法识别的任务状态，不得显示为成功。" else "Unrecognized task state; never present it as success."
+        else -> null
+    }
+
+    fun resolveAgentStatus(
+        agentState: AgentCoordinatorUiState,
+        voiceState: VoiceAssistantUiState,
+        pendingApprovalCount: Int = 0,
+    ): AgentHubAgentStatus = when {
+        pendingApprovalCount > 0 || agentState.remoteTaskState == A2aTaskState.INPUT_REQUIRED ->
+            AgentHubAgentStatus.AWAITING_APPROVAL
+        voiceState.phase == VoiceAssistantPhase.ERROR -> AgentHubAgentStatus.FAILED
+        !voiceState.lastError.isNullOrBlank() && !agentState.isRunning -> AgentHubAgentStatus.FAILED
+        voiceState.phase == VoiceAssistantPhase.LISTENING -> AgentHubAgentStatus.LISTENING
+        voiceState.phase == VoiceAssistantPhase.SPEAKING -> AgentHubAgentStatus.SPEAKING
+        agentState.isRunning || voiceState.phase == VoiceAssistantPhase.TRANSCRIBING ||
+            agentState.remoteTaskRunning -> AgentHubAgentStatus.WORKING
+        agentState.remoteTaskState == A2aTaskState.FAILED || agentState.remoteTaskError != null ->
+            AgentHubAgentStatus.FAILED
+        agentState.remoteTaskState == A2aTaskState.CANCELED -> AgentHubAgentStatus.CANCELED
+        agentState.remoteTaskState == A2aTaskState.COMPLETED -> AgentHubAgentStatus.COMPLETED
+        else -> AgentHubAgentStatus.IDLE
+    }
+}
+
+/**
+ * Host-side approval request as seen by the Agent Hub.
+ *
+ * Scope: the frozen contract keys approvals by `session + caller_peer + task`; [scopedRequestId]
+ * composes that scope into the WP-02B card `requestId` so two peers/tasks cannot collide on the
+ * same wire request_id.
+ *
+ * Boundary: T+1 backend enforcement is not delivered ([HitlApprovalSpec.BACKEND_ENFORCED] is
+ * `false`). This model is UI pre-wiring only and must never be presented as a security closed loop.
+ */
+data class AgentHubApprovalRequest(
+    val requestId: String,
+    val payloadSha256: String,
+    val risk: HitlApprovalRisk,
+    val title: String,
+    val commandPreview: String,
+    val sessionId: String,
+    val callerPeerId: String,
+    val taskId: String,
+    val status: HitlApprovalStatus = HitlApprovalStatus.PENDING,
+    val summary: String = "",
+    val sourceDevice: String = "",
+    val targetDevice: String = "",
+    val actionType: String = "",
+    val expiresAtUnixMs: Long? = null,
+) {
+    init {
+        require(requestId.isNotBlank()) { "request_id must not be blank" }
+        require(payloadSha256.isNotBlank()) { "payload_sha256 must not be blank" }
+        require(sessionId.isNotBlank()) { "session_id must not be blank" }
+        require(callerPeerId.isNotBlank()) { "caller_peer_id must not be blank" }
+        require(taskId.isNotBlank()) { "task_id must not be blank" }
+    }
+
+    val scopedRequestId: String
+        get() = AgentHubApprovalScope.compose(sessionId, callerPeerId, taskId, requestId)
+
+    fun toHitlApprovalRequest(): HitlApprovalRequest = HitlApprovalRequest(
+        requestId = scopedRequestId,
+        payloadSha256 = payloadSha256,
+        risk = risk,
+        title = title,
+        commandPreview = commandPreview,
+        status = status,
+        summary = summary,
+        sourceDevice = sourceDevice,
+        targetDevice = targetDevice,
+        actionType = actionType,
+        expiresAtUnixMs = expiresAtUnixMs,
+    )
+}
+
+object AgentHubApprovalScope {
+    private const val SCOPE_SEPARATOR = "\u001F"
+
+    fun compose(
+        sessionId: String,
+        callerPeerId: String,
+        taskId: String,
+        requestId: String,
+    ): String = listOf(sessionId, callerPeerId, taskId, requestId).joinToString(SCOPE_SEPARATOR)
+}
+
+data class AgentHubApprovalOutcome(
+    val result: HitlApprovalSubmitResult?,
+    val effectiveStatus: HitlApprovalStatus,
+    val awaitingSecondaryConfirmation: Boolean,
+    val errorBanner: SpatialErrorBannerModel?,
+    val retryable: Boolean,
+)
+
+/**
+ * UI-side approval interaction controller built on the WP-02B [HitlApprovalSubmissionGuard] and
+ * [HitlApprovalDecisionFlow] primitives (no duplicated guard/flow logic).
+ *
+ * - Duplicate `request_id` replays return [HitlApprovalSubmitResult.IdempotentReplay] without
+ *   re-invoking the host callback, even after the approval TTL has elapsed.
+ * - A changed `payload_sha256` or decision for a recorded `request_id` is rejected with `-32011`.
+ * - Expired or terminal fresh requests are disabled before the host callback runs.
+ * - T2/T3 approvals require the WP-02B secondary confirmation step.
+ * - A host callback failure (exception) leaves the request pending, surfaces a
+ *   [SpatialErrorBannerModel] with RETRY/CANCEL actions, and never records a submitted decision.
+ */
+class AgentHubApprovalController(
+    private val isZh: Boolean,
+    private val submitRequest: (HitlApprovalRequest, HitlApprovalDecision) -> HitlApprovalStatus,
+) {
+    private val guard = HitlApprovalSubmissionGuard { request, decision -> submitRequest(request, decision) }
+    private val flows = LinkedHashMap<String, HitlApprovalDecisionFlow>()
+    private var lastFailedRequestId: String? = null
+    private var lastFailedDecision: HitlApprovalDecision? = null
+
+    var errorBanner: SpatialErrorBannerModel? = null
+        private set
+
+    var errorItem: AgentHubApprovalRequest? = null
+        private set
+
+    fun flowFor(item: AgentHubApprovalRequest): HitlApprovalDecisionFlow {
+        val mapped = item.toHitlApprovalRequest()
+        val existing = flows[mapped.requestId]
+        if (existing != null) {
+            existing.updateRequest(mapped)
+            return existing
+        }
+        return HitlApprovalDecisionFlow(mapped, guard).also { flows[mapped.requestId] = it }
+    }
+
+    fun effectiveStatus(item: AgentHubApprovalRequest, nowUnixMs: Long): HitlApprovalStatus =
+        HitlApprovalSpec.effectiveStatus(flowFor(item).request, nowUnixMs)
+
+    fun displayRequest(item: AgentHubApprovalRequest, nowUnixMs: Long): HitlApprovalRequest {
+        val flow = flowFor(item)
+        val effective = HitlApprovalSpec.effectiveStatus(flow.request, nowUnixMs)
+        return if (flow.request.status == HitlApprovalStatus.PENDING && effective == HitlApprovalStatus.EXPIRED) {
+            flow.request.copy(status = HitlApprovalStatus.EXPIRED)
+        } else {
+            flow.request
+        }
+    }
+
+    fun approveOnce(item: AgentHubApprovalRequest, nowUnixMs: Long): AgentHubApprovalOutcome =
+        decide(item, HitlApprovalDecision.APPROVE_ONCE, nowUnixMs)
+
+    fun deny(item: AgentHubApprovalRequest, nowUnixMs: Long): AgentHubApprovalOutcome =
+        decide(item, HitlApprovalDecision.DENY, nowUnixMs)
+
+    fun confirmSecondary(item: AgentHubApprovalRequest, nowUnixMs: Long): AgentHubApprovalOutcome {
+        val flow = flowFor(item)
+        return try {
+            val result = flow.confirmSecondary(nowUnixMs)
+            applyResult(item, flow, result, nowUnixMs)
+        } catch (e: Exception) {
+            recordFailure(item, HitlApprovalDecision.APPROVE_ONCE, e, nowUnixMs)
+        }
+    }
+
+    fun cancelSecondary(item: AgentHubApprovalRequest) {
+        flowFor(item).cancelSecondary()
+    }
+
+    /**
+     * Submission path used by [HitlApprovalCard]. The card's own flow already handles T2/T3
+     * secondary confirmation before calling `onSubmit`, so this path submits directly through the
+     * shared guard while keeping expiry, replay and conflict semantics identical.
+     */
+    fun submitAcceptedDecision(
+        item: AgentHubApprovalRequest,
+        decision: HitlApprovalDecision,
+        nowUnixMs: Long,
+    ): AgentHubApprovalOutcome {
+        val flow = flowFor(item)
+        return try {
+            val result = guard.submit(flow.request, decision, nowUnixMs)
+            applyResult(item, flow, result, nowUnixMs)
+        } catch (e: Exception) {
+            recordFailure(item, decision, e, nowUnixMs)
+        }
+    }
+
+    fun retryAfterFailure(item: AgentHubApprovalRequest, nowUnixMs: Long): AgentHubApprovalOutcome {
+        if (lastFailedRequestId != item.scopedRequestId) {
+            return AgentHubApprovalOutcome(
+                result = null,
+                effectiveStatus = effectiveStatus(item, nowUnixMs),
+                awaitingSecondaryConfirmation = flowFor(item).awaitingSecondaryConfirmation,
+                errorBanner = errorBanner,
+                retryable = false,
+            )
+        }
+        val decision = lastFailedDecision ?: return AgentHubApprovalOutcome(
+            result = null,
+            effectiveStatus = effectiveStatus(item, nowUnixMs),
+            awaitingSecondaryConfirmation = flowFor(item).awaitingSecondaryConfirmation,
+            errorBanner = errorBanner,
+            retryable = false,
+        )
+        val first = decide(item, decision, nowUnixMs)
+        if (decision == HitlApprovalDecision.APPROVE_ONCE &&
+            first.awaitingSecondaryConfirmation &&
+            first.result == null &&
+            errorBanner == null
+        ) {
+            return confirmSecondary(item, nowUnixMs)
+        }
+        return first
+    }
+
+    fun handleBannerAction(
+        item: AgentHubApprovalRequest,
+        kind: SpatialErrorActionKind,
+        nowUnixMs: Long,
+    ): AgentHubApprovalOutcome? {
+        val banner = errorBanner ?: return null
+        if (!SpatialErrorBannerSpec.canInvoke(banner, kind)) return null
+        return when (kind) {
+            SpatialErrorActionKind.RETRY -> retryAfterFailure(item, nowUnixMs)
+            SpatialErrorActionKind.CANCEL,
+            SpatialErrorActionKind.ROLLBACK,
+            -> {
+                dismissError()
+                AgentHubApprovalOutcome(
+                    result = null,
+                    effectiveStatus = effectiveStatus(item, nowUnixMs),
+                    awaitingSecondaryConfirmation = flowFor(item).awaitingSecondaryConfirmation,
+                    errorBanner = null,
+                    retryable = false,
+                )
+            }
+        }
+    }
+
+    fun dismissError() {
+        errorBanner = null
+        errorItem = null
+        lastFailedRequestId = null
+        lastFailedDecision = null
+    }
+
+    private fun decide(
+        item: AgentHubApprovalRequest,
+        decision: HitlApprovalDecision,
+        nowUnixMs: Long,
+    ): AgentHubApprovalOutcome {
+        val flow = flowFor(item)
+        val request = flow.request
+        return try {
+            if (guard.statusFor(request.requestId) != null) {
+                // Replay/conflict path: route recorded request_ids straight through the guard so an
+                // identical replay returns IdempotentReplay even after expiry and a changed
+                // payload/decision is rejected with -32011 (WP-02B n2 ordering contract).
+                val result = guard.submit(request, decision, nowUnixMs)
+                applyResult(item, flow, result, nowUnixMs)
+            } else {
+                val result = flow.onDecisionTapped(decision, nowUnixMs)
+                if (result == null) {
+                    errorBanner = null
+                    errorItem = null
+                    lastFailedRequestId = null
+                    lastFailedDecision = null
+                    AgentHubApprovalOutcome(
+                        result = null,
+                        effectiveStatus = HitlApprovalSpec.effectiveStatus(flow.request, nowUnixMs),
+                        awaitingSecondaryConfirmation = flow.awaitingSecondaryConfirmation,
+                        errorBanner = null,
+                        retryable = false,
+                    )
+                } else {
+                    applyResult(item, flow, result, nowUnixMs)
+                }
+            }
+        } catch (e: Exception) {
+            recordFailure(item, decision, e, nowUnixMs)
+        }
+    }
+
+    private fun applyResult(
+        item: AgentHubApprovalRequest,
+        flow: HitlApprovalDecisionFlow,
+        result: HitlApprovalSubmitResult,
+        nowUnixMs: Long,
+    ): AgentHubApprovalOutcome {
+        when (result) {
+            is HitlApprovalSubmitResult.Submitted -> {
+                flow.updateRequest(flow.request.copy(status = result.status))
+                errorBanner = null
+                errorItem = null
+                lastFailedRequestId = null
+                lastFailedDecision = null
+            }
+            is HitlApprovalSubmitResult.IdempotentReplay -> {
+                flow.updateRequest(flow.request.copy(status = result.status))
+                errorBanner = null
+                errorItem = null
+                lastFailedRequestId = null
+                lastFailedDecision = null
+            }
+            is HitlApprovalSubmitResult.Rejected -> {
+                errorBanner = SpatialErrorBannerModel(
+                    severity = SpatialErrorBannerSeverity.ERROR,
+                    title = if (isZh) "审批被拒绝（${result.code}）" else "Approval rejected (${result.code})",
+                    message = if (isZh) {
+                        "请求 ${item.requestId} 与已记录决定不一致（${result.reason}）；未重复提交到宿主。"
+                    } else {
+                        "Request ${item.requestId} conflicts with the recorded decision (${result.reason}); the host was not called again."
+                    },
+                )
+                errorItem = item
+                lastFailedRequestId = null
+                lastFailedDecision = null
+            }
+            is HitlApprovalSubmitResult.Disabled -> {
+                errorBanner = SpatialErrorBannerModel(
+                    severity = SpatialErrorBannerSeverity.WARNING,
+                    title = if (isZh) "审批不可用" else "Approval unavailable",
+                    message = if (isZh) {
+                        "请求 ${item.requestId} 当前不可决策：${result.reason}。"
+                    } else {
+                        "Request ${item.requestId} cannot be decided now: ${result.reason}."
+                    },
+                )
+                errorItem = item
+                lastFailedRequestId = null
+                lastFailedDecision = null
+            }
+        }
+        return AgentHubApprovalOutcome(
+            result = result,
+            effectiveStatus = HitlApprovalSpec.effectiveStatus(flow.request, nowUnixMs),
+            awaitingSecondaryConfirmation = flow.awaitingSecondaryConfirmation,
+            errorBanner = errorBanner,
+            retryable = false,
+        )
+    }
+
+    private fun recordFailure(
+        item: AgentHubApprovalRequest,
+        decision: HitlApprovalDecision,
+        error: Exception,
+        nowUnixMs: Long,
+    ): AgentHubApprovalOutcome {
+        val flow = flowFor(item)
+        val reason = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: error.javaClass.simpleName
+        errorBanner = SpatialErrorBannerModel(
+            severity = SpatialErrorBannerSeverity.ERROR,
+            title = if (isZh) "审批提交失败" else "Approval submission failed",
+            message = if (isZh) {
+                "宿主未确认请求 ${item.requestId}（$reason）。请求保持待定，可安全重试。"
+            } else {
+                "Host did not confirm request ${item.requestId} ($reason). The request stays pending and can be retried safely."
+            },
+            actions = listOf(
+                SpatialErrorBannerAction(
+                    kind = SpatialErrorActionKind.RETRY,
+                    label = if (isZh) "重试提交" else "Retry",
+                ),
+                SpatialErrorBannerAction(
+                    kind = SpatialErrorActionKind.CANCEL,
+                    label = if (isZh) "取消" else "Cancel",
+                ),
+            ),
+        )
+        errorItem = item
+        lastFailedRequestId = item.scopedRequestId
+        lastFailedDecision = decision
+        return AgentHubApprovalOutcome(
+            result = null,
+            effectiveStatus = HitlApprovalSpec.effectiveStatus(flow.request, nowUnixMs),
+            awaitingSecondaryConfirmation = flow.awaitingSecondaryConfirmation,
+            errorBanner = errorBanner,
+            retryable = true,
+        )
+    }
+}
+
+/**
+ * Triple-coded Agent Hub status tag: label + frozen Phosphor icon + v2 semantic color role.
+ * Accessibility text is merged into one node so color is never the only carrier.
+ */
+@Composable
+internal fun AgentHubStateTag(
+    text: String,
+    iconName: String,
+    colorRole: AgentHubColorRole,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalSpatialV2Tokens.current.colors
+    val accent = colorRole.accent(colors)
+    val shape = RoundedCornerShape(SpatialDesignTokensV2.radii.cardPillDp.dp)
+    Row(
+        modifier = modifier
+            .clip(shape)
+            .background(colors.surface.toComposeColor(alphaScale = 0.94f))
+            .border(1.1.dp, accent.copy(alpha = 0.65f), shape)
+            .padding(
+                horizontal = SpatialDesignTokensV2.spacing.bentoGridGapMobileDp.dp,
+                vertical = SpatialDesignTokensV2.spacing.scaleDp.first().dp,
+            )
+            .semantics(mergeDescendants = true) { contentDescription = text },
+        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SpatialIcon(name = iconName, size = SpatialIconSize.SM, tint = accent)
+        Text(
+            text = text,
+            color = colors.fg.toComposeColor(),
+            style = SpatialTypography.badge,
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * Approval card host panel wired to [AgentHubApprovalController] and the WP-02B
+ * [HitlApprovalCard] / [SpatialErrorBanner] components.
+ *
+ * Boundary: UI pre-wiring only — T+1 backend enforcement is not delivered
+ * ([HitlApprovalSpec.BACKEND_ENFORCED] is `false`), so nothing here is a security closed loop.
+ */
+@Composable
+fun AgentHubApprovalPanel(
+    requests: List<AgentHubApprovalRequest>,
+    isZh: Boolean,
+    nowUnixMs: Long,
+    onSubmit: ((HitlApprovalRequest, HitlApprovalDecision) -> HitlApprovalStatus)?,
+) {
+    if (requests.isEmpty()) return
+    val currentSubmit by rememberUpdatedState(onSubmit)
+    val controller = remember(isZh) {
+        AgentHubApprovalController(isZh) { request, decision ->
+            val handler = currentSubmit
+                ?: throw IllegalStateException("Approval host adapter is not wired (T+1 backend not delivered)")
+            handler(request, decision)
+        }
+    }
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.bentoGridGapMobileDp.dp),
+    ) {
+        requests.forEach { item ->
+            var revision by remember(item.scopedRequestId) { mutableIntStateOf(0) }
+            val cardRequest = controller.displayRequest(item, nowUnixMs)
+            key(item.scopedRequestId, revision) {
+                HitlApprovalCard(
+                    request = cardRequest,
+                    nowUnixMs = nowUnixMs,
+                    onSubmit = { _, decision ->
+                        val outcome = controller.submitAcceptedDecision(item, decision, nowUnixMs)
+                        val resetCard = outcome.retryable ||
+                            outcome.result is HitlApprovalSubmitResult.Rejected ||
+                            outcome.result is HitlApprovalSubmitResult.Disabled
+                        if (resetCard) revision += 1
+                        when (val result = outcome.result) {
+                            is HitlApprovalSubmitResult.Submitted -> result.status
+                            is HitlApprovalSubmitResult.IdempotentReplay -> result.status
+                            else -> outcome.effectiveStatus
+                        }
+                    },
+                )
+            }
+            if (controller.errorItem?.scopedRequestId == item.scopedRequestId) {
+                controller.errorBanner?.let { banner ->
+                    SpatialErrorBanner(
+                        model = banner,
+                        onAction = { kind ->
+                            val outcome = controller.handleBannerAction(item, kind, nowUnixMs)
+                            if (outcome != null) revision += 1
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
 
 enum class XinglanVisualState {
     STANDBY,
@@ -106,6 +737,7 @@ fun XinglanOrbAvatar(
     rmsLevel: Float,
     sizeDp: Dp = 26.dp,
 ) {
+    val colors = LocalSpatialV2Tokens.current.colors
     val transition = rememberInfiniteTransition(label = "xinglan_orb")
     val breathe by transition.animateFloat(
         initialValue = 0f,
@@ -132,20 +764,20 @@ fun XinglanOrbAvatar(
     )
     val coreColor by animateColorAsState(
         targetValue = when (visualState) {
-            XinglanVisualState.STANDBY -> Color(0xFF38D9C0)
-            XinglanVisualState.LISTENING -> Color(0xFFFF7A90)
-            XinglanVisualState.WORKING -> Color(0xFF60A5FA)
-            XinglanVisualState.SPEAKING -> Color(0xFF34D399)
+            XinglanVisualState.STANDBY -> colors.accentCyan.toComposeColor()
+            XinglanVisualState.LISTENING -> colors.danger.toComposeColor()
+            XinglanVisualState.WORKING -> colors.accent.toComposeColor()
+            XinglanVisualState.SPEAKING -> colors.success.toComposeColor()
         },
         animationSpec = tween(durationMillis = 420),
         label = "core_color",
     )
     val glowSecondary by animateColorAsState(
         targetValue = when (visualState) {
-            XinglanVisualState.STANDBY -> Color(0xFF7C8CFF)
-            XinglanVisualState.LISTENING -> Color(0xFFFFB86C)
-            XinglanVisualState.WORKING -> Color(0xFFA78BFA)
-            XinglanVisualState.SPEAKING -> Color(0xFF38BDF8)
+            XinglanVisualState.STANDBY -> colors.aiAccent.toComposeColor()
+            XinglanVisualState.LISTENING -> colors.warn.toComposeColor()
+            XinglanVisualState.WORKING -> colors.aiAccent.toComposeColor()
+            XinglanVisualState.SPEAKING -> colors.accentCyan.toComposeColor()
         },
         animationSpec = tween(durationMillis = 420),
         label = "glow_secondary",
@@ -233,7 +865,7 @@ fun XinglanOrbAvatar(
         )
 
         // 4. Cute minimalist anthropomorphic eyes & expression inside the orb
-        val eyeColor = Color(0xFF0E172A).copy(alpha = 0.82f)
+        val eyeColor = colors.bg.toComposeColor(alphaScale = 0.82f)
         val eyeOffsetX = coreR * 0.34f
         val eyeY = cy - coreR * 0.06f
         val eyeR = (coreR * 0.135f).coerceAtLeast(1.3f)
@@ -289,18 +921,18 @@ fun SpatialVoiceHeaderPill(
     strings: WorkbenchStrings,
     onRequestMicPermission: () -> Unit,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
+    val colors = LocalSpatialV2Tokens.current.colors
     val isZh = strings.language == ResolvedLanguage.ZH_CN
     val visualState = resolveXinglanVisualState(agentState, voiceState)
     val isSoftError = !voiceState.lastError.isNullOrBlank() && visualState == XinglanVisualState.STANDBY
     val activeColor by animateColorAsState(
         targetValue = when {
-            isSoftError || voiceState.phase == VoiceAssistantPhase.ERROR -> Color(0xFFF5A629)
-            visualState == XinglanVisualState.LISTENING -> Color(0xFFFF7A90)
-            visualState == XinglanVisualState.WORKING -> Color(0xFF60A5FA)
-            visualState == XinglanVisualState.SPEAKING -> Color(0xFF34D399)
-            voiceState.phase == VoiceAssistantPhase.WAKE_STANDBY -> Color(0xFF38D9C0)
-            else -> tokens.accent.toComposeColor()
+            isSoftError || voiceState.phase == VoiceAssistantPhase.ERROR -> colors.warn.toComposeColor()
+            visualState == XinglanVisualState.LISTENING -> colors.danger.toComposeColor()
+            visualState == XinglanVisualState.WORKING -> colors.accent.toComposeColor()
+            visualState == XinglanVisualState.SPEAKING -> colors.success.toComposeColor()
+            voiceState.phase == VoiceAssistantPhase.WAKE_STANDBY -> colors.accentCyan.toComposeColor()
+            else -> colors.accent.toComposeColor()
         },
         animationSpec = tween(durationMillis = 360),
         label = "pill_accent",
@@ -316,7 +948,7 @@ fun SpatialVoiceHeaderPill(
         else -> if (isZh) "星澜" else "Nova"
     }
     val isActive = visualState != XinglanVisualState.STANDBY || isSoftError
-    val shape = RoundedCornerShape(999.dp)
+    val shape = RoundedCornerShape(SpatialDesignTokensV2.radii.cardPillDp.dp)
     val interactionSource = remember { MutableInteractionSource() }
 
     Row(
@@ -332,12 +964,12 @@ fun SpatialVoiceHeaderPill(
             .clip(shape)
             .background(
                 if (isActive) activeColor.copy(alpha = 0.22f)
-                else tokens.elevatedFill.toComposeColor(alphaScale = 0.80f),
+                else colors.surfaceWarm.toComposeColor(alphaScale = 0.80f),
             )
             .border(
                 width = if (isActive) 1.15.dp else 0.75.dp,
                 color = if (isActive) activeColor.copy(alpha = 0.82f)
-                else tokens.borderColor.toComposeColor(alphaScale = 0.55f),
+                else colors.border.toComposeColor(alphaScale = 0.55f),
                 shape = shape,
             )
             .semantics(mergeDescendants = true) {
@@ -359,8 +991,11 @@ fun SpatialVoiceHeaderPill(
                     }
                 },
             )
-            .padding(horizontal = 11.dp, vertical = 5.dp),
-        horizontalArrangement = Arrangement.spacedBy(7.dp),
+            .padding(
+                horizontal = SpatialDesignTokensV2.spacing.bentoGridGapMobileDp.dp,
+                vertical = SpatialDesignTokensV2.spacing.scaleDp.first().dp,
+            ),
+        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         XinglanOrbAvatar(
@@ -370,7 +1005,7 @@ fun SpatialVoiceHeaderPill(
         )
         Text(
             text = label,
-            color = tokens.primaryText.toComposeColor(),
+            color = colors.fg.toComposeColor(),
             style = SpatialTypography.buttonCompact,
             maxLines = 1,
         )
@@ -428,18 +1063,18 @@ fun PiAgentConversationFeed(
     activeTurnTools: List<String>,
     isZh: Boolean,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
+    val colors = LocalSpatialV2Tokens.current.colors
     val visibleEntries = entries.filter { it.role != AgentMessageRole.TOOL }.takeLast(12)
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
     ) {
         visibleEntries.forEach { entry ->
             val tagColor = when {
-                entry.isError -> Color(0xFFEB4752)
-                entry.role == AgentMessageRole.USER -> tokens.accent.toComposeColor()
-                entry.role == AgentMessageRole.A2A_REMOTE -> Color(0xFF23D19E)
-                else -> Color(0xFF38D9C0)
+                entry.isError -> colors.danger.toComposeColor()
+                entry.role == AgentMessageRole.USER -> colors.accent.toComposeColor()
+                entry.role == AgentMessageRole.A2A_REMOTE -> colors.success.toComposeColor()
+                else -> colors.accentCyan.toComposeColor()
             }
             val roleLabel = when (entry.role) {
                 AgentMessageRole.USER -> if (isZh) "我" else "You"
@@ -460,13 +1095,16 @@ fun PiAgentConversationFeed(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(SpatialDesignTokensV2.radii.cardMdDp.dp))
                     .background(
-                        if (entry.role == AgentMessageRole.USER) tokens.accentSoft.toComposeColor(alphaScale = 0.52f)
-                        else tokens.cardFill.toComposeColor(alphaScale = 0.74f),
+                        if (entry.role == AgentMessageRole.USER) colors.accent.toComposeColor(alphaScale = 0.20f)
+                        else colors.surface.toComposeColor(alphaScale = 0.74f),
                     )
-                    .padding(horizontal = 11.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                    .padding(
+                        horizontal = SpatialDesignTokensV2.spacing.bentoGridGapDp.dp,
+                        vertical = SpatialDesignTokensV2.spacing.siblingControlsDp.dp,
+                    ),
+                verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.scaleDp.first().dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -482,7 +1120,7 @@ fun PiAgentConversationFeed(
                     if (headerMeta.isNotBlank()) {
                         Text(
                             text = headerMeta,
-                            color = tokens.secondaryText.toComposeColor(),
+                            color = colors.fg2.toComposeColor(),
                             style = SpatialTypography.badge,
                             maxLines = 1,
                         )
@@ -490,7 +1128,7 @@ fun PiAgentConversationFeed(
                 }
                 Text(
                     text = entry.text,
-                    color = tokens.primaryText.toComposeColor(alphaScale = 0.95f),
+                    color = colors.fg.toComposeColor(alphaScale = 0.95f),
                     style = SpatialTypography.body,
                 )
             }
@@ -509,10 +1147,13 @@ fun PiAgentConversationFeed(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(tokens.accentSoft.toComposeColor(alphaScale = 0.38f))
-                    .padding(horizontal = 11.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .clip(RoundedCornerShape(SpatialDesignTokensV2.radii.cardMdDp.dp))
+                    .background(colors.accent.toComposeColor(alphaScale = 0.16f))
+                    .padding(
+                        horizontal = SpatialDesignTokensV2.spacing.bentoGridGapDp.dp,
+                        vertical = SpatialDesignTokensV2.spacing.siblingControlsDp.dp,
+                    ),
+                horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 XinglanOrbAvatar(
@@ -522,7 +1163,7 @@ fun PiAgentConversationFeed(
                 )
                 Text(
                     text = statusLine,
-                    color = tokens.primaryText.toComposeColor(),
+                    color = colors.fg.toComposeColor(),
                     style = SpatialTypography.body,
                     maxLines = 2,
                 )
@@ -534,12 +1175,23 @@ fun PiAgentConversationFeed(
 /**
  * Calm, structured Agent LLM API + Voice Engine + AetherDesk A2A Hub configuration panel
  * housed inside the Settings Drawer so the main spatial cockpit remains uncluttered.
+ *
+ * Includes the Agent Hub status matrix and HITL approval card pre-wiring
+ * ([AgentHubApprovalPanel]). Boundary: T+1 backend enforcement is not delivered
+ * ([HitlApprovalSpec.BACKEND_ENFORCED] is `false`), so approvals shown here are UI pre-wiring
+ * only and must never be presented as a security closed loop.
+ *
+ * @param pendingApprovals host-supplied approval requests; empty until a T+1 backend exists.
+ * @param onSubmitApproval host approval submit adapter; `null` disables submission (fail-closed).
  */
 @Composable
 fun AgentAndA2aSettingsSection(
     strings: WorkbenchStrings,
+    pendingApprovals: List<AgentHubApprovalRequest> = emptyList(),
+    approvalNowUnixMs: Long = System.currentTimeMillis(),
+    onSubmitApproval: ((HitlApprovalRequest, HitlApprovalDecision) -> HitlApprovalStatus)? = null,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
+    val colors = LocalSpatialV2Tokens.current.colors
     val isZh = strings.language == ResolvedLanguage.ZH_CN
     val agentState by SpatialAgentCoordinator.state.collectAsState()
     val voiceState by SpatialAgentCoordinator.voiceState.collectAsState()
@@ -557,7 +1209,7 @@ fun AgentAndA2aSettingsSection(
 
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.bentoGridGapDp.dp),
     ) {
         // 1. Built-in Pi-Core LLM API Configuration
         SpatialSectionHeader(if (isZh) "星澜（Nova）· 大模型 API 与思考强度" else "Nova · LLM API & Reasoning Effort")
@@ -588,14 +1240,14 @@ fun AgentAndA2aSettingsSection(
             TextField(
                 value = baseUrlDraft,
                 onValueChange = { baseUrlDraft = it },
-                placeholder = { Text("Base URL (https://api.openai.com/v1)", color = tokens.secondaryText.toComposeColor()) },
+                placeholder = { Text("Base URL (https://api.openai.com/v1)", color = colors.fg2.toComposeColor()) },
                 singleLine = true,
                 modifier = Modifier.weight(1.25f),
             )
             TextField(
                 value = modelDraft,
                 onValueChange = { modelDraft = it },
-                placeholder = { Text("Model (gpt-4o-mini / deepseek-chat)", color = tokens.secondaryText.toComposeColor()) },
+                placeholder = { Text("Model (gpt-4o-mini / deepseek-chat)", color = colors.fg2.toComposeColor()) },
                 singleLine = true,
                 modifier = Modifier.weight(0.95f),
             )
@@ -608,7 +1260,7 @@ fun AgentAndA2aSettingsSection(
             TextField(
                 value = apiKeyDraft,
                 onValueChange = { apiKeyDraft = it },
-                placeholder = { Text("API Key (sk-...)", color = tokens.secondaryText.toComposeColor()) },
+                placeholder = { Text("API Key (sk-...)", color = colors.fg2.toComposeColor()) },
                 visualTransformation = PasswordVisualTransformation(),
                 singleLine = true,
                 modifier = Modifier.weight(1f),
@@ -664,7 +1316,7 @@ fun AgentAndA2aSettingsSection(
         ) {
             Text(
                 text = if (isZh) "思考强度" else "Reasoning Effort",
-                color = tokens.secondaryText.toComposeColor(),
+                color = colors.fg2.toComposeColor(),
                 style = SpatialTypography.meta,
             )
             SpatialSegmentedControl(
@@ -682,14 +1334,14 @@ fun AgentAndA2aSettingsSection(
         if (agentState.llmTunnelStatus.isNotBlank()) {
             Text(
                 text = agentState.llmTunnelStatus,
-                color = if (agentState.llmTunnelActive) Color(0xFF23D19E) else Color(0xFFF5A629),
+                color = if (agentState.llmTunnelActive) colors.success.toComposeColor() else colors.warn.toComposeColor(),
                 style = SpatialTypography.badge,
             )
         }
         agentState.lastTestStatus?.let { status ->
             Text(
                 text = status,
-                color = if (status.startsWith("OK")) Color(0xFF23D19E) else Color(0xFFF5A629),
+                color = if (status.startsWith("OK")) colors.success.toComposeColor() else colors.warn.toComposeColor(),
                 style = SpatialTypography.meta,
             )
         }
@@ -731,7 +1383,7 @@ fun AgentAndA2aSettingsSection(
                     placeholder = {
                         Text(
                             if (isZh) "唤醒口令（逗号分隔，如：星澜同学,你好星澜,hey nova）" else "Wake phrases (comma-separated)",
-                            color = tokens.secondaryText.toComposeColor(),
+                            color = colors.fg2.toComposeColor(),
                         )
                     },
                     singleLine = true,
@@ -770,7 +1422,7 @@ fun AgentAndA2aSettingsSection(
             ) {
                 Text(
                     text = if (isZh) "星澜内置声线（离线）" else "Nova Built-In Voice",
-                    color = tokens.secondaryText.toComposeColor(),
+                    color = colors.fg2.toComposeColor(),
                     style = SpatialTypography.meta,
                 )
                 SpatialSegmentedControl(
@@ -808,14 +1460,14 @@ fun AgentAndA2aSettingsSection(
                 TextField(
                     value = voiceBaseDraft,
                     onValueChange = { voiceBaseDraft = it },
-                    placeholder = { Text(if (isZh) "语音 API Base URL（留空复用 OpenAI）" else "Voice API Base URL (blank = OpenAI)", color = tokens.secondaryText.toComposeColor()) },
+                    placeholder = { Text(if (isZh) "语音 API Base URL（留空复用 OpenAI）" else "Voice API Base URL (blank = OpenAI)", color = colors.fg2.toComposeColor()) },
                     singleLine = true,
                     modifier = Modifier.weight(1.1f),
                 )
                 TextField(
                     value = voiceApiKeyDraft,
                     onValueChange = { voiceApiKeyDraft = it },
-                    placeholder = { Text(if (isZh) "语音 API Key（留空仅复用 OpenAI Key）" else "Voice API Key", color = tokens.secondaryText.toComposeColor()) },
+                    placeholder = { Text(if (isZh) "语音 API Key（留空仅复用 OpenAI Key）" else "Voice API Key", color = colors.fg2.toComposeColor()) },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier.weight(1.0f),
@@ -823,7 +1475,7 @@ fun AgentAndA2aSettingsSection(
                 TextField(
                     value = sttModelDraft,
                     onValueChange = { sttModelDraft = it },
-                    placeholder = { Text("qwen3-asr-1.7b", color = tokens.secondaryText.toComposeColor()) },
+                    placeholder = { Text("qwen3-asr-1.7b", color = colors.fg2.toComposeColor()) },
                     singleLine = true,
                     modifier = Modifier.weight(0.6f),
                 )
@@ -847,7 +1499,6 @@ fun AgentAndA2aSettingsSection(
         SpatialSectionHeader(if (isZh) "AetherDesk A2A Hub · 双向注册与跨设备编排" else "AetherDesk A2A Hub · Bidirectional Mesh")
         SpatialGlassCard(
             modifier = Modifier.fillMaxWidth(),
-            contentPaddingDp = 12.dp,
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -855,16 +1506,16 @@ fun AgentAndA2aSettingsSection(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     SpatialStatusDot(
-                        color = if (agentState.a2aHostRunning) Color(0xFF23D19E) else Color(0xFFF5A629),
-                        sizeDp = 8.dp,
+                        color = if (agentState.a2aHostRunning) colors.success.toComposeColor() else colors.warn.toComposeColor(),
+                        sizeDp = SpatialDesignTokensV2.spacing.siblingControlsDp.dp,
                     )
                     Text(
                         text = agentState.a2aHostStatus,
-                        color = tokens.primaryText.toComposeColor(),
+                        color = colors.fg.toComposeColor(),
                         style = SpatialTypography.cardTitle,
                     )
                 }
@@ -888,14 +1539,14 @@ fun AgentAndA2aSettingsSection(
             if (agentState.a2aEndpointId.isNotBlank()) {
                 Text(
                     text = "Pico A2A ID: ${agentState.a2aEndpointId.take(14)}…${agentState.a2aEndpointId.takeLast(8)}  ·  Agent: ${settings.a2aAgentId}",
-                    color = tokens.secondaryText.toComposeColor(),
+                    color = colors.fg2.toComposeColor(),
                     style = SpatialTypography.meta,
                 )
             }
             if (agentState.a2aLocalAddrs.isNotEmpty()) {
                 Text(
                     text = "QUIC: ${agentState.a2aLocalAddrs.take(2).joinToString(" · ")}",
-                    color = tokens.secondaryText.toComposeColor(),
+                    color = colors.fg2.toComposeColor(),
                     style = SpatialTypography.badge,
                 )
             }
@@ -921,11 +1572,11 @@ fun AgentAndA2aSettingsSection(
             )
             Text(
                 text = if (isZh) {
-                    "HITL 审批提示：ToolApprovalRequest / pendingApprovals 目前仅存在于前端 TS 合约，Rust Gateway 尚未强制拦截，不能视为服务端安全边界。"
+                    "${HitlApprovalSpec.BOUNDARY_NOTICE_ZH}。ToolApprovalRequest / pendingApprovals 目前仅存在于前端 TS 合约，Rust Gateway 尚未强制拦截；不得宣称安全闭环，也不能视为服务端安全边界。"
                 } else {
-                    "HITL note: ToolApprovalRequest / pendingApprovals currently exist only in the frontend TS contract; the Rust Gateway does not enforce them, so they are not a server-side security boundary."
+                    "${HitlApprovalSpec.BOUNDARY_NOTICE_EN}. ToolApprovalRequest / pendingApprovals currently exist only in the frontend TS contract and the Rust Gateway does not enforce them; never claim a security closed loop and do not treat this as a server-side security boundary."
                 },
-                color = Color(0xFFF5A629),
+                color = colors.warn.toComposeColor(),
                 style = SpatialTypography.badge,
             )
             Row(
@@ -939,7 +1590,7 @@ fun AgentAndA2aSettingsSection(
                     placeholder = {
                         Text(
                             if (isZh) "MCP 服务地址（如 notes=http://127.0.0.1:8931/mcp，逗号分隔）" else "MCP Servers (e.g. notes=http://127.0.0.1:8931/mcp)",
-                            color = tokens.secondaryText.toComposeColor(),
+                            color = colors.fg2.toComposeColor(),
                         )
                     },
                     singleLine = true,
@@ -975,20 +1626,20 @@ fun AgentAndA2aSettingsSection(
                 }
                 Text(
                     text = discoveryMessage,
-                    color = Color(0xFFEB4752),
+                    color = colors.danger.toComposeColor(),
                     style = SpatialTypography.meta,
                 )
             } else if (agentState.remoteDiscoveryCompleted && agentState.remoteAgents.isEmpty() && !agentState.discoveringRemote) {
                 Text(
                     text = if (isZh) "未发现可用远端 Agent。" else "No remote agents were found.",
-                    color = tokens.secondaryText.toComposeColor(),
+                    color = colors.fg2.toComposeColor(),
                     style = SpatialTypography.meta,
                 )
             }
             if (agentState.remoteAgents.isNotEmpty()) {
                 Text(
                     text = if (isZh) "已发现的远端 Agent（${agentState.remoteAgents.size}）" else "Discovered Remote Agents (${agentState.remoteAgents.size})",
-                    color = tokens.primaryText.toComposeColor(),
+                    color = colors.fg.toComposeColor(),
                     style = SpatialTypography.meta,
                 )
                 agentState.remoteAgents.forEach { ra ->
@@ -997,8 +1648,7 @@ fun AgentAndA2aSettingsSection(
                     val agentDescription = ra.description.trim().takeIf { it.isNotEmpty() }
                     SpatialGlassCard(
                         modifier = Modifier.fillMaxWidth(),
-                        accentOverride = if (selected) tokens.accent.toComposeColor() else null,
-                        contentPaddingDp = 10.dp,
+                        accentOverride = if (selected) colors.accent.toComposeColor() else null,
                         onClick = { SpatialAgentCoordinator.selectRemoteAgent(ra.agentId, ra.peerId) },
                     ) {
                         Row(
@@ -1009,20 +1659,20 @@ fun AgentAndA2aSettingsSection(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = "${ra.peerName}:${ra.agentId} (${ra.name})",
-                                    color = tokens.primaryText.toComposeColor(),
+                                    color = colors.fg.toComposeColor(),
                                     style = SpatialTypography.buttonCompact,
                                     maxLines = 1,
                                 )
                                 Text(
                                     text = "${ra.adapter} · ${ra.skills.joinToString(", ")}",
-                                    color = tokens.secondaryText.toComposeColor(),
+                                    color = colors.fg2.toComposeColor(),
                                     style = SpatialTypography.badge,
                                     maxLines = 1,
                                 )
                                 if (agentDescription != null) {
                                     Text(
                                         text = agentDescription,
-                                        color = tokens.secondaryText.toComposeColor(),
+                                        color = colors.fg2.toComposeColor(),
                                         style = SpatialTypography.meta,
                                         maxLines = 2,
                                     )
@@ -1030,7 +1680,7 @@ fun AgentAndA2aSettingsSection(
                             }
                             SpatialStatusTag(
                                 text = if (ra.available) "Ready" else "Offline",
-                                accent = if (ra.available) Color(0xFF23D19E) else Color(0xFFF5A629),
+                                accent = if (ra.available) colors.success.toComposeColor() else colors.warn.toComposeColor(),
                             )
                         }
                     }
@@ -1046,12 +1696,12 @@ fun AgentAndA2aSettingsSection(
                     } else {
                         "Send task to ${selectedRemote.peerName}:${selectedRemote.agentId}"
                     },
-                    color = tokens.primaryText.toComposeColor(),
+                    color = colors.fg.toComposeColor(),
                     style = SpatialTypography.meta,
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     TextField(
@@ -1060,7 +1710,7 @@ fun AgentAndA2aSettingsSection(
                         placeholder = {
                             Text(
                                 if (isZh) "输入要交给远端 Agent 的任务…" else "Describe the task for the remote agent…",
-                                color = tokens.secondaryText.toComposeColor(),
+                                color = colors.fg2.toComposeColor(),
                             )
                         },
                         singleLine = true,
@@ -1099,20 +1749,20 @@ fun AgentAndA2aSettingsSection(
                         } else {
                             "Remote tasks are disabled: enable 'Allow Remote Stream, MCP & A2A Control' above. This switch is only a local UI/tool ingress policy, not a server-side security boundary."
                         },
-                        color = Color(0xFFF5A629),
+                        color = colors.warn.toComposeColor(),
                         style = SpatialTypography.meta,
                     )
                 }
                 if (agentState.remoteTaskRunning) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         SpatialSpinner(sizeDp = 14.dp)
                         Text(
                             text = if (isZh) "远端 Agent 正在执行任务…" else "Remote agent is running the task…",
-                            color = tokens.secondaryText.toComposeColor(),
+                            color = colors.fg2.toComposeColor(),
                             style = SpatialTypography.meta,
                         )
                     }
@@ -1130,7 +1780,7 @@ fun AgentAndA2aSettingsSection(
                     }
                     Text(
                         text = errorText,
-                        color = Color(0xFFEB4752),
+                        color = colors.danger.toComposeColor(),
                         style = SpatialTypography.meta,
                     )
                 }
@@ -1138,24 +1788,99 @@ fun AgentAndA2aSettingsSection(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(tokens.accentSoft.toComposeColor(alphaScale = 0.38f))
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                            .clip(RoundedCornerShape(SpatialDesignTokensV2.radii.cardSmDp.dp))
+                            .background(colors.accent.toComposeColor(alphaScale = 0.16f))
+                            .padding(
+                                horizontal = SpatialDesignTokensV2.spacing.bentoGridGapDp.dp,
+                                vertical = SpatialDesignTokensV2.spacing.siblingControlsDp.dp,
+                            ),
+                        verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.scaleDp.first().dp),
                     ) {
                         Text(
-                            text = "A2A · ${agentState.remoteTaskAgentId ?: selectedRemote.agentId}",
-                            color = Color(0xFF23D19E),
+                            text = "A2A · ${agentState.remoteTaskAgentId ?: selectedRemote.agentId} · ${AgentHubStateMatrix.a2aLabel(agentState.remoteTaskState, isZh)}",
+                            color = colors.success.toComposeColor(),
                             style = SpatialTypography.badge,
                         )
                         Text(
                             text = reply,
-                            color = tokens.primaryText.toComposeColor(alphaScale = 0.95f),
+                            color = colors.fg.toComposeColor(alphaScale = 0.95f),
                             style = SpatialTypography.body,
                         )
                     }
                 }
             }
         }
+
+        // 4. Agent Hub · status matrix + HITL approval pre-wiring
+        SpatialSectionHeader(
+            if (isZh) {
+                "Agent Hub · 状态矩阵与 HITL 审批（UI 预接线）"
+            } else {
+                "Agent Hub · Status Matrix & HITL Approval (UI Pre-Wiring)"
+            },
+        )
+        val agentStatus = AgentHubStateMatrix.resolveAgentStatus(
+            agentState = agentState,
+            voiceState = voiceState,
+            pendingApprovalCount = pendingApprovals.count { it.status == HitlApprovalStatus.PENDING },
+        )
+        SpatialGlassCard(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AgentHubStateTag(
+                    text = AgentHubStateMatrix.agentLabel(agentStatus, isZh),
+                    iconName = agentStatus.iconName,
+                    colorRole = agentStatus.colorRole,
+                )
+                Text(
+                    text = AgentHubStateMatrix.agentDescription(agentStatus, isZh),
+                    color = colors.fg2.toComposeColor(),
+                    style = SpatialTypography.meta,
+                )
+            }
+            val taskState = agentState.remoteTaskState
+            val showTaskState = agentState.remoteTaskRunning ||
+                taskState != A2aTaskState.UNKNOWN ||
+                agentState.remoteTaskError != null ||
+                agentState.remoteTaskReply != null
+            if (showTaskState) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    AgentHubStateTag(
+                        text = "A2A · ${AgentHubStateMatrix.a2aLabel(taskState, isZh)}",
+                        iconName = AgentHubStateMatrix.a2aIconName(taskState),
+                        colorRole = AgentHubStateMatrix.a2aColorRole(taskState),
+                    )
+                    AgentHubStateMatrix.a2aRecoveryHint(taskState, isZh)?.let { hint ->
+                        Text(
+                            text = hint,
+                            color = colors.fg2.toComposeColor(),
+                            style = SpatialTypography.meta,
+                        )
+                    }
+                }
+            }
+            Text(
+                text = if (isZh) {
+                    "${HitlApprovalSpec.BOUNDARY_NOTICE_ZH} · 不得宣称安全闭环；仅本机 UI/工具入口预接线。"
+                } else {
+                    "${HitlApprovalSpec.BOUNDARY_NOTICE_EN} · Never claim a security closed loop; this is local UI/tool ingress pre-wiring only."
+                },
+                color = colors.warn.toComposeColor(),
+                style = SpatialTypography.badge,
+            )
+        }
+        AgentHubApprovalPanel(
+            requests = pendingApprovals,
+            isZh = isZh,
+            nowUnixMs = approvalNowUnixMs,
+            onSubmit = onSubmitApproval,
+        )
     }
 }

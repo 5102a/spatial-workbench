@@ -224,7 +224,10 @@ data class PauseCursor(
 enum class IssueInputError(val wireId: String) {
     VERSION_REQUIRED("version_required"),
     VERSION_NOT_SELECTED("version_not_selected"),
+    ISSUE_VERSION_MISMATCH("issue_version_mismatch"),
     UNKNOWN_VERSION("unknown_version"),
+    REMOTE_VERSION_NOT_CONNECTED("remote_version_not_connected"),
+    SOURCE_UNAVAILABLE("source_unavailable"),
     CURSOR_VERSION_MISMATCH("cursor_version_mismatch"),
     NOT_PAUSED("not_paused"),
     NEGATIVE_TIME("negative_time"),
@@ -476,6 +479,14 @@ sealed interface AutomatedReportResult {
     data class Rejected(val error: ReviewDecisionError, val detail: String) : AutomatedReportResult
 }
 
+/**
+ * Injection seam for side effects that local review must never trigger.
+ *
+ * Current production code has zero call sites: [ReviewWorkspace] never invokes any method on this
+ * port. Zero side effects are therefore guaranteed structurally by the absence of calls; tests
+ * inject a counting stub to assert the invariant, and future wiring must keep that count at zero
+ * unless an explicit human-triggered flow is added and audited.
+ */
 interface ReviewSideEffectPort {
     fun publish(versionId: String)
     fun sendExternal(versionId: String)
@@ -501,7 +512,6 @@ data class ReviewState(
     val decisions: List<ReviewDecision> = emptyList(),
     val automatedReports: List<AutomatedQualityReport> = emptyList(),
     val nextIssueSeq: Int = 1,
-    val nextReportSeq: Int = 1,
 )
 
 object ReviewDigest {

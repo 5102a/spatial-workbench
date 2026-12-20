@@ -107,6 +107,128 @@ class ReviewCatalogTest {
     }
 
     @Test
+    fun selectVersionAndDraftValidationRejectRemoteAndUnavailableVersions() {
+        val workspace = ReviewFixtures.workspaceWithTwoVersions()
+        val remoteWork = WorkRecord(
+            workId = "work-remote",
+            title = "远端任务作品",
+            versions = listOf(ReviewFixtures.remoteVersion("work-remote", "work-remote@v1")),
+        )
+        val missingWork = WorkRecord(
+            workId = "work-missing",
+            title = "缺失版本作品",
+            versions = listOf(
+                ReviewFixtures.localVersion(
+                    workId = "work-missing",
+                    versionId = "work-missing@v1",
+                    versionNumber = 1,
+                    availability = VersionAvailability.MISSING,
+                ),
+            ),
+        )
+        val expiredWork = WorkRecord(
+            workId = "work-expired",
+            title = "过期版本作品",
+            versions = listOf(
+                ReviewFixtures.localVersion(
+                    workId = "work-expired",
+                    versionId = "work-expired@v1",
+                    versionNumber = 1,
+                    availability = VersionAvailability.EXPIRED,
+                ),
+            ),
+        )
+        assertTrue(workspace.registerWork(remoteWork) is WorkRegistrationResult.Accepted)
+        assertTrue(workspace.registerWork(missingWork) is WorkRegistrationResult.Accepted)
+        assertTrue(workspace.registerWork(expiredWork) is WorkRegistrationResult.Accepted)
+
+        val selectedLocal = workspace.selectVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V2)
+        assertTrue(selectedLocal is ReviewSelectionResult.Selected)
+        assertEquals(ReviewFixtures.VERSION_V2, workspace.selectedVersionId())
+
+        val remoteSelection = workspace.selectVersion("work-remote", "work-remote@v1")
+        assertTrue(remoteSelection is ReviewSelectionResult.Rejected)
+        assertEquals(
+            ReviewOpenError.REMOTE_TASK_NOT_CONNECTED,
+            (remoteSelection as ReviewSelectionResult.Rejected).error,
+        )
+        val missingSelection = workspace.selectVersion("work-missing", "work-missing@v1")
+        assertTrue(missingSelection is ReviewSelectionResult.Rejected)
+        assertEquals(
+            ReviewOpenError.SOURCE_UNAVAILABLE,
+            (missingSelection as ReviewSelectionResult.Rejected).error,
+        )
+        val expiredSelection = workspace.selectVersion("work-expired", "work-expired@v1")
+        assertTrue(expiredSelection is ReviewSelectionResult.Rejected)
+        assertEquals(
+            ReviewOpenError.SOURCE_UNAVAILABLE,
+            (expiredSelection as ReviewSelectionResult.Rejected).error,
+        )
+        assertEquals(ReviewFixtures.VERSION_V2, workspace.selectedVersionId())
+        assertFalse(workspace.isViewed("work-remote@v1"))
+        assertFalse(workspace.isViewed("work-missing@v1"))
+        assertFalse(workspace.isViewed("work-expired@v1"))
+
+        val remoteSubmit = workspace.submitIssue(
+            IssueDraft("work-remote@v1", 100L, null, "远端意见"),
+            PauseCursor("work-remote@v1", 100L, isPaused = true),
+        )
+        assertTrue(remoteSubmit is IssueSubmitResult.Rejected)
+        assertEquals(
+            IssueInputError.REMOTE_VERSION_NOT_CONNECTED,
+            (remoteSubmit as IssueSubmitResult.Rejected).error,
+        )
+        val missingSubmit = workspace.submitIssue(
+            IssueDraft("work-missing@v1", 100L, null, "缺失意见"),
+            PauseCursor("work-missing@v1", 100L, isPaused = true),
+        )
+        assertTrue(missingSubmit is IssueSubmitResult.Rejected)
+        assertEquals(
+            IssueInputError.SOURCE_UNAVAILABLE,
+            (missingSubmit as IssueSubmitResult.Rejected).error,
+        )
+        val expiredSubmit = workspace.submitIssue(
+            IssueDraft("work-expired@v1", 100L, null, "过期意见"),
+            PauseCursor("work-expired@v1", 100L, isPaused = true),
+        )
+        assertTrue(expiredSubmit is IssueSubmitResult.Rejected)
+        assertEquals(
+            IssueInputError.SOURCE_UNAVAILABLE,
+            (expiredSubmit as IssueSubmitResult.Rejected).error,
+        )
+        assertTrue(workspace.state.issues.isEmpty())
+
+        val craftedRemoteState = workspace.exportState().copy(
+            selectedWorkId = "work-remote",
+            selectedVersionId = "work-remote@v1",
+        )
+        val remoteSelectedWorkspace = ReviewWorkspace(craftedRemoteState)
+        val craftedRemoteSubmit = remoteSelectedWorkspace.submitIssue(
+            IssueDraft("work-remote@v1", 100L, null, "远端选中态意见"),
+            PauseCursor("work-remote@v1", 100L, isPaused = true),
+        )
+        assertTrue(craftedRemoteSubmit is IssueSubmitResult.Rejected)
+        assertEquals(
+            IssueInputError.REMOTE_VERSION_NOT_CONNECTED,
+            (craftedRemoteSubmit as IssueSubmitResult.Rejected).error,
+        )
+        val craftedMissingState = workspace.exportState().copy(
+            selectedWorkId = "work-missing",
+            selectedVersionId = "work-missing@v1",
+        )
+        val missingSelectedWorkspace = ReviewWorkspace(craftedMissingState)
+        val craftedMissingSubmit = missingSelectedWorkspace.submitIssue(
+            IssueDraft("work-missing@v1", 100L, null, "缺失选中态意见"),
+            PauseCursor("work-missing@v1", 100L, isPaused = true),
+        )
+        assertTrue(craftedMissingSubmit is IssueSubmitResult.Rejected)
+        assertEquals(
+            IssueInputError.SOURCE_UNAVAILABLE,
+            (craftedMissingSubmit as IssueSubmitResult.Rejected).error,
+        )
+    }
+
+    @Test
     fun remoteTaskAndRemoteVersionNeverOpenOrMarkViewed() {
         val workspace = ReviewFixtures.workspaceWithTwoVersions()
         val remoteWork = WorkRecord(

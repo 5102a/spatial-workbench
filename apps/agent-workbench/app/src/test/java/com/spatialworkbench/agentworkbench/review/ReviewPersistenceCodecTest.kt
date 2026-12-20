@@ -112,7 +112,6 @@ class ReviewPersistenceCodecTest {
         assertEquals(2, state.decisions.size)
         assertEquals(2, state.automatedReports.size)
         assertEquals(4, state.nextIssueSeq)
-        assertEquals(3, state.nextReportSeq)
 
         val json = workspace.toJson()
         val decoded = ReviewStateCodec.decode(json)
@@ -179,12 +178,12 @@ class ReviewPersistenceCodecTest {
         assertNull(ReviewWorkspace.fromJson("{"))
 
         val valid = buildFullWorkspace().toJson()
-        assertTrue(valid.contains("\"nextReportSeq\":3"))
+        assertTrue(valid.contains("\"nextIssueSeq\":4"))
         assertNull(ReviewStateCodec.decode(valid.dropLast(1)))
         assertNull(ReviewStateCodec.decode("$valid trailing"))
         assertNull(ReviewStateCodec.decode(valid.replace("\"version\":1", "\"version\":2")))
         assertNull(ReviewStateCodec.decode(valid.replace("\"version\":1", "\"version\":\"1\"")))
-        assertNull(ReviewStateCodec.decode(valid.replace("\"nextReportSeq\":3", "\"unusedField\":3")))
+        assertNull(ReviewStateCodec.decode(valid.replace("\"nextIssueSeq\":4", "\"unusedField\":4")))
 
         assertNull(ReviewStateCodec.decode(valid.replace("\"status\":\"approved\"", "\"status\":\"bogus\"")))
         assertNull(
@@ -306,7 +305,6 @@ class ReviewPersistenceCodecTest {
         assertRejected(base.copy(viewedVersionIds = base.viewedVersionIds + "missing@v1"))
         assertRejected(base.copy(viewedVersionIds = listOf(ReviewFixtures.VERSION_V1, ReviewFixtures.VERSION_V1)))
         assertRejected(base.copy(nextIssueSeq = 0))
-        assertRejected(base.copy(nextReportSeq = 0))
 
         assertRejected(base.replaceIssue("issue-1") { it.copy(timeMs = 9_000L) })
         assertRejected(base.replaceIssue("issue-1") { it.copy(timeMs = -1L) })

@@ -5,8 +5,9 @@ package com.spatialworkbench.agentworkbench.review
  *
  * The workspace owns catalog/task mappings, paused issue localization, idempotent change request
  * submission with local before/after comparison, and human-only per-version decisions. It never
- * publishes, sends externally, deletes, or overwrites originals; [sideEffects] is exposed only so
- * tests and future integrations can assert zero external side effects.
+ * publishes, sends externally, deletes, or overwrites originals. [ReviewSideEffectPort] has zero
+ * production call sites in this class; [sideEffects] is exposed only so tests can inject a counting
+ * stub and assert zero external side effects.
  */
 class ReviewWorkspace(
     initialState: ReviewState = ReviewState(),
@@ -155,6 +156,18 @@ class ReviewWorkspace(
                 "版本 $versionId 不属于作品 $workId",
             )
         }
+        if (version.origin is ReviewOrigin.RemoteTask) {
+            return ReviewSelectionResult.Rejected(
+                ReviewOpenError.REMOTE_TASK_NOT_CONNECTED,
+                "版本 $versionId 来自远端任务，尚未接入（待上游）",
+            )
+        }
+        if (version.availability != VersionAvailability.AVAILABLE) {
+            return ReviewSelectionResult.Rejected(
+                ReviewOpenError.SOURCE_UNAVAILABLE,
+                "版本 $versionId 不可访问（${version.availability.wireId}），不能选中",
+            )
+        }
         state = state.copy(selectedWorkId = work.workId, selectedVersionId = version.versionId)
         return ReviewSelectionResult.Selected(versionEntry(version))
     }
@@ -226,8 +239,14 @@ class ReviewWorkspace(
             "未知版本",
         )
         val existing = state.issues[index]
+        if (existing.versionId != version.versionId) {
+            return IssueSubmitResult.Rejected(
+                IssueInputError.ISSUE_VERSION_MISMATCH,
+                "意见 $issueId 属于 ${existing.versionId}，不能迁移到 ${version.versionId}",
+            )
+        }
         val updated = existing.copy(
-            versionId = version.versionId,
+            versionId = existing.versionId,
             timeMs = draft.timeMs,
             spatial = draft.spatial,
             text = outcome.text,
@@ -502,10 +521,7 @@ class ReviewWorkspace(
             summary = normalizedSummary,
             reportedAtMs = clock(),
         )
-        state = state.copy(
-            automatedReports = state.automatedReports + report,
-            nextReportSeq = state.nextReportSeq + 1,
-        )
+        state = state.copy(automatedReports = state.automatedReports + report)
         return AutomatedReportResult.Accepted(report, decisionFor(versionId))
     }
 
@@ -555,6 +571,18 @@ class ReviewWorkspace(
         }
         val version = findVersion(versionId)
             ?: return draftRejected(IssueInputError.UNKNOWN_VERSION, "未知版本 $versionId")
+        if (version.origin is ReviewOrigin.RemoteTask) {
+            return draftRejected(
+                IssueInputError.REMOTE_VERSION_NOT_CONNECTED,
+                "版本 $versionId 来自远端任务，尚未接入（待上游）",
+            )
+        }
+        if (version.availability != VersionAvailability.AVAILABLE) {
+            return draftRejected(
+                IssueInputError.SOURCE_UNAVAILABLE,
+                "版本 $versionId 不可访问（${version.availability.wireId}），不能绑定意见",
+            )
+        }
         if (selected != version.versionId) {
             return draftRejected(
                 IssueInputError.VERSION_NOT_SELECTED,

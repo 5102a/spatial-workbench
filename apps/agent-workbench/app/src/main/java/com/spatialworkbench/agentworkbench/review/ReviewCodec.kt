@@ -29,7 +29,6 @@ object ReviewStateCodec {
         "decisions",
         "automatedReports",
         "nextIssueSeq",
-        "nextReportSeq",
     )
 
     fun encode(state: ReviewState): String {
@@ -45,7 +44,6 @@ object ReviewStateCodec {
             put("decisions", JsonArray(state.decisions.map(::encodeDecision)))
             put("automatedReports", JsonArray(state.automatedReports.map(::encodeReport)))
             put("nextIssueSeq", state.nextIssueSeq)
-            put("nextReportSeq", state.nextReportSeq)
         }
         return MiniJson.stringify(payload)
     }
@@ -66,7 +64,6 @@ object ReviewStateCodec {
         val decisions = decodeList(obj, "decisions", ::decodeDecision) ?: return null
         val automatedReports = decodeList(obj, "automatedReports", ::decodeReport) ?: return null
         val nextIssueSeq = intField(obj, "nextIssueSeq") ?: return null
-        val nextReportSeq = intField(obj, "nextReportSeq") ?: return null
         val state = ReviewState(
             works = works,
             taskLinks = taskLinks,
@@ -78,7 +75,6 @@ object ReviewStateCodec {
             decisions = decisions,
             automatedReports = automatedReports,
             nextIssueSeq = nextIssueSeq,
-            nextReportSeq = nextReportSeq,
         )
         if (ReviewValidator.validateState(state) != null) return null
         return state

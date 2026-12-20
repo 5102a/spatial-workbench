@@ -69,7 +69,6 @@ internal object ReviewValidator {
 
     fun validateState(state: ReviewState): String? {
         if (state.nextIssueSeq < 1) return "nextIssueSeq must be >= 1"
-        if (state.nextReportSeq < 1) return "nextReportSeq must be >= 1"
 
         val workById = LinkedHashMap<String, WorkRecord>()
         val versionById = LinkedHashMap<String, WorkVersion>()

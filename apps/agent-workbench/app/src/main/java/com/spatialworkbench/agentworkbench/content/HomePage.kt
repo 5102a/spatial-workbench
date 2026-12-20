@@ -771,6 +771,7 @@ fun HomePage() {
 
     val latestDispatch by rememberUpdatedState(dispatch)
     val latestOpenFloatingWindow by rememberUpdatedState(openFloatingWindow)
+    val approvalHost = rememberSpatialApprovalHost(language = strings.language)
 
     DisposableEffect(navigator) {
         val bridge = object : SpatialUiBridge {
@@ -1182,6 +1183,30 @@ fun HomePage() {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // 4. Trusted HITL approval sheet: topmost native card only while a server-issued
+        //    ApprovalBroker approval is pending (or its transient deny/timeout notice is showing).
+        if (approvalHost.sheetState.hasPending || approvalHost.noticeKind != null) {
+            Augment(
+                anchor = NormalizedPoint3D.Center,
+                alignment = AugmentContentAlignment.Center,
+                offset = DpOffset3D(x = 0.dp, y = 0.dp, z = (-48).dp),
+                cornerRadius = SpatialDesignTokensV2.radii.cardLgDp.dp,
+                enableMaterialBackground = false,
+                focusable = true,
+                windowSizeBehaviors = WindowSizeBehaviors.Adaptive,
+            ) {
+                SpatialThemeProvider(
+                    themeId = state.effectiveUiTheme,
+                    eyeGazeCursorEnabled = state.eyeGazeCursorEnabled,
+                ) {
+                    SpatialApprovalHost(
+                        state = approvalHost,
+                        language = strings.language,
+                    )
                 }
             }
         }

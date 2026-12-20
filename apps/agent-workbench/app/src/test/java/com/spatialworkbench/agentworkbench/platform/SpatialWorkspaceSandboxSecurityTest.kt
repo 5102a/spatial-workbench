@@ -45,7 +45,15 @@ class SpatialWorkspaceSandboxSecurityTest {
     @Test
     fun classifiesSkillsPathsAsSensitiveAndOtherPathsAsStandard() {
         val sensitive = listOf(
+            "",
+            "   ",
+            ".",
+            "./",
+            "CON",
+            "notes/a:b",
+            "notes/trailing.",
             "skills",
+            "skills/a.md",
             "skills/evil.md",
             "skills/sub/plan.md",
             "Skills/Evil.MD",
@@ -68,6 +76,7 @@ class SpatialWorkspaceSandboxSecurityTest {
             assertTrue("Expected isSensitivePath true for '$path'", SpatialWorkspaceSandbox.isSensitivePath(path))
         }
         val standard = listOf(
+            "notes/a.md",
             "notes/plan.md",
             "notes/skills.md",
             "notskills/a.md",
@@ -187,6 +196,76 @@ class SpatialWorkspaceSandboxSecurityTest {
             val readLegal = sandbox.readFile("notes/ok.md")
             assertTrue(readLegal.ok)
             assertEquals("safe", readLegal.payload.str("content"))
+        } finally {
+            removeDirectoryLink(link)
+            base.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun defaultLinkDetectorFlagsRealJunctionOrSymlink() {
+        val base = Files.createTempDirectory("spatial-sandbox-detect").toFile()
+        val target = File(base, "target")
+        val link = File(base, "link")
+        try {
+            assertTrue(target.mkdirs())
+            val ready = tryCreateDirectoryLink(link, target)
+            assertTrue("Host must support creating a real junction/symlink for link-detector coverage", ready)
+            assertTrue(
+                "DefaultWorkspaceLinkDetector must identify a real junction/symlink",
+                DefaultWorkspaceLinkDetector.isLink(link.toPath()),
+            )
+            assertFalse(
+                "DefaultWorkspaceLinkDetector must not flag a regular directory",
+                DefaultWorkspaceLinkDetector.isLink(target.toPath()),
+            )
+        } finally {
+            removeDirectoryLink(link)
+            base.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rejectsLinkPointingInsideRootWithDefaultDetector() {
+        val base = Files.createTempDirectory("spatial-sandbox-innerlink").toFile()
+        val root = File(base, "workspace")
+        val real = File(root, "real")
+        val link = File(root, "linked")
+        try {
+            assertTrue(real.mkdirs())
+            val secret = File(real, "secret.txt")
+            secret.writeText("inside secret", Charsets.UTF_8)
+            val linkReady = tryCreateDirectoryLink(link, real)
+            val sandbox = if (linkReady) {
+                SpatialWorkspaceSandbox(root)
+            } else {
+                SpatialWorkspaceSandbox(
+                    root,
+                    WorkspaceLinkDetector { path: Path -> path.fileName?.toString() == "linked" },
+                )
+            }
+
+            val writeThroughLink = sandbox.writeFile("linked/escape.md", "pwn")
+            assertFalse(writeThroughLink.ok)
+            assertEquals("SANDBOX_PATH_DENIED", writeThroughLink.error)
+            assertFalse(File(real, "escape.md").exists())
+
+            val readThroughLink = sandbox.readFile("linked/secret.txt")
+            assertFalse(readThroughLink.ok)
+            assertEquals("SANDBOX_PATH_DENIED", readThroughLink.error)
+
+            val deleteThroughLink = sandbox.deleteFile("linked/secret.txt")
+            assertFalse(deleteThroughLink.ok)
+            assertEquals("SANDBOX_PATH_DENIED", deleteThroughLink.error)
+            assertTrue(secret.exists())
+
+            val overwriteThroughLink = sandbox.writeFile("linked/secret.txt", "overwritten")
+            assertFalse(overwriteThroughLink.ok)
+            assertEquals("SANDBOX_PATH_DENIED", overwriteThroughLink.error)
+            assertEquals("inside secret", secret.readText(Charsets.UTF_8))
+
+            assertFalse(sandbox.listFiles().any { it.path.startsWith("linked") })
+            assertTrue(sandbox.writeFile("notes/ok.md", "safe").ok)
         } finally {
             removeDirectoryLink(link)
             base.deleteRecursively()

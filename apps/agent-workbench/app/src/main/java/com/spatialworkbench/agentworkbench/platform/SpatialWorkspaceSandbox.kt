@@ -27,7 +27,7 @@ internal fun interface WorkspaceLinkDetector {
     fun isLink(path: Path): Boolean
 }
 
-private object DefaultWorkspaceLinkDetector : WorkspaceLinkDetector {
+internal object DefaultWorkspaceLinkDetector : WorkspaceLinkDetector {
     override fun isLink(path: Path): Boolean {
         if (Files.isSymbolicLink(path)) return true
         val attrs = runCatching {
@@ -296,9 +296,10 @@ class SpatialWorkspaceSandbox internal constructor(
 
         /**
          * Classify a workspace-relative path. `skills` and every path beneath it are always
-         * [WorkspacePathClass.SENSITIVE_SKILLS]; case, separators, leading `./`, `..` traversal,
-         * and Windows trailing dot/space aliases are normalized before classification, and
-         * invalid/absolute/escaping input fails closed as [WorkspacePathClass.SENSITIVE_SKILLS].
+         * [WorkspacePathClass.SENSITIVE_SKILLS]; case, separators, leading `./`, and `..`
+         * traversal are normalized before classification. Empty, invalid, absolute, escaping,
+         * reserved, trailing dot/space, or otherwise ambiguous input fails closed as
+         * [WorkspacePathClass.SENSITIVE_SKILLS].
          */
         fun classifyPath(relativePath: String): WorkspacePathClass {
             val segments = classificationSegments(relativePath) ?: return WorkspacePathClass.SENSITIVE_SKILLS
@@ -314,7 +315,7 @@ class SpatialWorkspaceSandbox internal constructor(
 
         private fun classificationSegments(raw: String): List<String>? {
             val cleaned = raw.trim().replace('\\', '/')
-            if (cleaned.contains('\u0000') || cleaned.startsWith("/") || DRIVE_PREFIX.containsMatchIn(cleaned)) {
+            if (cleaned.isEmpty() || cleaned.contains('\u0000') || cleaned.startsWith("/") || DRIVE_PREFIX.containsMatchIn(cleaned)) {
                 return null
             }
             val stack = ArrayList<String>()
@@ -324,9 +325,11 @@ class SpatialWorkspaceSandbox internal constructor(
                     if (stack.isEmpty()) return null
                     stack.removeAt(stack.size - 1)
                 } else {
+                    if (!isSafeSegment(part)) return null
                     stack += part.trimEnd('.', ' ').lowercase(Locale.ROOT)
                 }
             }
+            if (stack.isEmpty()) return null
             return stack
         }
     }

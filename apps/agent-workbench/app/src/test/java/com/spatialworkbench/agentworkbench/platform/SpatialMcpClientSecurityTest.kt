@@ -141,6 +141,61 @@ class SpatialMcpClientSecurityTest {
     }
 
     @Test
+    fun rejectsIpv6TransitionAndReservedRangesWithoutNetwork() {
+        val transport = RecordingTransport(defaultHandler())
+        val resolver = RecordingResolver()
+        val blocked = listOf(
+            "https://[2001::1]/mcp",
+            "https://[2001:0:1:2:3:4:5:6]/mcp",
+            "https://[2001:2::1]/mcp",
+            "https://[2001:2:0:1::1]/mcp",
+            "https://[2001:20::1]/mcp",
+            "https://[2001:2f:ffff::1]/mcp",
+        )
+        for (url in blocked) {
+            val check = SpatialMcpClient.checkEndpoint(url, resolver)
+            assertTrue("Expected reject for $url but got $check", check is McpEndpointCheck.Rejected)
+            assertEquals("MCP_BLOCKED_PRIVATE_IP", (check as McpEndpointCheck.Rejected).code)
+        }
+        val spec = blocked.mapIndexed { index, url -> "srv-$index=$url" }.joinToString("\n")
+        val results = SpatialMcpClient.inspectServers(spec, transport, resolver)
+        assertEquals(blocked.size, results.size)
+        assertTrue(
+            "Every blocked IPv6 server must fail closed",
+            results.all { !it.connected && it.error.orEmpty().contains("MCP_BLOCKED_PRIVATE_IP") },
+        )
+        val call = SpatialMcpClient.callTool(
+            "teredo=https://[2001::1]/mcp",
+            "teredo",
+            "search_notes",
+            jsonObject {},
+            transport,
+            resolver,
+        )
+        assertFalse(call.ok)
+        assertEquals("MCP_BLOCKED_PRIVATE_IP", call.error)
+        assertEquals(0, transport.calls.size)
+        assertEquals(0, resolver.queried.size)
+
+        val publicV6 = SpatialMcpClient.checkEndpoint("https://[2606:4700:4700::1111]/mcp", resolver)
+        assertTrue("Expected public IPv6 to be allowed but got $publicV6", publicV6 is McpEndpointCheck.Allowed)
+        assertEquals(0, resolver.queried.size)
+    }
+
+    @Test
+    fun truncatesOversizedErrorBodiesInsteadOfDroppingThem() {
+        val oversized = "E".repeat(SpatialMcpClient.MAX_ERROR_BYTES + 128)
+        val snippet = SpatialMcpClient.readErrorSnippet(oversized.byteInputStream(), SpatialMcpClient.MAX_ERROR_BYTES)
+        assertEquals(SpatialMcpClient.MAX_ERROR_BYTES, snippet.length)
+        assertTrue(snippet.all { it == 'E' })
+        assertEquals(
+            "short failure",
+            SpatialMcpClient.readErrorSnippet("short failure".byteInputStream(), SpatialMcpClient.MAX_ERROR_BYTES),
+        )
+        assertEquals("", SpatialMcpClient.readErrorSnippet(null, SpatialMcpClient.MAX_ERROR_BYTES))
+    }
+
+    @Test
     fun rejectsDnsResolutionToRestrictedAddressAndRebinding() {
         val transport = RecordingTransport(defaultHandler())
         val privateResolver = RecordingResolver(

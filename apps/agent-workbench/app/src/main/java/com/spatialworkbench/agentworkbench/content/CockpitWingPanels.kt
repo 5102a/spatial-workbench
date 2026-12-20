@@ -44,13 +44,14 @@ import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
 import com.spatialworkbench.agentworkbench.i18n.WorkbenchLocalizer
 import com.spatialworkbench.agentworkbench.i18n.WorkbenchStrings
 import com.spatialworkbench.agentworkbench.spatialkit.AetherPairedHostSummary
-import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackRegistry
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSourceType
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec
 import com.spatialworkbench.agentworkbench.spatialkit.GlassButtonVariant
 import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialThemeTokens
+import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialV2Tokens
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGhostIconButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassCard
@@ -99,15 +100,11 @@ fun FlagshipTopStatusPill(
     strings: WorkbenchStrings,
     onOpenControlCenter: () -> Unit,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
+    val colors = LocalSpatialV2Tokens.current.colors
+    val spacing = SpatialDesignTokensV2.spacing
     val isZh = strings.language == ResolvedLanguage.ZH_CN
-    val healthColor = when (summary.health) {
-        AppHealthState.NOMINAL -> Color(0xFF60A5FA)
-        AppHealthState.ACTIVE_WORK -> Color(0xFF23D19E)
-        AppHealthState.ATTENTION_NEEDED -> Color(0xFFF5A629)
-        AppHealthState.INTERRUPTED -> Color(0xFFEB4752)
-    }
-    val shape = RoundedCornerShape(999.dp)
+    val healthColor = appHealthAccent(summary.health, colors)
+    val shape = RoundedCornerShape(SpatialDesignTokensV2.radii.cardPillDp.dp)
     val interactionSource = remember { MutableInteractionSource() }
     val controlCenterDesc = if (isZh) "打开空间控制中心" else "Open Spatial Control Center"
     Row(
@@ -120,13 +117,13 @@ fun FlagshipTopStatusPill(
                 gazeScale = 1.03f,
             )
             .backgroundMaterial(true, Material.Thick)
-            .background(tokens.panelFill.toComposeColor(alphaScale = 0.90f))
+            .background(colors.surface.toComposeColor(alphaScale = 0.90f))
             .border(
                 width = if (loadingTask != null) 1.2.dp else 0.85.dp,
                 color = if (loadingTask != null) {
-                    tokens.accent.toComposeColor(alphaScale = 0.82f)
+                    colors.accent.toComposeColor(alphaScale = 0.82f)
                 } else {
-                    tokens.borderColor.toComposeColor(alphaScale = 0.62f)
+                    colors.border.toComposeColor(alphaScale = 0.62f)
                 },
                 shape = shape,
             )
@@ -140,15 +137,15 @@ fun FlagshipTopStatusPill(
                 role = Role.Button,
                 onClick = onOpenControlCenter,
             )
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+            .padding(horizontal = spacing.scaleDp[3].dp, vertical = spacing.siblingControlsDp.dp),
+        horizontalArrangement = Arrangement.spacedBy(spacing.bentoGridGapMobileDp.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (loadingTask != null) {
-            SpatialSpinner(sizeDp = 14.dp, color = tokens.accent.toComposeColor())
+            SpatialSpinner(sizeDp = 14.dp, color = colors.accent.toComposeColor())
             Text(
                 text = if (isZh) loadingTask.labelZh else loadingTask.labelEn,
-                color = tokens.primaryText.toComposeColor(),
+                color = colors.fg.toComposeColor(),
                 style = SpatialTypography.buttonCompact,
                 maxLines = 1,
             )
@@ -161,13 +158,13 @@ fun FlagshipTopStatusPill(
             }
             Text(
                 text = "$envTitle · ${strings.uiThemeLabel(effectiveTheme)}",
-                color = tokens.primaryText.toComposeColor(),
+                color = colors.fg.toComposeColor(),
                 style = SpatialTypography.buttonCompact,
                 maxLines = 1,
             )
             Text(
                 text = "· ${if (isZh) "运行" else "Active"} ${summary.runningAgents} · ${if (isZh) "待批" else "Pending"} ${summary.pendingApprovals}",
-                color = tokens.secondaryText.toComposeColor(),
+                color = colors.fg2.toComposeColor(),
                 style = SpatialTypography.meta,
                 maxLines = 1,
             )
@@ -201,8 +198,15 @@ fun FlagshipWingSlotPanel(
     fillContainerWidth: Boolean = false,
     docked: Boolean = true,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
-    val effectiveCorner = if (tokens.compactDensity) 18.dp else tokens.windowCornerRadiusDp.dp
+    val colors = LocalSpatialV2Tokens.current.colors
+    val spacing = SpatialDesignTokensV2.spacing
+    // PICO outer-window corner radius and border width stay on the platform surface tokens.
+    val surfaceTokens = LocalSpatialThemeTokens.current
+    val effectiveCorner = if (surfaceTokens.compactDensity) {
+        SpatialDesignTokensV2.radii.cardLgDp.dp
+    } else {
+        surfaceTokens.windowCornerRadiusDp.dp
+    }
     val shape = RoundedCornerShape(effectiveCorner)
     val isZh = strings.language == ResolvedLanguage.ZH_CN
 
@@ -218,10 +222,10 @@ fun FlagshipWingSlotPanel(
         modifier = containerModifier
             .clip(shape)
             .backgroundMaterial(true, Material.Thick)
-            .background(tokens.panelFill.toComposeColor(alphaScale = 0.96f))
-            .border(tokens.panelBorderWidthDp.dp, tokens.borderColor.toComposeColor(alphaScale = 0.92f), shape)
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .background(colors.surface.toComposeColor(alphaScale = 0.96f))
+            .border(surfaceTokens.panelBorderWidthDp.dp, colors.border.toComposeColor(alphaScale = 0.92f), shape)
+            .padding(spacing.scaleDp[3].dp),
+        verticalArrangement = Arrangement.spacedBy(spacing.bentoGridGapMobileDp.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -234,12 +238,12 @@ fun FlagshipWingSlotPanel(
                 } else {
                     strings.wingModuleLabel(module)
                 },
-                color = tokens.primaryText.toComposeColor(),
+                color = colors.fg.toComposeColor(),
                 style = SpatialTypography.sectionTitle,
                 maxLines = 1,
             )
             Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(spacing.scaleDp.first().dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 SpatialGhostIconButton(
@@ -287,7 +291,7 @@ fun FlagshipWingSlotPanel(
                 .fillMaxWidth()
                 .weight(1f)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(spacing.bentoGridGapMobileDp.dp),
         ) {
             when (module) {
                 WingSlotModule.AGENT_QUEUE -> AgentQueueWingContent(state, strings, onApproveAgent)
@@ -321,14 +325,9 @@ private fun AgentQueueWingContent(
     strings: WorkbenchStrings,
     onApprove: (String) -> Unit,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
+    val colors = LocalSpatialV2Tokens.current.colors
     state.agents.forEach { agent ->
-        val accent = when (agent.status) {
-            AgentSessionStatus.RUNNING -> Color(0xFF23D19E)
-            AgentSessionStatus.AWAITING_APPROVAL -> Color(0xFFF5A629)
-            AgentSessionStatus.COMPLETED -> Color(0xFF38BDF8)
-            AgentSessionStatus.IDLE -> Color(0xFF7FA6D6)
-        }
+        val accent = agentStatusAccent(agent.status, colors)
         val progress = when (agent.status) {
             AgentSessionStatus.RUNNING -> 0.78f
             AgentSessionStatus.AWAITING_APPROVAL -> 0.62f
@@ -338,8 +337,6 @@ private fun AgentQueueWingContent(
         SpatialGlassCard(
             modifier = Modifier.fillMaxWidth(),
             accentOverride = if (agent.id == state.activeAgentId) accent else null,
-            cornerRadiusDp = 16.dp,
-            contentPaddingDp = 12.dp,
             onClick = { SpatialWorkspaceStore.dispatch(WorkspaceAction.SelectAgent(agent.id)) },
         ) {
             Row(
@@ -349,7 +346,7 @@ private fun AgentQueueWingContent(
             ) {
                 Text(
                     text = strings.agentName(agent),
-                    color = tokens.primaryText.toComposeColor(),
+                    color = colors.fg.toComposeColor(),
                     style = SpatialTypography.cardTitle,
                 )
                 SpatialStatusTag(
@@ -359,7 +356,7 @@ private fun AgentQueueWingContent(
             }
             Text(
                 text = strings.agentSummary(agent),
-                color = tokens.secondaryText.toComposeColor(),
+                color = colors.fg2.toComposeColor(),
                 style = SpatialTypography.meta,
                 maxLines = 2,
             )
@@ -412,7 +409,7 @@ private fun ThreeAxisConfigWingContent(
     )
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
     ) {
         SpatialGhostIconButton(
             text = if (isZh) "PICO 系统壁纸 ↗" else "System Env ↗",
@@ -481,7 +478,7 @@ private fun ThreeAxisConfigWingContent(
     SpatialUiThemeId.entries.chunked(2).forEach { pair ->
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
         ) {
             pair.forEach { themeId ->
                 SpatialThemeSwatchItem(
@@ -504,7 +501,7 @@ private fun PcStreamPreviewWingContent(
     strings: WorkbenchStrings,
     onOpenAuxWindow: (String) -> Unit,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
+    val colors = LocalSpatialV2Tokens.current.colors
     val isZh = strings.language == ResolvedLanguage.ZH_CN
     // Multi-window side-wing live 16:9 stream surface (can run alongside the main center stream or AI deck!)
     EmbeddedAetherDesktopDeck(
@@ -524,11 +521,11 @@ private fun PcStreamPreviewWingContent(
         ) {
             Text(
                 text = if (isZh) "副屏串流控制" else "Side Stream Control",
-                color = tokens.primaryText.toComposeColor(),
+                color = colors.fg.toComposeColor(),
                 style = SpatialTypography.cardTitle,
             )
             SpatialStatusDot(
-                color = if (aetherHost.connected) Color(0xFF23D19E) else Color(0xFF38BDF8),
+                color = if (aetherHost.connected) colors.success.toComposeColor() else colors.accentCyan.toComposeColor(),
                 sizeDp = 8.dp,
             )
         }
@@ -538,12 +535,12 @@ private fun PcStreamPreviewWingContent(
             } else {
                 "Runs side-by-side in this curved wing or switch to full 16:9 center deck"
             },
-            color = tokens.secondaryText.toComposeColor(),
+            color = colors.fg2.toComposeColor(),
             style = SpatialTypography.meta,
         )
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
         ) {
             SpatialGlassButton(
                 text = if (isZh) "送至主屏" else "Send Main",
@@ -569,20 +566,20 @@ private fun CinemaNowPlayingWingContent(
     strings: WorkbenchStrings,
     onOpenAuxWindow: (String) -> Unit,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
+    val colors = LocalSpatialV2Tokens.current.colors
     val cinema = state.cinemaState
     SpatialGlassCard(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = cinema.activeTitle,
-            color = tokens.primaryText.toComposeColor(),
+            color = colors.fg.toComposeColor(),
             style = SpatialTypography.cardTitle,
         )
         Text(
             text = "${cinema.aspectRatio.label} · ${if (cinema.theaterDimming) strings.theaterDimOn else strings.theaterDimOff}",
-            color = tokens.secondaryText.toComposeColor(),
+            color = colors.fg2.toComposeColor(),
             style = SpatialTypography.meta,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp)) {
             SpatialGlassButton(
                 text = if (cinema.isPlaying) strings.pauseButton else strings.playButton,
                 variant = GlassButtonVariant.PRIMARY,
@@ -610,22 +607,22 @@ private fun TelemetrySummaryWingContent(
     strings: WorkbenchStrings,
     onOpenAuxWindow: (String) -> Unit,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
+    val colors = LocalSpatialV2Tokens.current.colors
     val isZh = strings.language == ResolvedLanguage.ZH_CN
     SpatialGlassCard(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = if (isZh) "空间状态与侧翼调节" else "Space & Wing Tuning",
-            color = tokens.primaryText.toComposeColor(),
+            color = colors.fg.toComposeColor(),
             style = SpatialTypography.cardTitle,
         )
         Text(
-            text = "${strings.environmentPackName(activePack)} · ${strings.uiThemeLabel(tokens.themeId)}",
-            color = tokens.secondaryText.toComposeColor(),
+            text = "${strings.environmentPackName(activePack)} · ${strings.uiThemeLabel(state.effectiveUiTheme)}",
+            color = colors.fg2.toComposeColor(),
             style = SpatialTypography.meta,
         )
         Text(
             text = "${if (isZh) "弧度" else "Arc"} ${state.effectiveWingCurveDegrees.toInt()}° · ${if (isZh) "侧翼宽" else "Wing"} ${state.effectiveWingWidthDp}dp",
-            color = tokens.secondaryText.toComposeColor(),
+            color = colors.fg2.toComposeColor(),
             style = SpatialTypography.meta,
         )
         val arcValues = listOf(16f, 22f, 28f)
@@ -657,18 +654,18 @@ private fun TelemetrySummaryWingContent(
     SpatialGlassCard(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = if (isZh) "沉浸观影控制" else "Cinema Quick Control",
-            color = tokens.primaryText.toComposeColor(),
+            color = colors.fg.toComposeColor(),
             style = SpatialTypography.cardTitle,
         )
         Text(
             text = "${state.cinemaState.activeTitle} · ${state.cinemaState.aspectRatio.label}",
-            color = tokens.secondaryText.toComposeColor(),
+            color = colors.fg2.toComposeColor(),
             style = SpatialTypography.meta,
             maxLines = 1,
         )
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
         ) {
             SpatialGlassButton(
                 text = if (state.cinemaState.isPlaying) strings.pauseButton else strings.playButton,
@@ -698,17 +695,17 @@ private fun TelemetrySummaryWingContent(
     SpatialGlassCard(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = if (isZh) "扩展自由窗口" else "Floating Windows",
-            color = tokens.primaryText.toComposeColor(),
+            color = colors.fg.toComposeColor(),
             style = SpatialTypography.cardTitle,
         )
         Text(
             text = if (isZh) "需要额外自由摆放时可按需弹出独立窗" else "Pop out extra windows freely in 3D space",
-            color = tokens.secondaryText.toComposeColor(),
+            color = colors.fg2.toComposeColor(),
             style = SpatialTypography.meta,
         )
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
         ) {
             SpatialGlassButton(
                 text = strings.openDashboardWindow,

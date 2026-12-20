@@ -14,6 +14,7 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialQualityPresetV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialRoleDomainV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeAliasesV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
+import com.spatialworkbench.agentworkbench.spatialkit.functionBody
 import com.spatialworkbench.agentworkbench.spatialkit.locateAppFile
 import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
@@ -372,6 +373,44 @@ class HomeCockpitDesignSystemTest {
         assertTrue(homeCode.contains("NormalizedPoint3D.Left"))
         assertTrue(homeCode.contains("degree = wingCurveDeg"))
         assertTrue(homeCode.contains("degree = -wingCurveDeg"))
+    }
+
+    @Test
+    fun controlCenterDomainBodyScrollsAndKeepsAllFourDomainsReachable() {
+        val rawHome = locateAppFile(CONTENT_DIR + "HomePage.kt").readText().replace("\r\n", "\n")
+        val dropdownBody = functionBody(rawHome, "fun LowFrequencySettingsDropdown(")
+
+        // Header row still wires the search field, the 4 role-domain tabs and the close button.
+        assertTrue(dropdownBody.contains("TextField("))
+        assertTrue(dropdownBody.contains("SpatialTabs("))
+        assertTrue(dropdownBody.contains("SpatialGhostIconButton("))
+        assertTrue(dropdownBody.contains("contentDesc = if (isZh) \"关闭控制中心\" else \"Close Control Center\""))
+
+        // Domain body is a bounded vertical scroll region inside the card, so tall domains
+        // (APP's 智能体 & A2A section, DIAGNOSTICS) can scroll to their last element instead of
+        // being clipped by the 16:9 panel bottom.
+        val scrollIndex = dropdownBody.indexOf(".verticalScroll(rememberScrollState())")
+        assertTrue("Control center domain body must be vertically scrollable", scrollIndex > 0)
+        val scrollWindow = dropdownBody.substring(maxOf(0, scrollIndex - 400), scrollIndex)
+        assertTrue("Scroll region must be bounded via weight(1f, fill = false)", scrollWindow.contains(".weight(1f, fill = false)"))
+        assertTrue("Scroll region must fill the card width", scrollWindow.contains(".fillMaxWidth()"))
+
+        // Every role domain renders inside that scroll region, including diagnostics.
+        assertTrue(dropdownBody.contains("ViewerDomainContent("))
+        assertTrue(dropdownBody.contains("HostDomainContent("))
+        assertTrue(dropdownBody.contains("AppDomainContent("))
+        assertTrue(dropdownBody.contains("DiagnosticsDomainContent("))
+        val diagnosticsIndex = dropdownBody.indexOf("SpatialRoleDomainV2.DIAGNOSTICS -> DiagnosticsDomainContent(")
+        assertTrue("Diagnostics domain must be wired inside the scroll region", diagnosticsIndex > scrollIndex)
+
+        // The APP domain must not trap 智能体 & A2A in a nested 320dp scroll pane.
+        val appBody = functionBody(rawHome, "fun AppDomainContent(")
+        assertTrue(appBody.contains("SpatialSectionHeader(title = if (isZh) \"智能体 & A2A\" else \"AGENT & A2A\")"))
+        assertTrue(appBody.contains("AgentAndA2aSettingsSection(strings = strings)"))
+        assertFalse(
+            "App domain must not wrap 智能体 & A2A in a nested heightIn(max = 320.dp) scroller",
+            appBody.contains("heightIn(max = 320.dp)"),
+        )
     }
 
     @Test

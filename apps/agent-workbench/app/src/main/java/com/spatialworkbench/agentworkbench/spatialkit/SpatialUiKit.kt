@@ -1278,13 +1278,18 @@ fun SpatialTabs(
                         vertical = SpatialDesignTokensV2.spacing.scaleDp.first().dp,
                     ),
                 )
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height(2.dp)
-                        .background(indicatorColor),
-                )
+                // Wrap the indicator in matchParentSize so it matches the tab's own measured
+                // width instead of a bare fillMaxWidth() expanding to the Row's remaining max
+                // width (which made the first tab swallow the whole row in wrap-content mode).
+                Box(modifier = Modifier.matchParentSize()) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(2.dp)
+                            .background(indicatorColor),
+                    )
+                }
             }
         }
     }

@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -1465,51 +1464,62 @@ private fun LowFrequencySettingsDropdown(
             }
         } else {
             val domain = tabs[activeTab.coerceIn(0, tabs.lastIndex)]
-            Text(
-                text = if (isZh) domain.scopeZh else domain.scopeEn,
-                color = colors.fg2.toComposeColor(),
-                style = SpatialTypography.badge,
-            )
-            when (domain.roleDomain) {
-                SpatialRoleDomainV2.VIEWER -> ViewerDomainContent(
-                    state = state,
-                    overrideState = overrideState,
-                    onOverrideState = { overrideState = it },
-                    isZh = isZh,
+            // The 16:9 panel is shorter than every role domain's content, so the domain body
+            // must be its own bounded scroll region (weight fill=false keeps short domains
+            // compact while tall ones scroll to the last section instead of clipping).
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(spacing.bentoGridGapMobileDp.dp),
+            ) {
+                Text(
+                    text = if (isZh) domain.scopeZh else domain.scopeEn,
+                    color = colors.fg2.toComposeColor(),
+                    style = SpatialTypography.badge,
                 )
+                when (domain.roleDomain) {
+                    SpatialRoleDomainV2.VIEWER -> ViewerDomainContent(
+                        state = state,
+                        overrideState = overrideState,
+                        onOverrideState = { overrideState = it },
+                        isZh = isZh,
+                    )
 
-                SpatialRoleDomainV2.HOST -> HostDomainContent(
-                    aetherHost = aetherHost,
-                    overrideState = overrideState,
-                    isZh = isZh,
-                )
+                    SpatialRoleDomainV2.HOST -> HostDomainContent(
+                        aetherHost = aetherHost,
+                        overrideState = overrideState,
+                        isZh = isZh,
+                    )
 
-                SpatialRoleDomainV2.APP -> AppDomainContent(
-                    state = state,
-                    strings = strings,
-                    context = context,
-                    isZh = isZh,
-                    isMrMode = isMrMode,
-                    onSelectScene = onSelectScene,
-                    onSelectTheme = onSelectTheme,
-                    onSelectTopology = onSelectTopology,
-                    onToggleTopDeck = onToggleTopDeck,
-                    onToggleLeftWing = onToggleLeftWing,
-                    onToggleRightWing = onToggleRightWing,
-                    onSetCurve = onSetCurve,
-                    onSetWingWidth = onSetWingWidth,
-                    onBindWingStream = onBindWingStream,
-                    onOpenFloatingWindow = onOpenFloatingWindow,
-                    onCycleLanguage = onCycleLanguage,
-                )
+                    SpatialRoleDomainV2.APP -> AppDomainContent(
+                        state = state,
+                        strings = strings,
+                        context = context,
+                        isZh = isZh,
+                        isMrMode = isMrMode,
+                        onSelectScene = onSelectScene,
+                        onSelectTheme = onSelectTheme,
+                        onSelectTopology = onSelectTopology,
+                        onToggleTopDeck = onToggleTopDeck,
+                        onToggleLeftWing = onToggleLeftWing,
+                        onToggleRightWing = onToggleRightWing,
+                        onSetCurve = onSetCurve,
+                        onSetWingWidth = onSetWingWidth,
+                        onBindWingStream = onBindWingStream,
+                        onOpenFloatingWindow = onOpenFloatingWindow,
+                        onCycleLanguage = onCycleLanguage,
+                    )
 
-                SpatialRoleDomainV2.DIAGNOSTICS -> DiagnosticsDomainContent(
-                    summary = summary,
-                    activePack = activePack,
-                    strings = strings,
-                    isZh = isZh,
-                    onOpenDebugPanel = onOpenDebugPanel,
-                )
+                    SpatialRoleDomainV2.DIAGNOSTICS -> DiagnosticsDomainContent(
+                        summary = summary,
+                        activePack = activePack,
+                        strings = strings,
+                        isZh = isZh,
+                        onOpenDebugPanel = onOpenDebugPanel,
+                    )
+                }
             }
         }
     }
@@ -1940,14 +1950,10 @@ private fun AppDomainContent(
         }
 
         SpatialSectionHeader(title = if (isZh) "智能体 & A2A" else "AGENT & A2A")
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 320.dp)
-                .verticalScroll(rememberScrollState()),
-        ) {
-            AgentAndA2aSettingsSection(strings = strings)
-        }
+        // No nested heightIn/verticalScroll here: the control-center domain body already
+        // scrolls, so the whole section (including the HITL boundary notice and approval
+        // host panel) flows in that single scroll region and stays reachable at the bottom.
+        AgentAndA2aSettingsSection(strings = strings)
     }
 }
 

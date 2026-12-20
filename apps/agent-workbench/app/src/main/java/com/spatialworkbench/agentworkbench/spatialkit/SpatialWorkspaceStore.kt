@@ -1,5 +1,15 @@
 package com.spatialworkbench.agentworkbench.spatialkit
 
+import com.spatialworkbench.agentworkbench.workspace.PendingDecision
+import com.spatialworkbench.agentworkbench.workspace.ReentryAvailability
+import com.spatialworkbench.agentworkbench.workspace.ReentryOutcome
+import com.spatialworkbench.agentworkbench.workspace.SpaceDecodeFailure
+import com.spatialworkbench.agentworkbench.workspace.SpaceLayoutBounds
+import com.spatialworkbench.agentworkbench.workspace.SpaceLeaveTrigger
+import com.spatialworkbench.agentworkbench.workspace.SpaceReentryResult
+import com.spatialworkbench.agentworkbench.workspace.SpaceSceneState
+import com.spatialworkbench.agentworkbench.workspace.SpaceSnapshot
+import com.spatialworkbench.agentworkbench.workspace.SpatialObjectId
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceReducer
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
@@ -40,6 +50,9 @@ object SpatialWorkspaceStore {
     private val mutableAetherHost = MutableStateFlow(AetherPairedHostSummary())
     val aetherHost: StateFlow<AetherPairedHostSummary> = mutableAetherHost.asStateFlow()
 
+    private val spaceLayoutCoordinator = SpaceLayoutLifecycleCoordinator()
+    val spaceReentry: StateFlow<SpaceReentryUiState> = spaceLayoutCoordinator.uiState
+
     fun dispatch(action: WorkspaceAction): WorkspaceState {
         var nextState = mutableState.value
         mutableState.update { current ->
@@ -67,9 +80,72 @@ object SpatialWorkspaceStore {
         mutableAetherHost.update(transform)
     }
 
+    fun pendingSpaceDecision(pendingApprovalId: String? = null): PendingDecision? =
+        spaceLayoutCoordinator.pendingDecisionFor(mutableState.value, pendingApprovalId)
+
+    fun resolveSpaceAvailability(
+        pendingDecision: PendingDecision?,
+        hostOnline: Boolean,
+    ): ReentryAvailability = spaceLayoutCoordinator.resolveAvailability(
+        state = mutableState.value,
+        pendingDecision = pendingDecision,
+        hostOnline = hostOnline,
+    )
+
+    fun spaceAvailableObjects(): Set<SpatialObjectId> =
+        spaceLayoutCoordinator.availableObjects(mutableState.value)
+
+    fun captureSpaceLeaveSnapshot(
+        trigger: SpaceLeaveTrigger,
+        nowMs: Long,
+        snapshotId: String,
+        pendingDecision: PendingDecision? = null,
+        bounds: SpaceLayoutBounds = SpaceLayoutBounds(),
+    ): SpaceSnapshot = spaceLayoutCoordinator.captureLeaveSnapshot(
+        state = mutableState.value,
+        snapshotId = snapshotId,
+        trigger = trigger,
+        nowMs = nowMs,
+        pendingDecision = pendingDecision,
+        bounds = bounds,
+    )
+
+    fun reenterSpace(
+        snapshot: SpaceSnapshot,
+        availability: ReentryAvailability,
+        nowMs: Long,
+    ): SpaceReentryResult = spaceLayoutCoordinator.reenter(
+        state = mutableState.value,
+        snapshot = snapshot,
+        availability = availability,
+        nowMs = nowMs,
+    )
+
+    fun spaceReentryActions(outcome: ReentryOutcome): List<WorkspaceAction> =
+        SpaceLayoutLifecycleCoordinator.actionsForReentry(mutableState.value, outcome)
+
+    fun markSpaceSnapshotDegraded(reason: SpaceDecodeFailure) {
+        spaceLayoutCoordinator.markSnapshotDegraded(reason)
+    }
+
+    fun switchSpaceScene(
+        targetSceneId: String,
+        bounds: SpaceLayoutBounds = SpaceLayoutBounds(),
+        pendingDecision: PendingDecision? = null,
+    ): SpaceSceneState = spaceLayoutCoordinator.switchScene(
+        state = mutableState.value,
+        targetSceneId = targetSceneId,
+        bounds = bounds,
+        pendingDecision = pendingDecision,
+    )
+
+    fun spaceSceneActions(sceneState: SpaceSceneState): List<WorkspaceAction> =
+        SpaceLayoutLifecycleCoordinator.actionsForScene(mutableState.value, sceneState)
+
     fun reset(initialState: WorkspaceState = WorkspaceState.initial()) {
         mutableState.value = initialState
         mutableLoading.value = null
         mutableAetherHost.value = AetherPairedHostSummary()
+        spaceLayoutCoordinator.reset()
     }
 }

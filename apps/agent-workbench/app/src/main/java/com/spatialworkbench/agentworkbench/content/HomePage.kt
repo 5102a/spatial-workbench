@@ -81,6 +81,7 @@ import com.spatialworkbench.agentworkbench.platform.AetherStreamBridge
 import com.spatialworkbench.agentworkbench.platform.AgentCoordinatorUiState
 import com.spatialworkbench.agentworkbench.platform.CompanionBridgeClient
 import com.spatialworkbench.agentworkbench.platform.SpatialAgentCoordinator
+import com.spatialworkbench.agentworkbench.platform.SpaceSnapshotLoadResult
 import com.spatialworkbench.agentworkbench.platform.SpatialUiBridge
 import com.spatialworkbench.agentworkbench.platform.VoiceAssistantUiState
 import com.spatialworkbench.agentworkbench.platform.WorkspacePrefsStore
@@ -131,6 +132,8 @@ import com.spatialworkbench.agentworkbench.spatialkit.openPicoSystemEnvironmentP
 import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
 import com.spatialworkbench.agentworkbench.workspace.AgentSession
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
+import com.spatialworkbench.agentworkbench.workspace.ReentryStatus
+import com.spatialworkbench.agentworkbench.workspace.SpaceLeaveTrigger
 import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerForm
@@ -372,9 +375,14 @@ fun HomePage() {
     val navigator = LocalSpatialNavigator.current
     val coroutineScope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
+    val approvalHost = rememberSpatialApprovalHost(language = strings.language)
+    val spaceReentry by SpatialWorkspaceStore.spaceReentry.collectAsState()
 
     var preferencesRestored by remember { mutableStateOf(false) }
     var showCustomDrawer by remember { mutableStateOf(false) }
+    val latestApprovalId by rememberUpdatedState(approvalHost.sheetState.active?.snapshot?.approvalId)
+    val latestHostOnline by rememberUpdatedState(state.companionState.connected || aetherHost.connected)
+    val latestPrefsRestored by rememberUpdatedState(preferencesRestored)
 
     LaunchedEffect(Unit) {
         AetherStreamBridge.client(context)
@@ -491,22 +499,83 @@ fun HomePage() {
         }
     }
 
+    fun applySpaceRestoreAction(action: WorkspaceAction) {
+        dispatchSpaceRestoreAction(
+            action = action,
+            dispatch = { SpatialWorkspaceStore.dispatch(it) },
+            openWindowContainer = { baseId, tag ->
+                navigator.openWindowContainer(baseId, tag, Bundle().apply { putInt("STREAM_INDEX", 1) })
+            },
+            closeWindowContainer = { baseId -> navigator.closeWindowContainer(baseId) },
+        )
+    }
+
+    fun saveSpaceLeaveSnapshot(trigger: SpaceLeaveTrigger) {
+        val nowMs = System.currentTimeMillis()
+        val snapshot = SpatialWorkspaceStore.captureSpaceLeaveSnapshot(
+            trigger = trigger,
+            nowMs = nowMs,
+            snapshotId = "leave-${trigger.name.lowercase()}-$nowMs",
+            pendingDecision = SpatialWorkspaceStore.pendingSpaceDecision(latestApprovalId),
+        )
+        WorkspacePrefsStore.saveSpaceSnapshot(context, snapshot)
+    }
+
+    fun performSpaceReentry() {
+        when (val loaded = WorkspacePrefsStore.loadSpaceSnapshot(context)) {
+            is SpaceSnapshotLoadResult.Absent -> Unit
+            is SpaceSnapshotLoadResult.Degraded ->
+                SpatialWorkspaceStore.markSpaceSnapshotDegraded(loaded.reason)
+
+            is SpaceSnapshotLoadResult.Loaded -> {
+                val pending = SpatialWorkspaceStore.pendingSpaceDecision(latestApprovalId)
+                val availability = SpatialWorkspaceStore.resolveSpaceAvailability(
+                    pendingDecision = pending,
+                    hostOnline = latestHostOnline,
+                )
+                val result = SpatialWorkspaceStore.reenterSpace(
+                    snapshot = loaded.snapshot,
+                    availability = availability,
+                    nowMs = System.currentTimeMillis(),
+                )
+                if (!result.outcome.alreadyApplied) {
+                    SpatialWorkspaceStore.spaceReentryActions(result.outcome).forEach { action ->
+                        applySpaceRestoreAction(action)
+                    }
+                }
+            }
+        }
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                SpatialAgentCoordinator.refreshVoicePermissions()
-                SpatialAgentCoordinator.setForegroundActive(true)
-            }
-            if (event == Lifecycle.Event.ON_PAUSE) {
-                SpatialAgentCoordinator.setForegroundActive(false)
-            }
-            if (event == Lifecycle.Event.ON_DESTROY) {
-                SpatialAgentCoordinator.setForegroundActive(false)
-                SpatialAgentCoordinator.abortCurrentRun()
-                SpatialWorkspaceStore.dispatch(WorkspaceAction.ExitStage)
-                kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate).launch {
-                    runCatching { navigator.closeStage() }
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    SpatialAgentCoordinator.refreshVoicePermissions()
+                    SpatialAgentCoordinator.setForegroundActive(true)
+                    if (latestPrefsRestored) performSpaceReentry()
                 }
+
+                Lifecycle.Event.ON_PAUSE -> {
+                    saveSpaceLeaveSnapshot(SpaceLeaveTrigger.FOCUS_LOST)
+                    SpatialAgentCoordinator.setForegroundActive(false)
+                }
+
+                Lifecycle.Event.ON_STOP -> {
+                    saveSpaceLeaveSnapshot(SpaceLeaveTrigger.BACKGROUND)
+                    SpatialAgentCoordinator.setForegroundActive(false)
+                }
+
+                Lifecycle.Event.ON_DESTROY -> {
+                    SpatialAgentCoordinator.setForegroundActive(false)
+                    SpatialAgentCoordinator.abortCurrentRun()
+                    SpatialWorkspaceStore.dispatch(WorkspaceAction.ExitStage)
+                    kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate).launch {
+                        runCatching { navigator.closeStage() }
+                    }
+                }
+
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -514,6 +583,26 @@ fun HomePage() {
             SpatialAgentCoordinator.setForegroundActive(false)
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
+    }
+
+    LaunchedEffect(preferencesRestored) {
+        if (!preferencesRestored) return@LaunchedEffect
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            performSpaceReentry()
+        }
+    }
+
+    LaunchedEffect(
+        state.companionState.connected,
+        aetherHost.connected,
+        spaceReentry.status,
+        preferencesRestored,
+    ) {
+        if (!preferencesRestored) return@LaunchedEffect
+        if (spaceReentry.status != ReentryStatus.OFFLINE_RETAINED) return@LaunchedEffect
+        if (!latestHostOnline) return@LaunchedEffect
+        if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@LaunchedEffect
+        performSpaceReentry()
     }
 
     val dispatch: (WorkspaceAction) -> Unit = { action ->
@@ -560,6 +649,14 @@ fun HomePage() {
             is WorkspaceAction.SwitchSceneOnly -> {
                 val previousMode = latestState.activeStageMode
                 val targetPack = latestState.environmentPacks.firstOrNull { it.id == action.packId }
+                val sceneState = if (targetPack != null) {
+                    SpatialWorkspaceStore.switchSpaceScene(
+                        targetSceneId = action.packId,
+                        pendingDecision = SpatialWorkspaceStore.pendingSpaceDecision(approvalHost.sheetState.active?.snapshot?.approvalId),
+                    )
+                } else {
+                    null
+                }
                 if (targetPack != null) {
                 val targetMode = if (targetPack.sourceType == EnvironmentPackSourceType.PASSTHROUGH) {
                     StageImmersionMode.MIXED
@@ -581,6 +678,11 @@ fun HomePage() {
                     },
                 )
                 SpatialWorkspaceStore.dispatch(action)
+                if (sceneState != null) {
+                    SpatialWorkspaceStore.spaceSceneActions(sceneState).forEach { sceneAction ->
+                        applySpaceRestoreAction(sceneAction)
+                    }
+                }
                 val style = if (targetMode == StageImmersionMode.MIXED) StageStyle.Mixed else StageStyle.Full
                 val stageId = if (targetMode == StageImmersionMode.MIXED) {
                     WorkspaceContainerId.MR_MIXED_STAGE
@@ -638,22 +740,9 @@ fun HomePage() {
                 coroutineScope.launch { navigator.closeStage() }
             }
 
-            is WorkspaceAction.OpenAuxWindow -> {
-                SpatialWorkspaceStore.dispatch(action)
-                val baseId = action.containerId.substringBefore(":")
-                val tag = action.containerId.substringAfter(":", missingDelimiterValue = baseId)
-                navigator.openWindowContainer(
-                    baseId,
-                    tag,
-                    Bundle().apply { putInt("STREAM_INDEX", 1) },
-                )
-            }
-
-            is WorkspaceAction.CloseAuxWindow -> {
-                SpatialWorkspaceStore.dispatch(action)
-                val baseId = action.containerId.substringBefore(":")
-                navigator.closeWindowContainer(baseId)
-            }
+            is WorkspaceAction.OpenAuxWindow,
+            is WorkspaceAction.CloseAuxWindow,
+            -> applySpaceRestoreAction(action)
 
             WorkspaceAction.ApproveActiveAgent -> {
                 val targetAgentId = state.activeAgent.id
@@ -771,7 +860,6 @@ fun HomePage() {
 
     val latestDispatch by rememberUpdatedState(dispatch)
     val latestOpenFloatingWindow by rememberUpdatedState(openFloatingWindow)
-    val approvalHost = rememberSpatialApprovalHost(language = strings.language)
 
     DisposableEffect(navigator) {
         val bridge = object : SpatialUiBridge {
@@ -894,6 +982,7 @@ fun HomePage() {
                         aetherHost = aetherHost,
                         loadingTask = loadingTask,
                         strings = strings,
+                        spaceReentry = spaceReentry,
                         onSelectScene = handleSceneAction,
                         onSelectTheme = { themeId -> dispatch(WorkspaceAction.SetUiThemeOverride(themeId)) },
                         onSelectTopology = { topo -> dispatch(WorkspaceAction.ApplyLayoutTopology(topo)) },
@@ -944,6 +1033,7 @@ fun HomePage() {
                         aetherHost = aetherHost,
                         loadingTask = loadingTask,
                         strings = strings,
+                        spaceReentry = spaceReentry,
                         onSelectScene = handleSceneAction,
                         onSelectTheme = { themeId -> dispatch(WorkspaceAction.SetUiThemeOverride(themeId)) },
                         onSelectTopology = { topo -> dispatch(WorkspaceAction.ApplyLayoutTopology(topo)) },
@@ -987,6 +1077,11 @@ fun HomePage() {
                 },
                 onToggleEyeCursor = { dispatch(WorkspaceAction.ToggleEyeGazeCursor) },
                 onRequestMicPermission = requestMicPermission,
+            )
+
+            SpaceReentryNoticeCard(
+                uiState = spaceReentry,
+                strings = strings,
             )
 
             if (showCustomDrawer) {

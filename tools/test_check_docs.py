@@ -5,7 +5,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from check_docs import check
+try:
+    from .check_docs import check
+except ImportError:
+    from check_docs import check
 
 
 class DocsTest(unittest.TestCase):

@@ -24,7 +24,7 @@ A reply confirming a fix and the status of the discussion are recorded separatel
 
 Use an inline review thread to track an issue that must block merging. A general PR comment has no resolution state. A bot summary does not require a reply when there is nothing to fix.
 
-- **CI Complete** verifies each business job for the current run and attempt. For a transient error, rerun the entire business workflow. Update the branch and test again when the base changes.
+- **CI Complete** verifies each business job for the current run and attempt, and waits for and verifies the latest Android CI run for the exact same pull request head, requiring both `Contract matrix` and `Android unit tests, lint and debug APK` to succeed. If either Android job fails, `CI Complete` fails. For a transient error, rerun the entire business workflow. Update the branch and test again when the base changes.
 
 #### Optional automated review
 
@@ -65,7 +65,7 @@ In the review environment, Correctness and edge cases uses `PR_REVIEW_MODEL` and
 
 需要阻断合入的问题，请开行内评审讨论。普通 PR 留言没有解决状态。机器人汇总若无待修复项，无需专门回复。
 
-- **CI Complete** 核对当前这次运行的各项业务检查。遇到临时故障时，重跑对应业务工作流的全部作业。基线变更后先更新分支再验证。
+- **CI Complete** 核对当前这次运行的各项业务检查，并等待、校验同一 PR head 的最新 Android CI，要求 `Contract matrix` 与 `Android unit tests, lint and debug APK` 两个作业均成功；任一失败则 `CI Complete` 失败。遇到临时故障时，重跑对应业务工作流的全部作业。基线变更后先更新分支再验证。
 
 #### 可选的自动评审
 

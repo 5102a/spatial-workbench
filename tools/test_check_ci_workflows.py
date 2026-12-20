@@ -1,0 +1,392 @@
+"""Static and mock tests for the workflow-embedded CI Complete gate."""
+
+import ast
+import json
+import re
+import textwrap
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+try:
+    from .check_contract_matrix import parse_yaml
+except ImportError:
+    from check_contract_matrix import parse_yaml
+
+REPO = Path(__file__).resolve().parents[1]
+DOCS_WORKFLOW = REPO / ".github/workflows/docs.yml"
+ANDROID_WORKFLOW = REPO / ".github/workflows/android.yml"
+
+
+def embedded_scripts(text):
+    return [
+        textwrap.dedent(match)
+        for match in re.findall(
+            r"python3 -I -B - <<'PY'\n(.*?)\n\s*PY(?:\n|$)",
+            text,
+            re.S,
+        )
+    ]
+
+
+def load_gate_namespace():
+    scripts = embedded_scripts(DOCS_WORKFLOW.read_text(encoding="utf-8"))
+    assert len(scripts) == 2, f"expected two embedded scripts, got {len(scripts)}"
+    gate = scripts[1]
+    tree = ast.parse(gate)
+    selected = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.Import, ast.ImportFrom, ast.Assign))
+        or (
+            isinstance(node, ast.FunctionDef)
+            and node.name
+            in {
+                "metadata",
+                "normalize_workflow_path",
+                "valid_summary",
+                "complete",
+            }
+        )
+    ]
+    module = ast.Module(body=selected, type_ignores=[])
+    ast.fix_missing_locations(module)
+    namespace = {}
+    with patch.dict(
+        "os.environ",
+        {
+            "RESULTS": '["success", "success"]',
+            "GITHUB_RUN_ID": "900",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_REPOSITORY": "5102a/spatial-workbench",
+            "GITHUB_TOKEN": "test-token",
+            "PR_HEAD": "1" * 40,
+        },
+        clear=False,
+    ):
+        exec(compile(module, "docs-gate.py", "exec"), namespace)
+    return namespace
+
+
+class FakeResponse:
+    def __init__(self, status=200, payload=None, raw=None):
+        self.status = status
+        self._raw = (
+            json.dumps(payload).encode("utf-8")
+            if raw is None and payload is not None
+            else (raw if raw is not None else b"")
+        )
+
+    def read(self):
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class WorkflowStaticTest(unittest.TestCase):
+    def test_workflows_parse_and_actions_are_sha_pinned(self):
+        sha_pin = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+        for path in (DOCS_WORKFLOW, ANDROID_WORKFLOW):
+            with self.subTest(path=path.name):
+                document = parse_yaml(path.read_text(encoding="utf-8"))
+                self.assertIsInstance(document, dict)
+                for job in document["jobs"].values():
+                    for step in job.get("steps", []):
+                        uses = step.get("uses")
+                        if uses is not None:
+                            self.assertRegex(uses, sha_pin)
+                        self.assertNotIn("continue-on-error", step)
+
+    def test_docs_workflow_targets_main_and_runs_gate_tests(self):
+        document = parse_yaml(DOCS_WORKFLOW.read_text(encoding="utf-8"))
+        triggers = document["on"]
+        self.assertEqual(triggers["pull_request"]["branches"], ["main"])
+        for path in (DOCS_WORKFLOW, ANDROID_WORKFLOW):
+            with self.subTest(path=path.name):
+                runs = [
+                    step.get("run", "")
+                    for job in parse_yaml(path.read_text(encoding="utf-8"))["jobs"].values()
+                    for step in job.get("steps", [])
+                ]
+                self.assertTrue(
+                    any("tools/test_check_ci_workflows.py" in run for run in runs),
+                    f"{path.name} must run tools/test_check_ci_workflows.py",
+                )
+
+    def test_jobs_do_not_use_unpinned_reusable_workflows_or_continue_on_error(self):
+        sha_pin = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+        for path in (DOCS_WORKFLOW, ANDROID_WORKFLOW):
+            with self.subTest(path=path.name):
+                for name, job in parse_yaml(path.read_text(encoding="utf-8"))["jobs"].items():
+                    uses = job.get("uses")
+                    if uses is not None:
+                        self.assertRegex(uses, sha_pin, name)
+                    self.assertNotIn("continue-on-error", job, name)
+
+    def test_embedded_python_scripts_compile(self):
+        scripts = embedded_scripts(DOCS_WORKFLOW.read_text(encoding="utf-8"))
+        self.assertEqual(len(scripts), 2)
+        for index, script in enumerate(scripts):
+            with self.subTest(script=index):
+                compile(script, f"docs-embedded-{index}.py", "exec")
+
+    def test_ci_complete_keeps_main_gates_without_android_binding(self):
+        document = parse_yaml(DOCS_WORKFLOW.read_text(encoding="utf-8"))
+        job = document["jobs"]["ci-complete"]
+        self.assertEqual(job["name"], "CI Complete")
+        self.assertEqual(job["needs"], ["docs", "conventions"])
+        self.assertEqual(job["timeout-minutes"], 2)
+        step = next(
+            row
+            for row in job["steps"]
+            if row.get("name") == "Verify every job in this run attempt"
+        )
+        self.assertEqual(
+            step["env"]["PR_HEAD"], "${{ github.event.pull_request.head.sha }}"
+        )
+        self.assertNotIn("PR_MERGE_SHA", step["env"])
+        script = embedded_scripts(DOCS_WORKFLOW.read_text(encoding="utf-8"))[1]
+        self.assertNotIn("Android", script)
+        for symbol in ("valid_android", "pull_request_matches", "is_sha40"):
+            self.assertNotIn(symbol, script)
+        self.assertIn('job["head_sha"] != os.environ["PR_HEAD"]', script)
+        self.assertIn("HTTPSConnection", script)
+        self.assertNotIn("subprocess", script)
+
+
+class CompleteTest(unittest.TestCase):
+    def setUp(self):
+        self.namespace = load_gate_namespace()
+        self.env = patch.dict(
+            "os.environ",
+            {
+                "GITHUB_RUN_ID": "900",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_REPOSITORY": "5102a/spatial-workbench",
+                "GITHUB_TOKEN": "test-token",
+                "PR_HEAD": "1" * 40,
+            },
+            clear=False,
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_complete_accepts_pr_head_and_rejects_other_heads(self):
+        def jobs_page(head):
+            jobs = [
+                {
+                    "id": 1,
+                    "name": "docs",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "run_id": 900,
+                    "run_attempt": 1,
+                    "head_sha": head,
+                },
+                {
+                    "id": 2,
+                    "name": "conventions",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "run_id": 900,
+                    "run_attempt": 1,
+                    "head_sha": head,
+                },
+                {
+                    "id": 3,
+                    "name": "CI Complete",
+                    "status": "in_progress",
+                    "conclusion": None,
+                    "run_id": 900,
+                    "run_attempt": 1,
+                    "head_sha": head,
+                },
+            ]
+            return {"total_count": 3, "jobs": jobs}
+
+        class Response:
+            def __init__(self, payload):
+                self.payload = payload
+                self.status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps(self.payload).encode("utf-8")
+
+        def connection_for(head):
+            class Connection:
+                def __init__(self, host, timeout=None):
+                    pass
+
+                def close(self):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def request(self, *args, **kwargs):
+                    pass
+
+                def getresponse(self):
+                    return Response(jobs_page(head))
+
+            return Connection
+
+        self.namespace["HTTPSConnection"] = connection_for("1" * 40)
+        self.assertTrue(self.namespace["complete"]())
+
+        self.namespace["HTTPSConnection"] = connection_for("3" * 40)
+        with self.assertRaises(SystemExit) as context:
+            self.namespace["complete"]()
+        self.assertIn("Job identity does not match", str(context.exception))
+
+
+class MetadataTest(unittest.TestCase):
+    def setUp(self):
+        self.namespace = load_gate_namespace()
+        self.env = patch.dict(
+            "os.environ",
+            {
+                "GITHUB_TOKEN": "test-token",
+                "GITHUB_REPOSITORY": "5102a/spatial-workbench",
+            },
+            clear=False,
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_normalize_workflow_path_accepts_github_suffixes(self):
+        normalize = self.namespace["normalize_workflow_path"]
+        self.assertEqual(
+            normalize(".github/workflows/pr-agent-review.yml"),
+            ".github/workflows/pr-agent-review.yml",
+        )
+        self.assertEqual(
+            normalize(
+                "5102a/spatial-workbench/.github/workflows/android.yml@main"
+            ),
+            ".github/workflows/android.yml",
+        )
+        self.assertIsNone(normalize(".github/workflows/nested/other.yml"))
+        self.assertIsNone(normalize("README.md"))
+
+    def test_metadata_uses_https_and_parses_json(self):
+        seen = {}
+
+        class Connection:
+            def __init__(self, host, timeout=None):
+                seen["host"] = host
+                seen["timeout"] = timeout
+
+            def close(self):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def request(self, method, path, headers=None):
+                seen["method"] = method
+                seen["path"] = path
+                seen["headers"] = headers
+
+            def getresponse(self):
+                return FakeResponse(status=200, payload={"ok": True})
+
+        self.namespace["HTTPSConnection"] = Connection
+        result = self.namespace["metadata"]("commits/abc/check-runs")
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(seen["host"], "api.github.com")
+        self.assertEqual(seen["method"], "GET")
+        self.assertEqual(seen["path"], "/repos/5102a/spatial-workbench/commits/abc/check-runs")
+        self.assertEqual(seen["headers"]["Authorization"], "Bearer test-token")
+
+    def test_metadata_non_200_fails(self):
+        class Connection:
+            def __init__(self, host, timeout=None):
+                pass
+
+            def close(self):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def request(self, *args, **kwargs):
+                pass
+
+            def getresponse(self):
+                return FakeResponse(status=403)
+
+        self.namespace["HTTPSConnection"] = Connection
+        with self.assertRaises(SystemExit) as context:
+            self.namespace["metadata"]("commits/abc/check-runs")
+        self.assertIn("HTTP 403", str(context.exception))
+
+    def test_metadata_timeout_fails(self):
+        class Connection:
+            def __init__(self, host, timeout=None):
+                pass
+
+            def close(self):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def request(self, *args, **kwargs):
+                raise TimeoutError("timed out")
+
+        self.namespace["HTTPSConnection"] = Connection
+        with self.assertRaises(SystemExit) as context:
+            self.namespace["metadata"]("commits/abc/check-runs")
+        self.assertIn("failed or timed out", str(context.exception))
+
+    def test_metadata_bad_json_fails(self):
+        class Connection:
+            def __init__(self, host, timeout=None):
+                pass
+
+            def close(self):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def request(self, *args, **kwargs):
+                pass
+
+            def getresponse(self):
+                return FakeResponse(status=200, raw=b"{not-json")
+
+        self.namespace["HTTPSConnection"] = Connection
+        with self.assertRaises(SystemExit) as context:
+            self.namespace["metadata"]("commits/abc/check-runs")
+        self.assertIn("Cannot parse review metadata", str(context.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

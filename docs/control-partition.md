@@ -53,5 +53,5 @@
 
 - **执行安全**：避免在同一 Agent 会话中同时暴露不可信外部文本、敏感凭据与外部写副作用；严禁向仓库提交私钥、令牌、个人路径或未脱敏的设备日志。
 - **依赖与素材合规**：新增外部库或第三方 VR/MR 素材前须核验官方来源与许可证兼容性（仓库采用 [MIT 许可证](../LICENSE)），不得混入无授权或与公开仓库冲突的资产。
-- 自动代码评审暂停期间，所有改动都通过 PR 合入 `main`，禁止直推。必须核对最新提交的 `docs`、`conventions` 和 `CI Complete` 全部通过，并在 GitHub 解决所有讨论。
+- 自动代码评审暂停期间，所有改动都通过 PR 合入 `main`，禁止直推。必须核对最新提交的 `docs`、`conventions`、Android CI 的 `Contract matrix` 与 `Android unit tests, lint and debug APK` 以及 `CI Complete` 全部通过，并在 GitHub 解决所有讨论。`CI Complete` 同时校验 `docs`、`conventions` 及同一 PR head 的最新 Android CI 两个作业，任一失败即失败。H1 `mavenLocal()` 依赖与 M1 冻结常量未解除时保持真实失败，不得注入假常量、跳过检查或伪造成功。
 - 重新启用自动评审后，按[评审说明](pr-review.md)和实际生效的分支保护规则核对 `Agent Review Complete`。

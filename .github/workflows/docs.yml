@@ -2,6 +2,7 @@ name: Documentation
 
 on:
   pull_request:
+    branches: [main]
     types: [opened, synchronize, reopened, edited, ready_for_review]
 
 permissions:
@@ -19,6 +20,8 @@ jobs:
         run: python3 tools/check_docs.py
       - name: Test valid and invalid documentation
         run: python3 -B tools/test_check_docs.py
+      - name: Test the CI workflow gate offline
+        run: python3 -B tools/test_check_ci_workflows.py
 
       - name: Test PR reviewer offline
         run: |
@@ -95,14 +98,43 @@ jobs:
           summary = "Agent Review Complete"
 
           def metadata(route):
-              import subprocess
               try:
-                  reply = subprocess.run(["gh", "api", f"repos/{repo}/{route}"], capture_output=True, timeout=10)
-              except subprocess.TimeoutExpired:
-                  raise SystemExit("Review metadata timed out.") from None
-              if reply.returncode:
-                  raise SystemExit("Cannot verify review metadata.")
-              return json.loads(reply.stdout)
+                  with closing(HTTPSConnection("api.github.com", timeout=10)) as api:
+                      api.request(
+                          "GET",
+                          f"/repos/{repo}/{route}",
+                          headers={
+                              "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
+                              "Accept": "application/vnd.github+json",
+                              "User-Agent": "ci-complete",
+                          },
+                      )
+                      with api.getresponse() as response:
+                          if response.status != 200:
+                              raise SystemExit(
+                                  f"Cannot verify review metadata (HTTP {response.status})."
+                              )
+                          payload = response.read()
+              except (OSError, HTTPException):
+                  raise SystemExit("Review metadata request failed or timed out.") from None
+              try:
+                  return json.loads(payload)
+              except (TypeError, ValueError):
+                  raise SystemExit("Cannot parse review metadata.") from None
+
+          def normalize_workflow_path(value):
+              if not isinstance(value, str):
+                  return None
+              raw = value.split("@", 1)[0].strip()
+              marker = ".github/workflows/"
+              index = raw.find(marker)
+              if index < 0:
+                  return None
+              normalized = raw[index:]
+              name = normalized[len(marker):]
+              if not name or "/" in name or "\\" in name:
+                  return None
+              return normalized
 
           def valid_summary(job):
               # GitHub may attach a standalone check to this run. It cannot stand in for a CI job.
@@ -155,10 +187,11 @@ jobs:
               if cloud:
                   return (origin["event"] == "pull_request_target" and origin["head_sha"] == head
                           and origin["head_branch"] == pr["head"]["ref"]
-                          and origin["path"] == ".github/workflows/pr-agent-review.yml"
+                          and normalize_workflow_path(origin["path"]) == ".github/workflows/pr-agent-review.yml"
                           and origin["display_title"] == f"pr-review-v1-{number}-{head}")
               return (origin["event"] == "workflow_dispatch" and origin["head_sha"] == base and revision == 1
-                      and origin["head_branch"] == "main" and origin["path"] == ".github/workflows/independent-review.yml"
+                      and origin["head_branch"] == "main"
+                      and normalize_workflow_path(origin["path"]) == ".github/workflows/independent-review.yml"
                       and origin["display_title"] == f"local-review-v1-{number}-{head}-{base}")
 
           def complete():

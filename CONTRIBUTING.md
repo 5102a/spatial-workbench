@@ -44,18 +44,23 @@ python tools/check_docs.py
 python -B tools/test_check_docs.py
 python -I tools/check_conventions.py
 python -B tools/test_check_conventions.py
+python -I -B tools/check_contract_matrix.py --json
+python -B tools/test_check_contract_matrix.py
+python -B tools/test_check_ci_workflows.py
 ```
 
 [规范检查器](tools/check_conventions.py)检查当前工作分支短名和 `origin/main..HEAD` 中的每个非合并提交，包括机器人提交。只有多父提交免检标题。缺失基线或历史不完整时检查失败。修正未推送的错误标题后再检查，不要改写已共享的历史。
 
 文件检查以共同祖先到已提交的分支头为准。它检查 README 成对变更、Python 缓存文件、Python 语法、模块和函数名及模块顶层直接赋值的常量名。改动 `tools/check_*.py` 时同一 PR 也要更新对应的 `test_check_*.py`。检查通过返回 0，发现问题返回 1。
 
-[只读 CI](.github/workflows/docs.yml) 在 PR 上运行两项检查，并由 `CI Complete` 核对其作业和结果。
+[只读 CI](.github/workflows/docs.yml) 在 PR 上运行文档与规范检查，[Android CI](.github/workflows/android.yml) 运行契约矩阵与 Android 构建；`CI Complete` 核对当前运行的作业，并等待、校验同一 PR head 的最新 Android CI。
 
-- `docs` 运行文档检查及其测试。
+- `docs` 运行文档检查、文档测试与 CI 工作流门禁测试；`Contract matrix` 另运行契约矩阵测试与同一份门禁测试。
 - `conventions` 从目标分支的基线提交读取检查器，按 GitHub 事件中的短名、基线和头提交检查本次 PR，再运行候选版本的规范测试。修改检查器时，新的判据要在合入后才用于后续 PR。
+- `Contract matrix` 运行离线契约矩阵检查；`Android unit tests, lint and debug APK` 使用 Temurin JDK 21 与 Android SDK 35 运行 Gradle 单测、Lint 与调试 APK 构建，并校验产物。任一作业失败时，`CI Complete` 必须失败。
+- `com.aetherdesk:aether-client-sdk:0.8.4` 仅从 `mavenLocal()` 解析、三项冻结常量尚未交付时，H1/M1 保持真实失败；不得注入假常量、跳过检查或伪造成功，需由 AD 与首席协调最小方案后再解除。
 
-外部贡献需维护者独立审阅。主线要求 `docs`、`conventions` 和 `CI Complete` 全部通过，管理员也要通过。审查者判断改动范围、摘要是否清楚、两版内容是否一致，以及测试和恢复证据是否充分。
+外部贡献需维护者独立审阅。主线要求 `docs`、`conventions`、Android CI 的 `Contract matrix` 与 `Android unit tests, lint and debug APK` 以及 `CI Complete` 全部通过，管理员也要通过。审查者判断改动范围、摘要是否清楚、两版内容是否一致，以及测试和恢复证据是否充分。
 
 ## 如何回应行内评审
 

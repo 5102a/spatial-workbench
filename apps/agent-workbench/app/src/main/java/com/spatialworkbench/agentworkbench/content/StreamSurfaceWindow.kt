@@ -42,7 +42,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -87,21 +86,37 @@ import com.spatialworkbench.agentworkbench.input.NormalizedPoint
 import com.spatialworkbench.agentworkbench.input.PointerAction
 import com.spatialworkbench.agentworkbench.input.PointerButton
 import com.spatialworkbench.agentworkbench.input.RemoteInputEvent
+import com.spatialworkbench.agentworkbench.platform.AetherSpatialVideoSlotCapabilities
 import com.spatialworkbench.agentworkbench.platform.AetherStreamBridge
 import com.spatialworkbench.agentworkbench.platform.CompanionBridgeClient
 import com.spatialworkbench.agentworkbench.platform.SpatialEyeGazeMonitor
 import com.spatialworkbench.agentworkbench.platform.WorkspacePrefsStore
 import com.spatialworkbench.agentworkbench.spatialkit.GlassButtonVariant
 import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialThemeTokens
+import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialV2Tokens
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialAlwaysDarkTokensV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialColorTokenV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignSystemRegistry
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignThemeV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignTokensV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialErrorActionKind
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialErrorBanner
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialErrorBannerAction
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialErrorBannerModel
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialErrorBannerSeverity
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialEyeGazeCursorGrid
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassCard
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGhostIconButton
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialIcon
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialIconSize
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialPanelScaffold
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSegmentedControl
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSpinner
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialStatusDot
-import com.spatialworkbench.agentworkbench.spatialkit.SpatialStatusTag
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialTelemetryHudOverlay
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialTelemetryHudSpec
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialTelemetrySnapshot
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeProvider
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialTypography
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
@@ -118,6 +133,219 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+/** Semantic color role of a stream status badge, always resolved against the Always-Dark palette. */
+internal enum class StreamSurfaceBadgeColorRole {
+    SUCCESS,
+    WARN,
+    DANGER,
+    ACCENT_CYAN,
+    MUTED,
+}
+
+/**
+ * WP-04 stream status badge kinds.
+ *
+ * Each kind pins a Phosphor icon name and a semantic color role; [StreamSurfaceBadgeModel] adds the
+ * text label, so a badge state is always carried by icon + text + color (triple coding) and never
+ * by color alone.
+ */
+internal enum class StreamSurfaceBadgeKind(
+    val iconName: String,
+    val colorRole: StreamSurfaceBadgeColorRole,
+) {
+    CONNECTED("check-circle", StreamSurfaceBadgeColorRole.SUCCESS),
+    CONNECTING("arrows-clockwise", StreamSurfaceBadgeColorRole.WARN),
+    RECONNECTING("arrows-clockwise", StreamSurfaceBadgeColorRole.WARN),
+    ERROR("warning-circle", StreamSurfaceBadgeColorRole.DANGER),
+    READY("info", StreamSurfaceBadgeColorRole.ACCENT_CYAN),
+    LIVE_ERROR("warning-circle", StreamSurfaceBadgeColorRole.DANGER),
+    HOST_NOTICE("info", StreamSurfaceBadgeColorRole.WARN),
+    READ_ONLY("lock-simple", StreamSurfaceBadgeColorRole.MUTED),
+    PRIVACY_SCREEN("eye-slash", StreamSurfaceBadgeColorRole.WARN),
+}
+
+/**
+ * One triple-coded stream badge. [apiOnlyNote] is required for badges that only mirror an
+ * AetherDesk SDK state whose capability has no UI wiring (see [AetherSpatialVideoSlotCapabilities]).
+ */
+internal data class StreamSurfaceBadgeModel(
+    val kind: StreamSurfaceBadgeKind,
+    val text: String,
+    val apiOnlyNote: String? = null,
+) {
+    init {
+        require(text.isNotBlank()) { "Badge text must not be blank" }
+    }
+
+    val iconName: String get() = kind.iconName
+    val colorRole: StreamSurfaceBadgeColorRole get() = kind.colorRole
+}
+
+/**
+ * Always-Dark resolution for the remote canvas and its overlays.
+ *
+ * WP-00 decision 3: the remote canvas, its HUD and its badges never follow the light theme, so
+ * they read [SpatialAlwaysDarkTokensV2] and the Spatial Dark v2 palette instead of
+ * [LocalSpatialV2Tokens].
+ */
+internal object StreamSurfaceAlwaysDark {
+    val colors = SpatialDesignTokensV2.dark.colors
+
+    val canvasBackground: SpatialColorTokenV2 = SpatialAlwaysDarkTokensV2.REMOTE_CANVAS_BG
+    val overlayBackground: SpatialColorTokenV2 = SpatialAlwaysDarkTokensV2.TELEMETRY_BG
+
+    fun badgeToken(role: StreamSurfaceBadgeColorRole): SpatialColorTokenV2 = when (role) {
+        StreamSurfaceBadgeColorRole.SUCCESS -> colors.success
+        StreamSurfaceBadgeColorRole.WARN -> colors.warn
+        StreamSurfaceBadgeColorRole.DANGER -> colors.danger
+        StreamSurfaceBadgeColorRole.ACCENT_CYAN -> colors.accentCyan
+        StreamSurfaceBadgeColorRole.MUTED -> colors.muted
+    }
+}
+
+/** Badges that mirror SDK state for capabilities without UI wiring. */
+internal object StreamSurfaceBadges {
+    fun readOnly(isZh: Boolean): StreamSurfaceBadgeModel = StreamSurfaceBadgeModel(
+        kind = StreamSurfaceBadgeKind.READ_ONLY,
+        text = if (isZh) "只读画面" else "Read-only view",
+        apiOnlyNote = if (isZh) {
+            AetherSpatialVideoSlotCapabilities.API_ONLY_UI_LABEL_ZH
+        } else {
+            AetherSpatialVideoSlotCapabilities.API_ONLY_UI_LABEL_EN
+        },
+    )
+
+    fun privacyScreen(isZh: Boolean): StreamSurfaceBadgeModel = StreamSurfaceBadgeModel(
+        kind = StreamSurfaceBadgeKind.PRIVACY_SCREEN,
+        text = if (isZh) "隐私屏已开" else "Privacy screen on",
+        apiOnlyNote = if (isZh) {
+            AetherSpatialVideoSlotCapabilities.API_ONLY_UI_LABEL_ZH
+        } else {
+            AetherSpatialVideoSlotCapabilities.API_ONLY_UI_LABEL_EN
+        },
+    )
+
+    fun connection(
+        kind: StreamSurfaceBadgeKind,
+        text: String,
+    ): StreamSurfaceBadgeModel = StreamSurfaceBadgeModel(kind = kind, text = text)
+}
+
+/**
+ * WP-04 error/status banner models for the stream surface.
+ *
+ * The banner owns the recovery affordances; the existing recovery logic ([connectAether],
+ * `disconnect()`) is preserved and only re-routed through the banner actions.
+ */
+internal object StreamSurfaceErrorModels {
+    fun connectNotice(
+        message: String,
+        isZh: Boolean,
+        isError: Boolean,
+    ): SpatialErrorBannerModel = SpatialErrorBannerModel(
+        severity = if (isError) SpatialErrorBannerSeverity.ERROR else SpatialErrorBannerSeverity.WARNING,
+        title = when {
+            isError && isZh -> "连接失败"
+            isError -> "Connection failed"
+            isZh -> "主机通知"
+            else -> "Host notice"
+        },
+        message = message,
+        actions = listOf(
+            SpatialErrorBannerAction(
+                kind = SpatialErrorActionKind.RETRY,
+                label = if (isZh) "重试" else "Retry",
+            ),
+            SpatialErrorBannerAction(
+                kind = SpatialErrorActionKind.CANCEL,
+                label = if (isZh) "取消" else "Cancel",
+            ),
+        ),
+    )
+
+    fun detailError(message: String, isZh: Boolean): SpatialErrorBannerModel = SpatialErrorBannerModel(
+        severity = SpatialErrorBannerSeverity.ERROR,
+        title = if (isZh) "串流中断" else "Stream interrupted",
+        message = message,
+        actions = listOf(
+            SpatialErrorBannerAction(
+                kind = SpatialErrorActionKind.RETRY,
+                label = if (isZh) "立即重连" else "Retry now",
+            ),
+            SpatialErrorBannerAction(
+                kind = SpatialErrorActionKind.CANCEL,
+                label = if (isZh) "取消重连" else "Cancel retry",
+            ),
+        ),
+    )
+}
+
+/**
+ * Builds the frozen nine-row WP-02B telemetry snapshot from the AetherDesk SDK stream state.
+ *
+ * Fields the SDK 0.8.4 does not report (decode latency) keep the neutral `--` placeholder: no
+ * telemetry value is invented.
+ */
+internal fun streamTelemetrySnapshot(state: AetherStreamState): SpatialTelemetrySnapshot {
+    val telemetry = state.telemetry
+    return SpatialTelemetrySnapshot(
+        path = telemetry?.pathMode?.takeIf { it.isNotBlank() } ?: "--",
+        delivery = telemetry?.deliveryMode?.takeIf { it.isNotBlank() } ?: "--",
+        codec = state.codec.uppercase(Locale.US),
+        rtt = telemetry?.let { String.format(Locale.US, "%.0f ms", it.rttMs) } ?: "--",
+        fps = telemetry?.let { String.format(Locale.US, "%.0f", it.fps) } ?: "--",
+        bitrate = telemetry?.let { String.format(Locale.US, "%.0f kbps", it.bitrateKbps) } ?: "--",
+        decode = "--",
+        loss = telemetry?.let { String.format(Locale.US, "%.1f%%", it.packetLossPct) } ?: "--",
+        fec = telemetry?.let { it.fecRecoveries.toString() } ?: "--",
+    )
+}
+
+/**
+ * Triple-coded Always-Dark status badge for the remote canvas.
+ *
+ * The badge attaches no input modifiers, so it never intercepts pointer, scroll or key events
+ * destined for the remote desktop.
+ */
+@Composable
+internal fun StreamSurfaceStatusBadge(model: StreamSurfaceBadgeModel) {
+    val accent = StreamSurfaceAlwaysDark.badgeToken(model.colorRole)
+    val shape = RoundedCornerShape(SpatialDesignTokensV2.radii.cardPillDp.dp)
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .background(StreamSurfaceAlwaysDark.overlayBackground.toComposeColor())
+            .border(1.dp, accent.toComposeColor(alphaScale = 0.72f), shape)
+            .padding(
+                horizontal = SpatialDesignTokensV2.spacing.cardPadSmDp.dp,
+                vertical = SpatialDesignTokensV2.spacing.inlineIconTextDp.dp,
+            ),
+        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SpatialIcon(
+            name = model.iconName,
+            size = SpatialIconSize.SM,
+            tint = accent.toComposeColor(),
+        )
+        Text(
+            text = model.text,
+            color = StreamSurfaceAlwaysDark.colors.fg.toComposeColor(),
+            style = SpatialTypography.badge,
+            maxLines = 2,
+        )
+        val apiOnlyNote = model.apiOnlyNote
+        if (apiOnlyNote != null) {
+            Text(
+                text = apiOnlyNote,
+                color = StreamSurfaceAlwaysDark.colors.muted.toComposeColor(),
+                style = SpatialTypography.meta,
+                maxLines = 1,
+            )
+        }
+    }
+}
 
 /**
  * Independent, movable and resizable flagship frosted-glass remote desktop stream window.
@@ -350,6 +578,8 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
         eyeGazeCursorEnabled = state.eyeGazeCursorEnabled,
     ) {
         val tokens = LocalSpatialThemeTokens.current
+        val v2Colors = LocalSpatialV2Tokens.current.colors
+        val v2Theme = SpatialDesignSystemRegistry.resolveV2Theme(state.effectiveUiTheme)
         SpatialPanelScaffold(paddingDp = 18.dp) {
             // 1. Sleek Top Header Bar
             Row(
@@ -362,11 +592,11 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     val connColor = when {
-                        transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.isConnected -> Color(0xFF23D19E)
-                        transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.connectionState == AetherConnectionState.CONNECTING -> Color(0xFFF5A629)
-                        transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.connectionState == AetherConnectionState.ERROR -> Color(0xFFEB4752)
-                        transportMode == StreamTransportMode.COMPANION_HTTP && companion.connected -> Color(0xFF23D19E)
-                        else -> Color(0xFF7FA6D6)
+                        transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.isConnected -> v2Colors.success.toComposeColor()
+                        transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.connectionState == AetherConnectionState.CONNECTING -> v2Colors.warn.toComposeColor()
+                        transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.connectionState == AetherConnectionState.ERROR -> v2Colors.danger.toComposeColor()
+                        transportMode == StreamTransportMode.COMPANION_HTTP && companion.connected -> v2Colors.success.toComposeColor()
+                        else -> v2Colors.accentCyan.toComposeColor()
                     }
                     SpatialStatusDot(color = connColor, sizeDp = 9.dp)
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -591,10 +821,24 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
 
                     val err = aetherErrorNote ?: aetherState.lastError ?: aetherState.hostNotice
                     if (!err.isNullOrBlank()) {
-                        Text(
-                            text = err,
-                            color = Color(0xFFFCA5A5),
-                            style = PicoTheme.typography.labelSmall,
+                        SpatialErrorBanner(
+                            model = StreamSurfaceErrorModels.connectNotice(
+                                message = err,
+                                isZh = isZh,
+                                isError = aetherErrorNote != null || aetherState.lastError != null,
+                            ),
+                            theme = v2Theme,
+                            onAction = { kind ->
+                                when (kind) {
+                                    SpatialErrorActionKind.RETRY -> connectAether()
+                                    SpatialErrorActionKind.CANCEL -> {
+                                        aetherErrorNote = null
+                                        releaseRemoteInputState()
+                                        aetherSlot?.disconnect()
+                                    }
+                                    SpatialErrorActionKind.ROLLBACK -> Unit
+                                }
+                            },
                         )
                     }
                 }
@@ -615,13 +859,13 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                     .fillMaxWidth()
                     .weight(1f)
                     .clip(surfaceShape)
-                    .background(Color(0xEA050811))
+                    .background(StreamSurfaceAlwaysDark.canvasBackground.toComposeColor())
                     .border(
                         width = if (pointerHovered || pointerPressed) 1.8.dp else 1.dp,
                         color = if (pointerHovered || pointerPressed) {
-                            tokens.accent.toComposeColor().copy(alpha = 0.92f)
+                            StreamSurfaceAlwaysDark.colors.accent.toComposeColor()
                         } else {
-                            Color.White.copy(alpha = 0.22f)
+                            StreamSurfaceAlwaysDark.colors.border.toComposeColor()
                         },
                         shape = surfaceShape,
                     ),
@@ -634,8 +878,8 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                     modifier = Modifier
                         .width(fittedWidth)
                         .height(fittedHeight)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFF060912))
+                        .clip(RoundedCornerShape(SpatialDesignTokensV2.radii.cardSmDp.dp))
+                        .background(StreamSurfaceAlwaysDark.canvasBackground.toComposeColor())
                         .focusRequester(streamFocusRequester)
                         .focusable()
                         .onFocusChanged { focusState ->
@@ -713,12 +957,19 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             if (aetherState.connectionState == AetherConnectionState.CONNECTING) {
-                                SpatialSpinner(sizeDp = 30.dp, color = tokens.accent.toComposeColor(), strokeWidthDp = 3.dp)
+                                SpatialSpinner(
+                                    sizeDp = 30.dp,
+                                    color = StreamSurfaceAlwaysDark.colors.accentCyan.toComposeColor(),
+                                    strokeWidthDp = 3.dp,
+                                )
                             } else if (reconnectState.isRetrying) {
-                                SpatialSpinner(sizeDp = 26.dp, color = Color(0xFFF5A629), strokeWidthDp = 2.8.dp)
+                                SpatialSpinner(
+                                    sizeDp = 26.dp,
+                                    color = StreamSurfaceAlwaysDark.colors.warn.toComposeColor(),
+                                    strokeWidthDp = 2.8.dp,
+                                )
                             }
-                            SpatialStatusTag(
-                                text = when {
+                            val statusText = when {
                                     reconnectState.isRetrying -> {
                                         if (isZh) {
                                             "自动重连中 · 第 ${reconnectState.attempt}/${reconnectState.maxAttempts} 次（${reconnectState.nextRetryInMs / 1000}s）"
@@ -732,20 +983,33 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                                     }
                                     aetherState.connectionState == AetherConnectionState.ERROR -> if (isZh) "连接失败 · 点击下方重试" else "Connection Error"
                                     else -> if (isZh) "AetherDesk 就绪 · 等待连接" else "AetherDesk Ready"
-                                },
-                                accent = when {
-                                    reconnectState.isRetrying -> Color(0xFFF5A629)
-                                    aetherState.connectionState == AetherConnectionState.CONNECTING -> Color(0xFFF5A629)
-                                    aetherState.connectionState == AetherConnectionState.ERROR -> Color(0xFFEB4752)
-                                    else -> tokens.accent.toComposeColor()
-                                },
+                                }
+                            StreamSurfaceStatusBadge(
+                                model = StreamSurfaceBadges.connection(
+                                    kind = when {
+                                        reconnectState.isRetrying -> StreamSurfaceBadgeKind.RECONNECTING
+                                        aetherState.connectionState == AetherConnectionState.CONNECTING -> StreamSurfaceBadgeKind.CONNECTING
+                                        aetherState.connectionState == AetherConnectionState.ERROR -> StreamSurfaceBadgeKind.ERROR
+                                        else -> StreamSurfaceBadgeKind.READY
+                                    },
+                                    text = statusText,
+                                ),
                             )
                             val detailError = reconnectState.lastError ?: aetherState.lastError
                             if (!detailError.isNullOrBlank()) {
-                                Text(
-                                    text = detailError,
-                                    color = Color(0xFFFCA5A5),
-                                    style = SpatialTypography.meta,
+                                SpatialErrorBanner(
+                                    model = StreamSurfaceErrorModels.detailError(detailError, isZh),
+                                    theme = SpatialDesignThemeV2.SPATIAL_DARK,
+                                    onAction = { kind ->
+                                        when (kind) {
+                                            SpatialErrorActionKind.RETRY -> connectAether()
+                                            SpatialErrorActionKind.CANCEL -> {
+                                                releaseRemoteInputState()
+                                                aetherSlot?.disconnect()
+                                            }
+                                            SpatialErrorActionKind.ROLLBACK -> Unit
+                                        }
+                                    },
                                 )
                             }
                             Text(
@@ -761,7 +1025,7 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                                 color = tokens.secondaryText.toComposeColor(),
                                 style = SpatialTypography.body,
                             )
-                            if (reconnectState.isRetrying) {
+                            if (detailError.isNullOrBlank() && reconnectState.isRetrying) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     SpatialGlassButton(
                                         text = if (isZh) "立即重连" else "Retry Now",
@@ -778,7 +1042,10 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                                         },
                                     )
                                 }
-                            } else if (aetherState.connectionState != AetherConnectionState.CONNECTING && restoredTarget.hostId.isNotBlank()) {
+                            } else if (detailError.isNullOrBlank() &&
+                                aetherState.connectionState != AetherConnectionState.CONNECTING &&
+                                restoredTarget.hostId.isNotBlank()
+                            ) {
                                 SpatialGlassButton(
                                     text = if (isZh) "重新连接 ${restoredTarget.hostName.ifBlank { "Windows PC" }}" else "Reconnect PC",
                                     variant = GlassButtonVariant.PRIMARY,
@@ -981,15 +1248,15 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                             .offset { IntOffset(cursorX, cursorY) }
                             .size(reticleSizeDp)
                             .clip(CircleShape)
-                            .background(Color(0x3823D19E))
-                            .border(2.2.dp, Color(0xFF23D19E), CircleShape),
+                            .background(StreamSurfaceAlwaysDark.colors.success.toComposeColor(alphaScale = 0.22f))
+                            .border(2.2.dp, StreamSurfaceAlwaysDark.colors.success.toComposeColor(), CircleShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         Box(
                             modifier = Modifier
                                 .size(5.dp)
                                 .clip(CircleShape)
-                                .background(Color.White),
+                                .background(StreamSurfaceAlwaysDark.colors.fg.toComposeColor()),
                         )
                     }
                 }
@@ -1003,11 +1270,43 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                             .align(Alignment.TopCenter)
                             .padding(10.dp),
                     ) {
-                        SpatialStatusTag(
-                            text = liveNotice,
-                            accent = if (liveIssue != null) Color(0xFFEB4752) else Color(0xFFF5A629),
+                        StreamSurfaceStatusBadge(
+                            model = StreamSurfaceBadges.connection(
+                                kind = if (liveIssue != null) {
+                                    StreamSurfaceBadgeKind.LIVE_ERROR
+                                } else {
+                                    StreamSurfaceBadgeKind.HOST_NOTICE
+                                },
+                                text = liveNotice,
+                            ),
                         )
                     }
+                }
+
+                // WP-04 API-only labelling: these badges only mirror SDK state; no UI control wires
+                // the view-only or privacy-screen capability.
+                if (transportMode == StreamTransportMode.AETHERDESK_SDK && aetherState.isConnected) {
+                    val apiOnlyBadges = buildList {
+                        if (aetherState.viewOnly) add(StreamSurfaceBadges.readOnly(isZh))
+                        if (aetherState.privacyActive) add(StreamSurfaceBadges.privacyScreen(isZh))
+                    }
+                    if (apiOnlyBadges.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(SpatialTelemetryHudSpec.EDGE_INSET_DP.dp),
+                            verticalArrangement = Arrangement.spacedBy(
+                                SpatialDesignTokensV2.spacing.siblingControlsDp.dp,
+                            ),
+                        ) {
+                            apiOnlyBadges.forEach { badge -> StreamSurfaceStatusBadge(badge) }
+                        }
+                    }
+                    // WP-02B telemetry HUD: neither this call site nor the overlay attaches
+                    // pointer/clickable/focusable/semantics modifiers, so remote input is not
+                    // intercepted at source level. Compose runtime hit-testing and accessibility
+                    // tree semantics are unverified in JVM tests (see SpatialTelemetryHudSpec).
+                    SpatialTelemetryHudOverlay(snapshot = streamTelemetrySnapshot(aetherState))
                 }
                 }
             }

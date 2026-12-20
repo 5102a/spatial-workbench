@@ -567,6 +567,133 @@ class LocalMediaPlaybackSessionTest {
     }
 
     @Test
+    fun dismissThenPlayEntryPointsPrepareDemoInsteadOfStallingInUnbackedPreparing() {
+        val entries = listOf<Pair<String, (CinemaMediaSession) -> CinemaMediaState>>(
+            "resume" to { session -> session.resume() },
+            "togglePlayPause" to { session -> session.togglePlayPause() },
+        )
+        for ((label, play) in entries) {
+            val backend = FakePlaybackBackend()
+            val saved = SavedPlaybackState(
+                source = MediaSource.LocalDocument(
+                    "content://docs/private.mp4",
+                    "private.mp4",
+                    "video/mp4",
+                ),
+                positionMs = 15_000L,
+                durationMs = 60_000L,
+                volume = 0.6f,
+                isPlaying = true,
+                theaterDimming = true,
+                audioDuckingEnabled = true,
+                aspectRatio = CinemaAspectRatio.WIDESCREEN_16_9,
+            )
+            val store = InMemoryPlaybackStore().apply { this.saved = saved }
+            val session = CinemaMediaSession(backend, store)
+            session.attachSurface("cinema_window", "surface")
+
+            val rejected = session.restoreSaved { false }
+            assertEquals("$label rejected", PlaybackStatus.ERROR, rejected.status)
+
+            val dismissed = session.dismissSelectionError()
+            assertEquals("$label dismissed status", PlaybackStatus.IDLE, dismissed.status)
+            assertEquals(
+                "$label dismissed source",
+                MediaSourceKind.BUILTIN_DEMO,
+                dismissed.source.kind,
+            )
+            assertNull("$label dismissed error", dismissed.selection.error)
+            assertFalse("$label dismissed playing", dismissed.playback.isPlaying)
+            assertFalse("$label dismissed backend", backend.isPlaying)
+            val setSourceBefore = backend.setSourceCalls.size
+            val prepareBefore = backend.prepareCalls
+            val startBefore = backend.startCount
+            assertEquals("$label dismiss auto-prepares", 0, prepareBefore)
+            assertEquals("$label dismiss starts backend", 0, startBefore)
+
+            val started = play(session)
+            assertEquals(
+                "$label setSource delta",
+                setSourceBefore + 1,
+                backend.setSourceCalls.size,
+            )
+            assertEquals("$label prepare delta", prepareBefore + 1, backend.prepareCalls)
+            assertEquals("$label started status", PlaybackStatus.PREPARING, started.status)
+            assertTrue("$label started play flag", started.playback.isPlaying)
+            assertNull("$label started error", started.selection.error)
+            assertEquals(
+                "$label started source",
+                MediaSource.BuiltInDemo,
+                backend.setSourceCalls.last(),
+            )
+            assertFalse("$label awaits onBackendPrepared", backend.isPlaying)
+
+            val prepared = session.onBackendPrepared(6000L)
+            assertEquals("$label prepared status", PlaybackStatus.PLAYING, prepared.status)
+            assertTrue("$label prepared play flag", prepared.playback.isPlaying)
+            assertTrue("$label backend playing", backend.isPlaying)
+            assertEquals("$label start count", 1, backend.startCount)
+        }
+    }
+
+    @Test
+    fun idleLocalDocumentPlayStartRejectsUnauthorizedBeforeReadingOrPlaying() {
+        val entries = listOf<
+            Pair<String, (CinemaMediaSession, (String) -> Boolean) -> CinemaMediaState>,
+        >(
+            "resume" to { session, validate -> session.resume(validate) },
+            "togglePlayPause" to { session, validate -> session.togglePlayPause(validate) },
+        )
+        for ((label, play) in entries) {
+            val backend = FakePlaybackBackend()
+            val session = CinemaMediaSession(backend, InMemoryPlaybackStore())
+            session.attachSurface("cinema_window", "surface")
+            session.selectLocalMedia(
+                LocalMediaPickResult.Authorized(
+                    "content://docs/private.mp4",
+                    "private.mp4",
+                    "video/mp4",
+                ),
+            )
+            session.onBackendPrepared(60_000L)
+            session.pause()
+            session.release()
+            val released = session.current()
+            assertEquals("$label released status", PlaybackStatus.IDLE, released.status)
+            assertEquals(
+                "$label released source",
+                MediaSourceKind.LOCAL_DOCUMENT,
+                released.source.kind,
+            )
+            assertFalse("$label released play flag", released.playback.isPlaying)
+            assertFalse("$label released backend", backend.isPlaying)
+            val setSourceBefore = backend.setSourceCalls.size
+            val prepareBefore = backend.prepareCalls
+            val startBefore = backend.startCount
+            var validatedUri: String? = null
+
+            val rejected = play(session) { uri ->
+                validatedUri = uri
+                false
+            }
+
+            assertEquals("$label validated uri", "content://docs/private.mp4", validatedUri)
+            assertEquals("$label rejected status", PlaybackStatus.IDLE, rejected.status)
+            assertEquals(
+                "$label rejected error",
+                LocalMediaSelectionError.URI_UNREADABLE,
+                rejected.selection.error,
+            )
+            assertFalse("$label rejected play flag", rejected.playback.isPlaying)
+            assertEquals("$label rejected setSource", setSourceBefore, backend.setSourceCalls.size)
+            assertEquals("$label rejected prepare", prepareBefore, backend.prepareCalls)
+            assertEquals("$label rejected start", startBefore, backend.startCount)
+            assertFalse("$label rejected backend", backend.isPlaying)
+            assertEquals("$label rejected created players", 1, backend.createdPlayerCount)
+        }
+    }
+
+    @Test
     fun idleSelectionErrorIgnoresExternalPlayWithoutPreparing() {
         val backend = FakePlaybackBackend()
         val session = CinemaMediaSession(backend, InMemoryPlaybackStore())

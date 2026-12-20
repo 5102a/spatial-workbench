@@ -160,8 +160,8 @@ class CinemaMediaSession(
         return state
     }
 
-    fun togglePlayPause(): CinemaMediaState =
-        if (state.playback.isPlaying) pause() else resume()
+    fun togglePlayPause(validateLocal: (String) -> Boolean = { true }): CinemaMediaState =
+        if (state.playback.isPlaying) pause() else resume(validateLocal)
 
     fun pause(): CinemaMediaState {
         if (!state.playback.isPlaying) {
@@ -180,7 +180,7 @@ class CinemaMediaSession(
         return state
     }
 
-    fun resume(): CinemaMediaState {
+    fun resume(validateLocal: (String) -> Boolean = { true }): CinemaMediaState {
         if (state.selection.error != null || state.status == PlaybackStatus.ERROR) return state
         if (state.playback.isPlaying && backendPrepared) return state
         state = state.copy(playback = state.playback.copy(isPlaying = true))
@@ -190,6 +190,7 @@ class CinemaMediaSession(
                 state = state.copy(status = PlaybackStatus.PLAYING)
             }
             backendPrepared -> state = state.copy(status = PlaybackStatus.READY)
+            state.status == PlaybackStatus.IDLE -> startFromIdle(validateLocal)
             else -> state = state.copy(status = PlaybackStatus.PREPARING)
         }
         notifyState()
@@ -493,25 +494,7 @@ class CinemaMediaSession(
                         state = state.copy(status = PlaybackStatus.PLAYING)
                     }
                     backendPrepared -> state = state.copy(status = PlaybackStatus.READY)
-                    state.status == PlaybackStatus.IDLE -> {
-                        val source = state.source
-                        if (source is MediaSource.LocalDocument && !validateLocal(source.uri)) {
-                            state = state.copy(
-                                playback = state.playback.copy(isPlaying = false),
-                                selection = LocalMediaSelectionState(
-                                    error = LocalMediaSelectionError.URI_UNREADABLE,
-                                    detail = "Local video access is not authorized; no content was read.",
-                                ),
-                            )
-                        } else {
-                            state = state.copy(
-                                status = PlaybackStatus.PREPARING,
-                                selection = LocalMediaSelectionState(),
-                                errorMessage = null,
-                            )
-                            prepareSourceInternal(source, pendingSeek = null)
-                        }
-                    }
+                    state.status == PlaybackStatus.IDLE -> startFromIdle(validateLocal)
                     else -> state = state.copy(status = PlaybackStatus.PREPARING)
                 }
             } else {
@@ -539,6 +522,26 @@ class CinemaMediaSession(
             activeSurfaceOwner = null,
         )
         notifyState()
+    }
+
+    private fun startFromIdle(validateLocal: (String) -> Boolean) {
+        val source = state.source
+        if (source is MediaSource.LocalDocument && !validateLocal(source.uri)) {
+            state = state.copy(
+                playback = state.playback.copy(isPlaying = false),
+                selection = LocalMediaSelectionState(
+                    error = LocalMediaSelectionError.URI_UNREADABLE,
+                    detail = "Local video access is not authorized; no content was read.",
+                ),
+            )
+            return
+        }
+        state = state.copy(
+            status = PlaybackStatus.PREPARING,
+            selection = LocalMediaSelectionState(),
+            errorMessage = null,
+        )
+        prepareSourceInternal(source, pendingSeek = null)
     }
 
     private fun prepareSourceInternal(source: MediaSource, pendingSeek: Long?) {

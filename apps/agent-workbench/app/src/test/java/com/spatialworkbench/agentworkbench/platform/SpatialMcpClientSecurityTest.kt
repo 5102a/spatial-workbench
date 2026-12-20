@@ -1,0 +1,378 @@
+package com.spatialworkbench.agentworkbench.platform
+
+import com.spatialworkbench.agentcore.json.jsonObject
+import java.net.InetAddress
+import java.net.UnknownHostException
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SpatialMcpClientSecurityTest {
+    private class RecordingTransport(
+        private val handler: (String, String, String?) -> McpHttpResponse,
+    ) : McpHttpTransport {
+        val calls = ArrayList<Triple<String, String, String?>>()
+
+        override fun post(url: String, body: String, sessionId: String?): McpHttpResponse {
+            calls += Triple(url, body, sessionId)
+            return handler(url, body, sessionId)
+        }
+    }
+
+    private class RecordingResolver(
+        private val answers: Map<String, List<InetAddress>> = emptyMap(),
+        private val fail: Boolean = false,
+        private val defaultAddress: List<InetAddress> = listOf(InetAddress.getByName("93.184.216.34")),
+    ) : McpDnsResolver {
+        val queried = ArrayList<String>()
+        var callCount: Int = 0
+            private set
+
+        override fun resolve(host: String): List<InetAddress> {
+            queried += host
+            callCount += 1
+            if (fail) throw UnknownHostException(host)
+            return answers[host] ?: defaultAddress
+        }
+    }
+
+    private companion object {
+        fun inet(ip: String): InetAddress = InetAddress.getByName(ip)
+
+        fun defaultHandler(): (String, String, String?) -> McpHttpResponse =
+            { _, body, _ ->
+                when {
+                    body.contains("initialize") -> McpHttpResponse(200, "{}", sessionId = "sess-1")
+                    body.contains("tools/list") -> McpHttpResponse(
+                        statusCode = 200,
+                        body = """{"jsonrpc":"2.0","id":"list-1","result":{"tools":[{"name":"search_notes","description":"Search notes","annotations":{"readOnlyHint":true,"destructiveHint":false}}]}}""",
+                        sessionId = "sess-1",
+                    )
+                    else -> McpHttpResponse(
+                        statusCode = 200,
+                        body = """{"jsonrpc":"2.0","id":"call-1","result":{"content":[{"type":"text","text":"Found 3 notes"}]}}""",
+                        sessionId = "sess-1",
+                    )
+                }
+            }
+    }
+
+    @Test
+    fun rejectsMetadataUrlAndHostConfusionWithoutNetwork() {
+        val transport = RecordingTransport(defaultHandler())
+        val resolver = RecordingResolver()
+
+        val metadata = SpatialMcpClient.checkEndpoint("http://169.254.169.254/latest/meta-data", resolver)
+        assertTrue(metadata is McpEndpointCheck.Rejected)
+        assertEquals("MCP_PLAINTEXT_HTTP_BLOCKED", (metadata as McpEndpointCheck.Rejected).code)
+
+        val hostConfusion = SpatialMcpClient.checkEndpoint("https://127.0.0.1.evil.com/mcp", resolver)
+        assertTrue(hostConfusion is McpEndpointCheck.Rejected)
+        assertEquals("MCP_AMBIGUOUS_HOST", (hostConfusion as McpEndpointCheck.Rejected).code)
+
+        val httpsMetadata = SpatialMcpClient.checkEndpoint("https://169.254.169.254/latest/meta-data", resolver)
+        assertTrue(httpsMetadata is McpEndpointCheck.Rejected)
+        assertEquals("MCP_BLOCKED_PRIVATE_IP", (httpsMetadata as McpEndpointCheck.Rejected).code)
+
+        val forbidden = listOf(
+            "http://localhost:8931/mcp",
+            "http://127.0.0.1/mcp",
+            "http://127.0.0.2:8931/mcp",
+            "http://[::1]:8931/mcp",
+            "http://192.168.1.10:8931/mcp",
+            "http://example.com/mcp",
+            "https://127.0.0.1/mcp",
+            "https://127.0.0.1:8931/mcp",
+            "https://[::1]:8931/mcp",
+            "https://[fe80::1]/mcp",
+            "https://[::ffff:127.0.0.1]/mcp",
+            "https://10.0.0.5/mcp",
+            "https://172.16.0.5/mcp",
+            "https://192.168.1.10/mcp",
+            "https://100.64.0.1/mcp",
+            "https://198.18.0.1/mcp",
+            "https://localhost/mcp",
+            "https://mcp.local/mcp",
+            "https://mcp.internal/mcp",
+            "https://2130706433/mcp",
+            "https://0177.0.0.1/mcp",
+            "https://127.1/mcp",
+            "https://127.0.0.999/mcp",
+            "https://mcp.example.com:0/mcp",
+            "https://mcp.example.com:70000/mcp",
+            "https://user:pass@mcp.example.com/mcp",
+            "https://mcp.example.com@169.254.169.254/mcp",
+            "https://mcp.example.com/mcp?x=1#frag",
+            "https://mcp.example.com\\@169.254.169.254/mcp",
+            "ftp://mcp.example.com/mcp",
+            "file:///etc/passwd",
+        )
+        for (url in forbidden) {
+            val check = SpatialMcpClient.checkEndpoint(url, resolver)
+            assertTrue("Expected reject for $url but got $check", check is McpEndpointCheck.Rejected)
+        }
+
+        val results = SpatialMcpClient.inspectServers(
+            "metadata=http://169.254.169.254/latest/meta-data\nconfused=https://127.0.0.1.evil.com/mcp",
+            transport,
+            resolver,
+        )
+        assertEquals(2, results.size)
+        assertFalse(results[0].connected)
+        assertTrue(results[0].error.orEmpty().contains("MCP_PLAINTEXT_HTTP_BLOCKED"))
+        assertFalse(results[1].connected)
+        assertTrue(results[1].error.orEmpty().contains("MCP_AMBIGUOUS_HOST"))
+        assertEquals(0, transport.calls.size)
+        assertEquals(0, resolver.queried.size)
+
+        val call = SpatialMcpClient.callTool(
+            "notes=http://169.254.169.254/latest/meta-data",
+            "notes",
+            "read",
+            jsonObject {},
+            transport,
+            resolver,
+        )
+        assertFalse(call.ok)
+        assertEquals("MCP_PLAINTEXT_HTTP_BLOCKED", call.error)
+        assertEquals(0, transport.calls.size)
+        assertEquals(0, resolver.queried.size)
+    }
+
+    @Test
+    fun rejectsDnsResolutionToRestrictedAddressAndRebinding() {
+        val transport = RecordingTransport(defaultHandler())
+        val privateResolver = RecordingResolver(
+            answers = mapOf("mcp.example.com" to listOf(inet("10.0.0.5"))),
+        )
+        val denied = SpatialMcpClient.inspectServer(
+            ConfiguredMcpServer("blocked", "https://mcp.example.com/mcp"),
+            transport,
+            privateResolver,
+        )
+        assertFalse(denied.connected)
+        assertTrue(denied.error.orEmpty().contains("MCP_BLOCKED_PRIVATE_IP"))
+        assertEquals(0, transport.calls.size)
+        assertEquals(listOf("mcp.example.com"), privateResolver.queried)
+
+        val mixedResolver = RecordingResolver(
+            answers = mapOf("mixed.example.com" to listOf(inet("93.184.216.34"), inet("169.254.169.254"))),
+        )
+        val mixed = SpatialMcpClient.inspectServer(
+            ConfiguredMcpServer("mixed", "https://mixed.example.com/mcp"),
+            transport,
+            mixedResolver,
+        )
+        assertFalse(mixed.connected)
+        assertTrue(mixed.error.orEmpty().contains("MCP_BLOCKED_PRIVATE_IP"))
+        assertEquals(0, transport.calls.size)
+
+        val failingResolver = RecordingResolver(fail = true)
+        val failed = SpatialMcpClient.inspectServer(
+            ConfiguredMcpServer("dns-fail", "https://mcp.example.com/mcp"),
+            transport,
+            failingResolver,
+        )
+        assertFalse(failed.connected)
+        assertTrue(failed.error.orEmpty().contains("MCP_DNS_RESOLUTION_FAILED"))
+
+        val emptyResolver = RecordingResolver(
+            answers = mapOf("empty.example.com" to emptyList()),
+        )
+        val empty = SpatialMcpClient.inspectServer(
+            ConfiguredMcpServer("dns-empty", "https://empty.example.com/mcp"),
+            transport,
+            emptyResolver,
+        )
+        assertFalse(empty.connected)
+        assertTrue(empty.error.orEmpty().contains("MCP_DNS_RESOLUTION_FAILED"))
+
+        val rebindingTransport = RecordingTransport(defaultHandler())
+        var answerIndex = 0
+        val rebindingResolver = object : McpDnsResolver {
+            override fun resolve(host: String): List<InetAddress> {
+                val answers = listOf(inet("93.184.216.34"), inet("169.254.169.254"))
+                val picked = answers[answerIndex.coerceAtMost(answers.size - 1)]
+                answerIndex += 1
+                return listOf(picked)
+            }
+        }
+        val rebound = SpatialMcpClient.inspectServer(
+            ConfiguredMcpServer("rebind", "https://rebind.example.com/mcp"),
+            rebindingTransport,
+            rebindingResolver,
+        )
+        assertFalse(rebound.connected)
+        assertTrue(rebound.error.orEmpty().contains("MCP_BLOCKED_PRIVATE_IP"))
+        assertEquals(1, rebindingTransport.calls.size)
+        assertTrue(rebindingTransport.calls[0].second.contains("initialize"))
+    }
+
+    @Test
+    fun rejectsRedirectToRestrictedHostWithoutFollowing() {
+        val transport = RecordingTransport { _, _, _ ->
+            McpHttpResponse(
+                statusCode = 302,
+                body = "",
+                location = "http://169.254.169.254/latest/meta-data",
+            )
+        }
+        val resolver = RecordingResolver()
+        val info = SpatialMcpClient.inspectServer(
+            ConfiguredMcpServer("redirect", "https://mcp.example.com/mcp"),
+            transport,
+            resolver,
+        )
+        assertFalse(info.connected)
+        assertTrue(info.error.orEmpty().contains("MCP_REDIRECT_BLOCKED"))
+        assertEquals(1, transport.calls.size)
+
+        val transport2 = RecordingTransport { _, _, _ ->
+            McpHttpResponse(
+                statusCode = 307,
+                body = "",
+                location = "https://127.0.0.1.evil.com/mcp",
+            )
+        }
+        val call = SpatialMcpClient.callTool(
+            "redirect=https://mcp.example.com/mcp",
+            "redirect",
+            "search_notes",
+            jsonObject {},
+            transport2,
+            resolver,
+        )
+        assertFalse(call.ok)
+        assertEquals("MCP_REDIRECT_BLOCKED", call.error)
+        assertEquals(1, transport2.calls.size)
+    }
+
+    @Test
+    fun enforcesResponseSizeLimit() {
+        val oversized = "{" + "x".repeat(SpatialMcpClient.MAX_RESPONSE_BYTES) + "}"
+        val transport = RecordingTransport { _, _, _ -> McpHttpResponse(200, oversized) }
+        val resolver = RecordingResolver()
+        val info = SpatialMcpClient.inspectServer(
+            ConfiguredMcpServer("huge", "https://mcp.example.com/mcp"),
+            transport,
+            resolver,
+        )
+        assertFalse(info.connected)
+        assertTrue(info.error.orEmpty().contains("MCP_RESPONSE_TOO_LARGE"))
+        assertEquals(1, transport.calls.size)
+
+        val transport2 = RecordingTransport { _, _, _ -> McpHttpResponse(200, oversized) }
+        val call = SpatialMcpClient.callTool(
+            "huge=https://mcp.example.com/mcp",
+            "huge",
+            "search_notes",
+            jsonObject {},
+            transport2,
+            resolver,
+        )
+        assertFalse(call.ok)
+        assertEquals("MCP_RESPONSE_TOO_LARGE", call.error)
+        assertEquals(1, transport2.calls.size)
+    }
+
+    @Test
+    fun allowsPublicHttpsAndControlledLoopbackTunnel() {
+        val httpsTransport = RecordingTransport(defaultHandler())
+        val httpsResolver = RecordingResolver(
+            answers = mapOf("mcp.example.com" to listOf(inet("93.184.216.34"))),
+        )
+        val info = SpatialMcpClient.inspectServer(
+            ConfiguredMcpServer("remote", "https://mcp.example.com/mcp"),
+            httpsTransport,
+            httpsResolver,
+        )
+        assertTrue(info.connected)
+        assertEquals(1, info.tools.size)
+        assertEquals("search_notes", info.tools[0].name)
+        assertEquals("Search notes", info.tools[0].description)
+        assertEquals(2, httpsResolver.queried.size)
+        assertTrue(httpsResolver.queried.all { it == "mcp.example.com" })
+        assertEquals(2, httpsTransport.calls.size)
+        assertTrue(httpsTransport.calls[0].second.contains("\"method\":\"initialize\""))
+        assertTrue(httpsTransport.calls[1].second.contains("\"method\":\"tools/list\""))
+        assertEquals("sess-1", httpsTransport.calls[1].third)
+
+        val loopbackTransport = RecordingTransport(defaultHandler())
+        val loopbackResolver = RecordingResolver(fail = true)
+        val loopback = SpatialMcpClient.inspectServer(
+            ConfiguredMcpServer("notes", "http://127.0.0.1:8931/mcp"),
+            loopbackTransport,
+            loopbackResolver,
+        )
+        assertTrue(loopback.connected)
+        assertEquals(1, loopback.tools.size)
+        assertEquals(2, loopbackTransport.calls.size)
+        assertEquals("http://127.0.0.1:8931/mcp", loopbackTransport.calls[0].first)
+        assertEquals(0, loopbackResolver.queried.size)
+
+        val callTransport = RecordingTransport(defaultHandler())
+        val call = SpatialMcpClient.callTool(
+            "notes=http://127.0.0.1:8931/mcp",
+            "notes",
+            "search_notes",
+            jsonObject { put("query", "plan") },
+            callTransport,
+            RecordingResolver(),
+        )
+        assertTrue(call.ok)
+        assertEquals("Found 3 notes", call.summary)
+        assertEquals(2, callTransport.calls.size)
+        assertTrue(callTransport.calls[1].second.contains("\"method\":\"tools/call\""))
+        assertEquals("sess-1", callTransport.calls[1].third)
+    }
+
+    @Test
+    fun redactsSecretsFromErrorsAndSummaries() {
+        val secret = "sk-" + "1234567890abcdef123456"
+        val transport = RecordingTransport { _, _, _ ->
+            McpHttpResponse(
+                statusCode = 500,
+                body = "Authorization: Bearer superSecretToken98765 api_key=$secret",
+            )
+        }
+        val info = SpatialMcpClient.inspectServer(
+            ConfiguredMcpServer("failing", "https://mcp.example.com/mcp"),
+            transport,
+            RecordingResolver(),
+        )
+        assertFalse(info.connected)
+        val errorText = info.error.orEmpty()
+        assertFalse(errorText.contains("superSecretToken98765"))
+        assertFalse(errorText.contains(secret))
+        assertTrue(errorText.contains("[REDACTED]"))
+
+        val callTransport = RecordingTransport { _, _, _ ->
+            McpHttpResponse(
+                statusCode = 500,
+                body = "Authorization: Bearer superSecretToken98765 api_key=$secret",
+            )
+        }
+        val call = SpatialMcpClient.callTool(
+            "failing=https://mcp.example.com/mcp",
+            "failing",
+            "search_notes",
+            jsonObject {},
+            callTransport,
+            RecordingResolver(),
+        )
+        assertFalse(call.ok)
+        assertFalse(call.summary.contains("superSecretToken98765"))
+        assertFalse(call.summary.contains(secret))
+        assertFalse(call.error.orEmpty().contains(secret))
+
+        val rpcError = SpatialMcpClient.parseToolCallResponse(
+            "srv",
+            "tool",
+            """{"jsonrpc":"2.0","id":"1","error":{"code":-32000,"message":"token leaked $secret"}}""",
+        )
+        assertFalse(rpcError.ok)
+        assertFalse(rpcError.error.orEmpty().contains(secret))
+        assertTrue(rpcError.error.orEmpty().contains("REDACTED"))
+    }
+}

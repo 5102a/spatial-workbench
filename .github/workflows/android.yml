@@ -6,6 +6,8 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "0 1 * * *"
   workflow_dispatch:
 
 env:
@@ -29,23 +31,63 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Run contract matrix tests
         run: python3 -B tools/test_check_contract_matrix.py
 
+      - name: Run contract gate tests
+        run: python3 -B tools/test_check_contract_gate.py
+
       - name: Run CI workflow gate tests
         run: python3 -B tools/test_check_ci_workflows.py
 
-      - name: Check contract matrix
+      - name: Prepare base allowlist snapshot for tamper check
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gate"
+          rm -f "$RUNNER_TEMP/gate/base-allowlist.json" "$RUNNER_TEMP/gate/base-state.txt"
+          if [[ "${GITHUB_EVENT_NAME:-}" != "pull_request" && "${GITHUB_EVENT_NAME:-}" != "pull_request_target" && "${GITHUB_EVENT_NAME:-}" != "merge_group" ]]; then
+            echo "not_pr" > "$RUNNER_TEMP/gate/base-state.txt"
+          else
+            if [[ "$(git rev-parse --is-shallow-repository)" != "false" ]]; then
+              echo "::error::BASE_ALLOWLIST_CHECK_FAILED: shallow clone detected (fetch-depth: 0 is required)."
+              exit 1
+            fi
+            if [[ -z "${BASE_SHA:-}" ]]; then
+              echo "::error::BASE_ALLOWLIST_CHECK_FAILED: BASE_SHA is empty."
+              exit 1
+            fi
+            if ! git cat-file -e "${BASE_SHA}^{commit}"; then
+              echo "::error::BASE_ALLOWLIST_CHECK_FAILED: BASE_SHA commit $BASE_SHA is unreachable."
+              exit 1
+            fi
+            base_entry="$(git ls-tree --name-only "$BASE_SHA" -- .github/scripts/contract-external-blockers.json)"
+            if [[ "$base_entry" == ".github/scripts/contract-external-blockers.json" ]]; then
+              git show "${BASE_SHA}:.github/scripts/contract-external-blockers.json" > "$RUNNER_TEMP/gate/base-allowlist.json"
+              echo "present" > "$RUNNER_TEMP/gate/base-state.txt"
+              if ! cmp -s "$RUNNER_TEMP/gate/base-allowlist.json" .github/scripts/contract-external-blockers.json; then
+                echo "::warning::[GOVERNANCE ALERT] .github/scripts/contract-external-blockers.json modified in this PR — requires independent review and Chief ruling verification."
+              fi
+            elif [[ -z "$base_entry" ]]; then
+              echo "absent" > "$RUNNER_TEMP/gate/base-state.txt"
+            else
+              echo "::error::BASE_ALLOWLIST_CHECK_FAILED: unexpected ls-tree entry: $base_entry"
+              exit 1
+            fi
+          fi
+
+      - name: Check contract matrix with external blocker gate
         id: contracts
         run: |
           set +e
-          python3 -I -B tools/check_contract_matrix.py --json > contract-matrix.json
+          python3 -I -B tools/check_contract_gate.py --allowlist .github/scripts/contract-external-blockers.json --base-allowlist "$RUNNER_TEMP/gate/base-allowlist.json" --base-state "$RUNNER_TEMP/gate/base-state.txt" --gate-mode ci-allow-documented-blockers --matrix-out artifacts/contract-matrix.json --gate-out artifacts/contract-gate-result.json
           code=$?
           set -e
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
-          cat contract-matrix.json
           exit "$code"
 
       - name: Write contract matrix summary
@@ -53,44 +95,72 @@ jobs:
         env:
           CONTRACT_RESULT: ${{ steps.contracts.outcome }}
           CONTRACT_EXIT_CODE: ${{ steps.contracts.outputs.exit_code }}
-          CONTRACT_REPORT: contract-matrix.json
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          contract_code="${CONTRACT_EXIT_CODE:-unknown}"
-          [[ -n "$contract_code" ]] || contract_code="unknown"
-          head_sha="${HEAD_SHA:-unknown}"
-          merge_sha="${MERGE_SHA:-unknown}"
-          base_sha="${BASE_SHA:-}"
-          {
-            echo "## Contract matrix summary"
-            echo
-            echo "- Head SHA: \`$head_sha\`"
-            echo "- Merge SHA: \`$merge_sha\`"
-            echo "- Base SHA: \`$base_sha\`"
-            echo "- Run: \`${GITHUB_RUN_ID:-unknown}\` attempt \`${GITHUB_RUN_ATTEMPT:-unknown}\`"
-            echo "- Command: \`python3 -I -B tools/check_contract_matrix.py --json\`"
-            echo "- Exit code: \`$contract_code\`"
-            echo "- Step outcome: \`$CONTRACT_RESULT\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-          {
-            echo "head_sha=$head_sha"
-            echo "merge_sha=$merge_sha"
-            echo "base_sha=$base_sha"
-            echo "run_id=${GITHUB_RUN_ID:-unknown}"
-            echo "run_attempt=${GITHUB_RUN_ATTEMPT:-unknown}"
-            echo "contract_exit_code=$contract_code"
-            echo "contract_outcome=$CONTRACT_RESULT"
-          } > artifacts/contract-summary.txt
-          if [[ -f "$CONTRACT_REPORT" ]]; then
-            cp "$CONTRACT_REPORT" artifacts/contract-matrix.json
-          fi
+          python3 -I -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
 
-      - name: Assert contract matrix report is non-empty
+          gate_path = Path("artifacts/contract-gate-result.json")
+          summary_path = Path("artifacts/contract-summary.txt")
+          step_summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+
+          try:
+              gate = json.loads(gate_path.read_text(encoding="utf-8"))
+          except (OSError, ValueError) as err:
+              gate = {
+                  "gate_verdict": "UNREADABLE_GATE_REPORT",
+                  "raw_contract_ok": None,
+                  "raw_exit_code": "unknown",
+                  "semantic_exit_code": "unknown",
+                  "errors": [str(err)],
+                  "expired_entries": [],
+              }
+
+          lines = [
+              "## Contract matrix summary",
+              "",
+              f"- Head SHA: `{os.environ.get('HEAD_SHA', 'unknown')}`",
+              f"- Merge SHA: `{os.environ.get('MERGE_SHA', 'unknown')}`",
+              f"- Base SHA: `{os.environ.get('BASE_SHA', '')}`",
+              f"- Run: `{os.environ.get('GITHUB_RUN_ID', 'unknown')}` attempt `{os.environ.get('GITHUB_RUN_ATTEMPT', 'unknown')}`",
+              f"- Gate verdict: `{gate.get('gate_verdict')}` (NOT PASS when `EXTERNAL_BLOCKED_NON_BLOCKING`)",
+              f"- Raw contract ok: `{gate.get('raw_contract_ok')}` (raw exit: `{gate.get('raw_exit_code')}`)",
+              f"- Semantic exit code: `{gate.get('semantic_exit_code')}` | CI exit code: `{os.environ.get('CONTRACT_EXIT_CODE') or 'unknown'}`",
+              f"- Step outcome: `{os.environ.get('CONTRACT_RESULT', 'unknown')}`",
+          ]
+          if gate.get("expired_entries"):
+              lines.append(
+                  f"- **ESCALATION REQUIRED**: expired entries = `{gate['expired_entries']}`"
+              )
+          with step_summary.open("a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+
+          kv = [
+              f"head_sha={os.environ.get('HEAD_SHA', 'unknown')}",
+              f"merge_sha={os.environ.get('MERGE_SHA', 'unknown')}",
+              f"base_sha={os.environ.get('BASE_SHA', '')}",
+              f"run_id={os.environ.get('GITHUB_RUN_ID', 'unknown')}",
+              f"run_attempt={os.environ.get('GITHUB_RUN_ATTEMPT', 'unknown')}",
+              f"contract_gate_verdict={gate.get('gate_verdict')}",
+              f"contract_raw_ok={gate.get('raw_contract_ok')}",
+              f"contract_raw_exit_code={gate.get('raw_exit_code')}",
+              f"contract_semantic_exit_code={gate.get('semantic_exit_code')}",
+              f"contract_exit_code={os.environ.get('CONTRACT_EXIT_CODE') or 'unknown'}",
+              f"contract_outcome={os.environ.get('CONTRACT_RESULT', 'unknown')}",
+          ]
+          summary_path.write_text("\n".join(kv) + "\n", encoding="utf-8")
+          PY
+
+      - name: Assert contract matrix reports are non-empty
         if: always()
         run: |
           set -euo pipefail
           test -s artifacts/contract-matrix.json
+          test -s artifacts/contract-gate-result.json
+          test -s artifacts/contract-summary.txt
 
       - name: Upload contract matrix report
         if: always()
@@ -99,6 +169,7 @@ jobs:
           name: contract-matrix-${{ env.HEAD_SHA }}-${{ env.MERGE_SHA }}-${{ env.BASE_SHA }}-${{ github.run_id }}
           path: |
             artifacts/contract-matrix.json
+            artifacts/contract-gate-result.json
             artifacts/contract-summary.txt
           if-no-files-found: error
           retention-days: 14
@@ -111,6 +182,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up JDK 21
@@ -124,25 +196,52 @@ jobs:
         with:
           packages: "platforms;android-35 build-tools;35.0.0 platform-tools"
 
-      - name: Preflight mavenLocal Aether SDK dependency
+      - name: Run H1 preflight gate tests
+        run: python3 -B tools/test_check_h1_preflight.py
+
+      - name: Prepare base allowlist snapshot for H1 tamper check
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
-          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.8.4"
-          if [[ ! -d "$sdk_dir" ]]; then
-            echo "::error::com.aetherdesk:aether-client-sdk:0.8.4 is not available in mavenLocal ($sdk_dir)."
-            echo "Hosted GitHub runners cannot resolve a developer machine's mavenLocal()."
-            echo "AD must publish this fixed coordinate to a controlled Maven repository or provide a pinned artifact source with SHA-256 verification and repository configuration."
-            exit 1
+          mkdir -p "$RUNNER_TEMP/gate"
+          rm -f "$RUNNER_TEMP/gate/base-allowlist.json" "$RUNNER_TEMP/gate/base-state.txt"
+          if [[ "${GITHUB_EVENT_NAME:-}" != "pull_request" && "${GITHUB_EVENT_NAME:-}" != "pull_request_target" && "${GITHUB_EVENT_NAME:-}" != "merge_group" ]]; then
+            echo "not_pr" > "$RUNNER_TEMP/gate/base-state.txt"
+          else
+            if [[ "$(git rev-parse --is-shallow-repository)" != "false" ]]; then
+              echo "::error::BASE_ALLOWLIST_CHECK_FAILED: shallow clone detected (fetch-depth: 0 is required)."
+              exit 1
+            fi
+            if [[ -z "${BASE_SHA:-}" ]]; then
+              echo "::error::BASE_ALLOWLIST_CHECK_FAILED: BASE_SHA is empty."
+              exit 1
+            fi
+            if ! git cat-file -e "${BASE_SHA}^{commit}"; then
+              echo "::error::BASE_ALLOWLIST_CHECK_FAILED: BASE_SHA commit $BASE_SHA is unreachable."
+              exit 1
+            fi
+            base_entry="$(git ls-tree --name-only "$BASE_SHA" -- .github/scripts/contract-external-blockers.json)"
+            if [[ "$base_entry" == ".github/scripts/contract-external-blockers.json" ]]; then
+              git show "${BASE_SHA}:.github/scripts/contract-external-blockers.json" > "$RUNNER_TEMP/gate/base-allowlist.json"
+              echo "present" > "$RUNNER_TEMP/gate/base-state.txt"
+            elif [[ -z "$base_entry" ]]; then
+              echo "absent" > "$RUNNER_TEMP/gate/base-state.txt"
+            else
+              echo "::error::BASE_ALLOWLIST_CHECK_FAILED: unexpected ls-tree entry: $base_entry"
+              exit 1
+            fi
           fi
-          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.pom" ]]; then
-            echo "::error::Missing POM aether-client-sdk-0.8.4.pom for com.aetherdesk:aether-client-sdk:0.8.4 in $sdk_dir."
-            exit 1
-          fi
-          if [[ ! -f "$sdk_dir/aether-client-sdk-0.8.4.aar" && ! -f "$sdk_dir/aether-client-sdk-0.8.4.jar" ]]; then
-            echo "::error::Missing AAR/JAR aether-client-sdk-0.8.4.aar or .jar for com.aetherdesk:aether-client-sdk:0.8.4 in $sdk_dir."
-            exit 1
-          fi
-          echo "Found pinned Aether SDK artifacts in $sdk_dir."
+
+      - name: Preflight mavenLocal Aether SDK dependency
+        id: preflight
+        run: |
+          set +e
+          python3 -I -B tools/check_h1_preflight.py --sdk-dir "$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.8.4" --allowlist .github/scripts/contract-external-blockers.json --base-allowlist "$RUNNER_TEMP/gate/base-allowlist.json" --base-state "$RUNNER_TEMP/gate/base-state.txt" --status-out artifacts/h1-preflight-status.json --github-output "$GITHUB_OUTPUT"
+          code=$?
+          set -e
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit "$code"
 
       - name: Run Gradle unit tests, lint and assembleDebug
         id: gradle
@@ -170,6 +269,8 @@ jobs:
       - name: Write Android CI summary
         if: always()
         env:
+          PREFLIGHT_STATUS: ${{ steps.preflight.outputs.preflight_status }}
+          PREFLIGHT_SEMANTIC_EXIT: ${{ steps.preflight.outputs.semantic_exit_code }}
           GRADLE_RESULT: ${{ steps.gradle.outcome }}
           GRADLE_EXIT_CODE: ${{ steps.gradle.outputs.exit_code }}
           APK_PATH: apps/agent-workbench/app/build/outputs/apk/debug/app-debug.apk
@@ -178,6 +279,8 @@ jobs:
           mkdir -p artifacts
           gradle_code="${GRADLE_EXIT_CODE:-unknown}"
           [[ -n "$gradle_code" ]] || gradle_code="unknown"
+          preflight_status="${PREFLIGHT_STATUS:-unknown}"
+          preflight_sem="${PREFLIGHT_SEMANTIC_EXIT:-unknown}"
           head_sha="${HEAD_SHA:-unknown}"
           merge_sha="${MERGE_SHA:-unknown}"
           base_sha="${BASE_SHA:-}"
@@ -188,6 +291,7 @@ jobs:
             echo "- Merge SHA: \`$merge_sha\`"
             echo "- Base SHA: \`$base_sha\`"
             echo "- Run: \`${GITHUB_RUN_ID:-unknown}\` attempt \`${GITHUB_RUN_ATTEMPT:-unknown}\`"
+            echo "- H1 preflight status: \`$preflight_status\` (semantic exit: \`$preflight_sem\`)"
             echo "- Gradle command: \`bash ./gradlew :spatial-core:test :spatial-agent-core:test :spatial-acp:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon --console=plain\`"
             echo "- Gradle exit code: \`$gradle_code\`"
             echo "- Gradle outcome: \`$GRADLE_RESULT\`"
@@ -198,7 +302,7 @@ jobs:
               echo "- APK bytes: \`$apk_bytes\`"
               echo "- APK SHA-256: \`$apk_sha256\`"
             else
-              echo "- APK path: \`$APK_PATH\` (not produced)"
+              echo "- APK path: \`$APK_PATH\` (not produced; NOT VERIFIED)"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           {
@@ -207,6 +311,8 @@ jobs:
             echo "base_sha=$base_sha"
             echo "run_id=${GITHUB_RUN_ID:-unknown}"
             echo "run_attempt=${GITHUB_RUN_ATTEMPT:-unknown}"
+            echo "preflight_status=$preflight_status"
+            echo "preflight_semantic_exit=$preflight_sem"
             echo "gradle_exit_code=$gradle_code"
             echo "gradle_outcome=$GRADLE_RESULT"
             echo "apk_path=$APK_PATH"
@@ -218,7 +324,7 @@ jobs:
           cat artifacts/build-summary.txt
 
       - name: Upload debug APK
-        if: always()
+        if: always() && steps.preflight.outputs.preflight_status == 'ready'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-apk-${{ env.HEAD_SHA }}-${{ env.MERGE_SHA }}-${{ env.BASE_SHA }}-${{ github.run_id }}
@@ -227,7 +333,7 @@ jobs:
           retention-days: 14
 
       - name: Upload Android test and lint reports
-        if: always()
+        if: always() && steps.preflight.outputs.preflight_status == 'ready'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-reports-${{ env.HEAD_SHA }}-${{ env.MERGE_SHA }}-${{ env.BASE_SHA }}-${{ github.run_id }}
@@ -246,11 +352,20 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload Android build summary
+      - name: Assert H1 preflight and build summary are non-empty
+        if: always()
+        run: |
+          set -euo pipefail
+          test -s artifacts/h1-preflight-status.json
+          test -s artifacts/build-summary.txt
+
+      - name: Upload Android build summary and H1 preflight status
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-summary-${{ env.HEAD_SHA }}-${{ env.MERGE_SHA }}-${{ env.BASE_SHA }}-${{ github.run_id }}
-          path: artifacts/build-summary.txt
+          path: |
+            artifacts/build-summary.txt
+            artifacts/h1-preflight-status.json
           if-no-files-found: error
           retention-days: 14

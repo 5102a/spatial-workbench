@@ -144,22 +144,6 @@
       }
     },
     {
-      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/spatialkit/SpatialUiKit.kt",
-      "owner": "WP-02A-primitives",
-      "expiresOn": "2027-03-31",
-      "ticket": "KR1.1-WP-08",
-      "reason": "WP-02A SpatialUiKit primitive fallback colors awaiting token migration.",
-      "literals": {
-        "Color(0x52000000)": 1,
-        "Color(0x66000000)": 1,
-        "Color(0xFF041418)": 1,
-        "Color(0xFF23D19E)": 1,
-        "Color(0xFF38F2FF)": 2,
-        "Color(0xFFF5A629)": 1,
-        "Color(0xFFF8FAFC)": 1
-      }
-    },
-    {
       "file": "apps/agent-workbench/app/src/main/res/drawable/sci_fi_box.xml",
       "owner": "WP-02A-primitives",
       "expiresOn": "2027-03-31",

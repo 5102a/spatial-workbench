@@ -5,59 +5,141 @@ import com.spatialworkbench.acp.AcpWorkspaceFileEntry
 import com.spatialworkbench.agentcore.json.jsonObject
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.Locale
+
+/**
+ * Stable sensitivity classification for a workspace-relative path.
+ *
+ * `skills` and every path beneath it (case-insensitive, Windows trailing dot/space aliases included, and
+ * paths that resolve into `skills/` through `.`/`..`) are [SENSITIVE_SKILLS] so the caller can
+ * elevate them to T3. Invalid, absolute, or escaping paths fail closed as [SENSITIVE_SKILLS].
+ */
+enum class WorkspacePathClass {
+    STANDARD,
+    SENSITIVE_SKILLS,
+}
+
+internal fun interface WorkspaceLinkDetector {
+    fun isLink(path: Path): Boolean
+}
+
+private object DefaultWorkspaceLinkDetector : WorkspaceLinkDetector {
+    override fun isLink(path: Path): Boolean {
+        if (Files.isSymbolicLink(path)) return true
+        val attrs = runCatching {
+            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        }.getOrNull() ?: return false
+        // Windows junctions are reparse points that NIO reports as `isOther` (often alongside
+        // `isDirectory`) under NOFOLLOW_LINKS, while `Files.isSymbolicLink` returns false.
+        return attrs.isSymbolicLink || attrs.isOther
+    }
+}
 
 /**
  * Strictly sandboxed UTF-8 file storage rooted inside app-private `<filesDir>/agent-workspace/`
- * so星澜 (Nova) can safely create, read, list, append, and delete notes, summaries, task plans,
+ * so 星澜 (Nova) can safely create, read, list, append, and delete notes, summaries, task plans,
  * and custom skill documents without ever escaping the sandbox boundary.
+ *
+ * Security guarantees:
+ * - Traversal (`..`), `.` segments, absolute paths, drive/UNC paths, NULs, ADS (`:`), Windows
+ *   trailing dot/space aliases, and reserved device names are rejected on every platform.
+ * - Symbolic links and junctions (Windows) are rejected at every path segment and excluded from
+ *   directory listings; writes are additionally checked against the real path of the nearest
+ *   existing ancestor, so a link pointing outside the root can never be written through.
+ * - [classifyPath] marks the entire `skills/` subtree as [WorkspacePathClass.SENSITIVE_SKILLS] for T3 elevation.
  */
-class SpatialWorkspaceSandbox(
+class SpatialWorkspaceSandbox internal constructor(
     private val rootDir: File,
+    private val linkDetector: WorkspaceLinkDetector,
 ) {
-    private fun ensureRoot(): File {
-        if (!rootDir.exists()) rootDir.mkdirs()
-        return rootDir.canonicalFile
+    constructor(rootDir: File) : this(rootDir, DefaultWorkspaceLinkDetector)
+
+    private fun ensureRoot(): Path {
+        val rawPath = rootDir.toPath()
+        if (!Files.exists(rawPath, LinkOption.NOFOLLOW_LINKS)) {
+            rootDir.mkdirs()
+        }
+        return runCatching { rawPath.toRealPath() }
+            .getOrElse { runCatching { rootDir.canonicalFile.toPath() }.getOrElse { rawPath.toAbsolutePath().normalize() } }
     }
 
-    private fun resolveSafe(relativePath: String, allowRoot: Boolean = false): Result<File> {
+    private fun resolveSafe(relativePath: String, allowRoot: Boolean = false): Result<Path> {
         val raw = relativePath.trim().replace('\\', '/')
         if (raw.isEmpty()) {
             return if (allowRoot) Result.success(ensureRoot())
             else Result.failure(IllegalArgumentException("Path must not be empty"))
         }
-        if (raw.startsWith("/") || raw.contains('\u0000') || Regex("^[A-Za-z]:").containsMatchIn(raw)) {
+        if (raw.startsWith("/") || raw.contains('\u0000') || DRIVE_PREFIX.containsMatchIn(raw)) {
             return Result.failure(SecurityException("Absolute or invalid path is not allowed: '$relativePath'"))
         }
         val segments = raw.split('/').filter { it.isNotEmpty() }
-        if (segments.any { it == ".." || it == "." }) {
-            return Result.failure(SecurityException("Path traversal ('..') is blocked inside workspace sandbox"))
+        if (segments.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Path must not be empty"))
+        }
+        for (segment in segments) {
+            if (segment == ".." || segment == ".") {
+                return Result.failure(SecurityException("Path traversal ('..') is blocked inside workspace sandbox"))
+            }
+            if (!isSafeSegment(segment)) {
+                return Result.failure(SecurityException("Ambiguous or reserved path segment is blocked: '$segment'"))
+            }
         }
         val root = ensureRoot()
-        val candidate = File(root, segments.joinToString(File.separator)).canonicalFile
-        val rootPath = root.toPath()
-        val candPath = candidate.toPath()
-        if (!candPath.startsWith(rootPath)) {
+        var current = root
+        for (segment in segments) {
+            current = current.resolve(segment)
+            if (linkDetector.isLink(current)) {
+                return Result.failure(SecurityException("Symbolic link or junction is blocked inside workspace sandbox"))
+            }
+        }
+        val realCandidate = resolveRealAllowMissing(current, root)
+            ?: return Result.failure(SecurityException("Resolved path escapes workspace sandbox"))
+        if (!realCandidate.startsWith(root)) {
             return Result.failure(SecurityException("Resolved path escapes workspace sandbox"))
         }
-        if (!allowRoot && candPath == rootPath) {
+        if (!allowRoot && realCandidate == root) {
             return Result.failure(IllegalArgumentException("Target must be a file inside workspace"))
         }
-        return Result.success(candidate)
+        return Result.success(realCandidate)
+    }
+
+    private fun resolveRealAllowMissing(candidate: Path, root: Path): Path? {
+        var existing: Path? = candidate
+        val missing = ArrayDeque<String>()
+        while (existing != null && !Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
+            val name = existing.fileName?.toString() ?: return null
+            missing.addFirst(name)
+            existing = existing.parent
+        }
+        if (existing == null) return null
+        val existingReal = runCatching { existing.toRealPath() }.getOrNull() ?: return null
+        if (!existingReal.startsWith(root)) return null
+        var resolved = existingReal
+        for (name in missing) {
+            resolved = resolved.resolve(name)
+        }
+        return resolved.normalize()
     }
 
     fun listFiles(subDir: String = ""): List<AcpWorkspaceFileEntry> {
         val root = ensureRoot()
-        val base = resolveSafe(subDir, allowRoot = true).getOrNull() ?: return emptyList()
+        val basePath = resolveSafe(subDir, allowRoot = true).getOrNull() ?: return emptyList()
+        val base = basePath.toFile()
         if (!base.exists() || !base.isDirectory) return emptyList()
-        val rootPath = root.toPath()
         val out = ArrayList<AcpWorkspaceFileEntry>()
         fun walk(dir: File, depth: Int) {
             if (depth > 4 || out.size >= MAX_LIST_ENTRIES) return
-            dir.listFiles()?.sortedBy { it.name.lowercase() }?.forEach { child ->
+            dir.listFiles()?.sortedBy { it.name.lowercase(Locale.ROOT) }?.forEach { child ->
                 if (out.size >= MAX_LIST_ENTRIES) return@forEach
-                val canonPath = runCatching { child.canonicalFile.toPath() }.getOrNull() ?: return@forEach
-                if (!canonPath.startsWith(rootPath)) return@forEach
-                val rel = rootPath.relativize(canonPath).toString().replace('\\', '/')
+                val childPath = child.toPath()
+                if (linkDetector.isLink(childPath)) return@forEach
+                val realPath = runCatching { childPath.toRealPath() }.getOrNull() ?: return@forEach
+                if (!realPath.startsWith(root)) return@forEach
+                val rel = root.relativize(realPath).toString().replace('\\', '/')
                 if (child.isDirectory) {
                     out += AcpWorkspaceFileEntry(
                         path = "$rel/",
@@ -81,9 +163,10 @@ class SpatialWorkspaceSandbox(
     }
 
     fun readFile(relativePath: String, maxChars: Int = 12_000): AcpActionOutcome {
-        val target = resolveSafe(relativePath).getOrElse { err ->
+        val targetPath = resolveSafe(relativePath).getOrElse { err ->
             return AcpActionOutcome(ok = false, summary = err.message ?: "Invalid path", error = "SANDBOX_PATH_DENIED")
         }
+        val target = targetPath.toFile()
         if (!target.exists() || !target.isFile) {
             return AcpActionOutcome(
                 ok = false,
@@ -115,9 +198,10 @@ class SpatialWorkspaceSandbox(
     }
 
     fun writeFile(relativePath: String, content: String, append: Boolean = false): AcpActionOutcome {
-        val target = resolveSafe(relativePath).getOrElse { err ->
+        val targetPath = resolveSafe(relativePath).getOrElse { err ->
             return AcpActionOutcome(ok = false, summary = err.message ?: "Invalid path", error = "SANDBOX_PATH_DENIED")
         }
+        val target = targetPath.toFile()
         val bytes = content.toByteArray(StandardCharsets.UTF_8)
         val existingLen = if (append && target.exists()) target.length() else 0L
         if (existingLen + bytes.size > MAX_FILE_BYTES) {
@@ -128,20 +212,23 @@ class SpatialWorkspaceSandbox(
             )
         }
         val root = ensureRoot()
-        if (!target.exists() && countFiles(root) >= MAX_TOTAL_FILES) {
+        if (!target.exists() && countFiles(root, root.toFile(), 0) >= MAX_TOTAL_FILES) {
             return AcpActionOutcome(
                 ok = false,
                 summary = "Workspace sandbox reached max file limit ($MAX_TOTAL_FILES)",
                 error = "WORKSPACE_QUOTA_REACHED",
             )
         }
-        target.parentFile?.mkdirs()
+        val parent = targetPath.parent
+        if (parent != null) {
+            Files.createDirectories(parent)
+        }
         if (append && target.exists()) {
             target.appendText(content, StandardCharsets.UTF_8)
         } else {
             target.writeText(content, StandardCharsets.UTF_8)
         }
-        val rel = root.toPath().relativize(target.canonicalFile.toPath()).toString().replace('\\', '/')
+        val rel = root.relativize(targetPath).toString().replace('\\', '/')
         return AcpActionOutcome(
             ok = true,
             summary = "${if (append) "Appended to" else "Saved"} '$rel' (${target.length()} bytes)",
@@ -156,7 +243,7 @@ class SpatialWorkspaceSandbox(
     fun deleteFile(relativePath: String): AcpActionOutcome {
         val target = resolveSafe(relativePath).getOrElse { err ->
             return AcpActionOutcome(ok = false, summary = err.message ?: "Invalid path", error = "SANDBOX_PATH_DENIED")
-        }
+        }.toFile()
         if (!target.exists()) {
             return AcpActionOutcome(ok = false, summary = "File '$relativePath' not found", error = "FILE_NOT_FOUND")
         }
@@ -171,9 +258,20 @@ class SpatialWorkspaceSandbox(
         )
     }
 
-    private fun countFiles(dir: File): Int {
+    private fun countFiles(root: Path, dir: File, depth: Int): Int {
+        if (depth > 5) return 0
         var count = 0
-        dir.walkTopDown().maxDepth(5).forEach { if (it.isFile) count++ }
+        dir.listFiles()?.forEach { child ->
+            val childPath = child.toPath()
+            if (linkDetector.isLink(childPath)) return@forEach
+            val realPath = runCatching { childPath.toRealPath() }.getOrNull() ?: return@forEach
+            if (!realPath.startsWith(root)) return@forEach
+            if (child.isDirectory) {
+                count += countFiles(root, child, depth + 1)
+            } else if (child.isFile) {
+                count += 1
+            }
+        }
         return count
     }
 
@@ -181,5 +279,55 @@ class SpatialWorkspaceSandbox(
         private const val MAX_FILE_BYTES = 256 * 1024L
         private const val MAX_TOTAL_FILES = 200
         private const val MAX_LIST_ENTRIES = 120
+
+        private val DRIVE_PREFIX = Regex("^[A-Za-z]:")
+        private val WINDOWS_RESERVED_NAMES = Regex(
+            "^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\\..*)?$",
+            RegexOption.IGNORE_CASE,
+        )
+        private val FORBIDDEN_SEGMENT_CHARS = setOf(':', '*', '?', '<', '>', '|', '"')
+
+        private fun isSafeSegment(segment: String): Boolean {
+            if (segment.endsWith('.') || segment.endsWith(' ')) return false
+            if (segment.any { it in FORBIDDEN_SEGMENT_CHARS }) return false
+            if (WINDOWS_RESERVED_NAMES.matches(segment)) return false
+            return true
+        }
+
+        /**
+         * Classify a workspace-relative path. `skills` and every path beneath it are always
+         * [WorkspacePathClass.SENSITIVE_SKILLS]; case, separators, leading `./`, `..` traversal,
+         * and Windows trailing dot/space aliases are normalized before classification, and
+         * invalid/absolute/escaping input fails closed as [WorkspacePathClass.SENSITIVE_SKILLS].
+         */
+        fun classifyPath(relativePath: String): WorkspacePathClass {
+            val segments = classificationSegments(relativePath) ?: return WorkspacePathClass.SENSITIVE_SKILLS
+            return if (segments.firstOrNull() == "skills") {
+                WorkspacePathClass.SENSITIVE_SKILLS
+            } else {
+                WorkspacePathClass.STANDARD
+            }
+        }
+
+        fun isSensitivePath(relativePath: String): Boolean =
+            classifyPath(relativePath) == WorkspacePathClass.SENSITIVE_SKILLS
+
+        private fun classificationSegments(raw: String): List<String>? {
+            val cleaned = raw.trim().replace('\\', '/')
+            if (cleaned.contains('\u0000') || cleaned.startsWith("/") || DRIVE_PREFIX.containsMatchIn(cleaned)) {
+                return null
+            }
+            val stack = ArrayList<String>()
+            for (part in cleaned.split('/')) {
+                if (part.isEmpty() || part == ".") continue
+                if (part == "..") {
+                    if (stack.isEmpty()) return null
+                    stack.removeAt(stack.size - 1)
+                } else {
+                    stack += part.trimEnd('.', ' ').lowercase(Locale.ROOT)
+                }
+            }
+            return stack
+        }
     }
 }

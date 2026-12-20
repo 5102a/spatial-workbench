@@ -134,6 +134,8 @@ interface SpatialUiBridge {
  */
 object SpatialAgentCoordinator {
     private const val TAG = "SpatialAgentCoordinator"
+    const val TUNNEL_ALPN: String = "aether-tunnel/1"
+    const val GATEWAY_ADDRESS: String = "127.0.0.1:17860"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -1179,6 +1181,7 @@ object SpatialAgentCoordinator {
         val relayUrls = activeRelayUrlSpec.ifBlank { paired.relayUrl }.trim()
         val relayTokens = activeRelayTokenSpec.trim()
         runCatching {
+            val loopbackHost = GATEWAY_ADDRESS.substringBefore(':')
             val session = client.core.connectTunnel(
                 hostId = paired.hostId.trim(),
                 directAddr = paired.directAddr.trim(),
@@ -1190,7 +1193,7 @@ object SpatialAgentCoordinator {
                     session.addLocalForward(
                         ruleId = p.toULong(),
                         listenPort = p.toUShort(),
-                        targetHost = "127.0.0.1",
+                        targetHost = loopbackHost,
                         targetPort = p.toUShort(),
                     )
                 }
@@ -1205,11 +1208,11 @@ object SpatialAgentCoordinator {
             llmTunnelHostId = paired.hostId.trim()
             val hostLabel = paired.hostName.ifBlank { paired.hostId.take(8) }
             val portList = ports.joinToString("/")
-            Log.i(TAG, "Opened E2EE QUIC local forward 127.0.0.1:$portList -> $hostLabel")
+            Log.i(TAG, "Opened E2EE QUIC (" + TUNNEL_ALPN + ") local forward $loopbackHost:$portList -> $hostLabel")
             _state.update {
                 it.copy(
                     llmTunnelActive = true,
-                    llmTunnelStatus = "QUIC 隧道 127.0.0.1:$portList → $hostLabel 已打通",
+                    llmTunnelStatus = "QUIC 隧道 $loopbackHost:$portList → $hostLabel 已打通",
                 )
             }
         }.onFailure { err ->
@@ -1241,7 +1244,7 @@ object SpatialAgentCoordinator {
     private fun isLoopbackPortReachable(port: Int): Boolean =
         runCatching {
             Socket().use { sock ->
-                sock.connect(InetSocketAddress("127.0.0.1", port), 250)
+                sock.connect(InetSocketAddress(GATEWAY_ADDRESS.substringBefore(':'), port), 250)
                 true
             }
         }.getOrDefault(false)

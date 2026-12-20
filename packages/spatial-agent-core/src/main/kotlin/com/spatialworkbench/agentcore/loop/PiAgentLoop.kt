@@ -71,8 +71,10 @@ data class PiAgentConfig(
     val maxTurns: Int = 8,
     val maxContextMessages: Int = 32,
     val llmConfig: LlmEndpointConfig = LlmEndpointConfig(),
+    val a2aBaselineVersion: String = A2A_BASELINE,
 ) {
     companion object {
+        const val A2A_BASELINE: String = "0.3.0"
         const val DEFAULT_SYSTEM_PROMPT =
             "你是「星澜（Nova）」，运行在 Pico Space Pro 空间工作台中的专业语音智能助手。" +
                 "语气自然、清晰、干练、平和，像真人播音助手自然交流，不要装可爱、不要堆砌语气词。" +

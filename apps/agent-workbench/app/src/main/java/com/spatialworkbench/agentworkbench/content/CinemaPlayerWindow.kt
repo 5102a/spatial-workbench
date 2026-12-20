@@ -183,7 +183,10 @@ fun CinemaPlayerWindow() {
                 mediaState = mediaState,
                 isZh = isZh,
                 onPick = pickLocalMedia,
-                onRetry = pickLocalMedia,
+                onRetry = {
+                    engine.retrySelection()
+                    pickLocalMedia()
+                },
                 onDismissError = { engine.dismissSelectionError() },
             )
 

@@ -79,6 +79,7 @@ import com.spatialworkbench.agentworkbench.input.InputSourceModality
 import com.spatialworkbench.agentworkbench.media.CinemaModeSession
 import com.spatialworkbench.agentworkbench.media.CinemaModeUi
 import com.spatialworkbench.agentworkbench.media.CinemaPlaybackEngine
+import com.spatialworkbench.agentworkbench.media.CinemaPlaybackMapping
 import com.spatialworkbench.agentworkbench.media.CinemaPresentationMode
 import com.spatialworkbench.agentworkbench.media.LocalMediaPickerAndroid
 import com.spatialworkbench.acp.AcpActionOutcome
@@ -449,14 +450,23 @@ fun HomePage() {
         if (restored.expandedTopDeck != SpatialWorkspaceStore.state.value.expandedTopDeck) {
             SpatialWorkspaceStore.dispatch(WorkspaceAction.ToggleExpandedTopDeck)
         }
-        if (restored.savedPlayback != null) {
+        restored.savedPlayback?.let { savedPlayback ->
+            // Publish the saved source/progress before restoring so a rejected local permission
+            // check cannot fall back to the default demo playback or overwrite the snapshot.
+            val restoredPlayback = CinemaPlaybackMapping.playbackFromSaved(
+                savedPlayback,
+                isPlaying = false,
+            ).copy(
+                theaterDimming = restored.theaterDimming,
+                audioDuckingEnabled = restored.audioDucking,
+            )
+            SpatialWorkspaceStore.dispatch(WorkspaceAction.UpdateCinemaState { restoredPlayback })
             engine.restoreSaved { uri ->
                 LocalMediaPickerAndroid.isLocalUriAuthorized(context, uri)
             }
-            val restoredMedia = engine.mediaState.value
             SpatialWorkspaceStore.dispatch(
                 WorkspaceAction.UpdateCinemaState {
-                    restoredMedia.playback.copy(
+                    engine.mediaState.value.playback.copy(
                         theaterDimming = restored.theaterDimming,
                         audioDuckingEnabled = restored.audioDucking,
                     )
@@ -536,6 +546,10 @@ fun HomePage() {
             if (event == Lifecycle.Event.ON_DESTROY) {
                 SpatialAgentCoordinator.setForegroundActive(false)
                 SpatialAgentCoordinator.abortCurrentRun()
+                if (CinemaModeSession.current().mode == CinemaPresentationMode.CINEMA) {
+                    CinemaModeUi.exitWithoutStageClose()
+                }
+                CinemaModeSession.reset()
                 SpatialWorkspaceStore.dispatch(WorkspaceAction.ExitStage)
                 CinemaPlaybackEngine.shutdown()
                 kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate).launch {

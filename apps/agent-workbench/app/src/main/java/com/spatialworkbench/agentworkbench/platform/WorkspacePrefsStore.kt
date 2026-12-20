@@ -212,9 +212,9 @@ object WorkspacePrefsStore {
             .putBoolean(KEY_LONG_PINCH_RIGHT_CLICK, state.longPinchRightClickEnabled)
             .putBoolean(KEY_HYBRID_OVERLAY_MODE, state.hybridOverlayMode)
             .apply {
-                val encodedPlayback = SavedPlaybackCodec.encode(
-                    com.spatialworkbench.agentworkbench.media.CinemaPlaybackMapping.savedFromPlayback(state.cinemaState),
-                )
+                val encodedPlayback = com.spatialworkbench.agentworkbench.media.CinemaPlaybackMapping
+                    .savedFromPlayback(state.cinemaState)
+                    ?.let(SavedPlaybackCodec::encode)
                 if (encodedPlayback != null) {
                     putString(KEY_CINEMA_MEDIA_SNAPSHOT, encodedPlayback)
                 } else {

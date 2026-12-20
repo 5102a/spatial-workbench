@@ -22,10 +22,12 @@ class CinemaMediaSession(
     fun current(): CinemaMediaState = state
 
     fun ensurePrepared() {
+        if (state.selection.error != null || state.status == PlaybackStatus.ERROR) return
         if (state.status == PlaybackStatus.IDLE) prepareCurrentSource()
     }
 
     fun prepareCurrentSource() {
+        if (state.selection.error != null) return
         state = state.copy(
             status = PlaybackStatus.PREPARING,
             selection = LocalMediaSelectionState(),
@@ -37,7 +39,13 @@ class CinemaMediaSession(
 
     fun selectLocalMedia(result: LocalMediaPickResult): CinemaMediaState {
         return when (val outcome = LocalMediaValidation.validatePick(result)) {
-            LocalMediaValidationOutcome.Cancelled -> state
+            LocalMediaValidationOutcome.Cancelled -> {
+                if (state.selection.inProgress) {
+                    state = state.copy(selection = state.selection.copy(inProgress = false))
+                    notifyState()
+                }
+                state
+            }
             is LocalMediaValidationOutcome.Rejected -> {
                 state = state.copy(
                     selection = LocalMediaSelectionState(
@@ -71,13 +79,16 @@ class CinemaMediaSession(
     }
 
     fun dismissSelectionError(): CinemaMediaState {
-        state = state.copy(selection = LocalMediaSelectionState())
+        state = state.copy(
+            selection = LocalMediaSelectionState(),
+            errorMessage = if (state.status == PlaybackStatus.ERROR) null else state.errorMessage,
+        )
         notifyState()
         return state
     }
 
     fun retrySelection(): CinemaMediaState {
-        state = state.copy(selection = LocalMediaSelectionState(inProgress = true))
+        state = state.copy(selection = state.selection.copy(inProgress = true))
         notifyState()
         return state
     }
@@ -99,6 +110,16 @@ class CinemaMediaSession(
                 errorMessage = null,
             )
             prepareSourceInternal(MediaSource.BuiltInDemo, pendingSeek = null)
+            notifyState()
+            return state
+        }
+        if (!LocalMediaValidation.isAllowedNetworkUrl(trimmed)) {
+            state = state.copy(
+                selection = LocalMediaSelectionState(
+                    error = LocalMediaSelectionError.INVALID_URI,
+                    detail = "Only http, https and rtsp network URLs are supported; no media was loaded.",
+                ),
+            )
             notifyState()
             return state
         }
@@ -248,8 +269,12 @@ class CinemaMediaSession(
             playback = state.playback.copy(
                 durationMs = if (duration > 0L) duration else state.playback.durationMs,
             ),
-            selection = LocalMediaSelectionState(),
-            errorMessage = null,
+            selection = if (state.selection.error == null) {
+                LocalMediaSelectionState()
+            } else {
+                state.selection.copy(inProgress = false)
+            },
+            errorMessage = if (state.selection.error == null) null else state.errorMessage,
         )
         val pending = pendingSeekMs
         pendingSeekMs = null
@@ -287,35 +312,15 @@ class CinemaMediaSession(
     }
 
     fun samplePosition(): CinemaMediaState {
-        if (!backendPrepared) return state
-        val position = runCatching { backend.currentPositionMs }.getOrNull() ?: return state
-        val duration = runCatching { backend.durationMs }.getOrNull() ?: 0L
-        val nextPosition = position.coerceAtLeast(0L)
-        val nextDuration = if (duration > 0L) duration else state.playback.durationMs
-        if (nextPosition == state.playback.positionMs && nextDuration == state.playback.durationMs) {
-            return state
-        }
-        state = state.copy(
-            playback = state.playback.copy(
-                positionMs = nextPosition,
-                durationMs = nextDuration,
-            ),
-        )
+        val before = state.playback
+        captureBackendPosition()
+        if (state.playback == before) return state
         notifyState()
         return state
     }
 
     fun saveSnapshot(): SavedPlaybackState {
-        if (backendPrepared) {
-            val position = runCatching { backend.currentPositionMs }.getOrNull()
-            val duration = runCatching { backend.durationMs }.getOrNull()
-            if (position != null && position.coerceAtLeast(0L) != state.playback.positionMs) {
-                state = state.copy(playback = state.playback.copy(positionMs = position.coerceAtLeast(0L)))
-            }
-            if (duration != null && duration > 0L && duration != state.playback.durationMs) {
-                state = state.copy(playback = state.playback.copy(durationMs = duration))
-            }
-        }
+        captureBackendPosition()
         val snapshot = CinemaPlaybackMapping.savedFromPlayback(state.playback, state.source)
         positionStore?.save(snapshot)
         return snapshot
@@ -331,13 +336,41 @@ class CinemaMediaSession(
         validateLocal: (String) -> Boolean = { true },
     ): CinemaMediaState {
         val source = saved.source
-        if (source is MediaSource.LocalDocument && !validateLocal(source.uri)) {
+        if (source is MediaSource.NetworkUrl && !LocalMediaValidation.isAllowedNetworkUrl(source.url)) {
+            val detail = "Saved network URL uses an unsupported scheme; choose a media source."
             state = state.copy(
+                status = PlaybackStatus.ERROR,
                 selection = LocalMediaSelectionState(
-                    error = LocalMediaSelectionError.URI_UNREADABLE,
-                    detail = "Saved local video access is no longer authorized; reselect the file.",
+                    error = LocalMediaSelectionError.INVALID_URI,
+                    detail = detail,
                 ),
+                errorMessage = detail,
             )
+            notifyState()
+            return state
+        }
+        if (source is MediaSource.LocalDocument && !validateLocal(source.uri)) {
+            val detail = "Saved local video access is no longer authorized; reselect the file."
+            val rejectedSelection = LocalMediaSelectionState(
+                error = LocalMediaSelectionError.URI_UNREADABLE,
+                detail = detail,
+            )
+            val playback = CinemaPlaybackMapping.playbackFromSaved(saved, isPlaying = false)
+            state = if (state.status == PlaybackStatus.IDLE && !backendPrepared) {
+                pendingSeekMs = null
+                state.copy(
+                    source = source,
+                    playback = playback,
+                    status = PlaybackStatus.ERROR,
+                    selection = rejectedSelection,
+                    errorMessage = detail,
+                )
+            } else {
+                state.copy(
+                    selection = rejectedSelection,
+                    errorMessage = detail,
+                )
+            }
             notifyState()
             return state
         }
@@ -363,10 +396,24 @@ class CinemaMediaSession(
         cinema: CinemaPlaybackState,
         validateLocal: (String) -> Boolean = { true },
     ): CinemaMediaState {
+        val playChanged = cinema.isPlaying != state.playback.isPlaying
+        if (playChanged && !cinema.isPlaying) {
+            captureBackendPosition()
+        }
         val current = state.playback
         var sourceChanged = false
         if (cinema.sourceUrl != current.sourceUrl) {
             val targetSource = CinemaPlaybackMapping.sourceFromUrl(cinema.sourceUrl, cinema.activeTitle)
+            if (targetSource == null) {
+                state = state.copy(
+                    selection = LocalMediaSelectionState(
+                        error = LocalMediaSelectionError.INVALID_URI,
+                        detail = "Unsupported media URL; only http, https and rtsp are allowed.",
+                    ),
+                )
+                notifyState()
+                return state
+            }
             if (targetSource is MediaSource.LocalDocument && !validateLocal(targetSource.uri)) {
                 state = state.copy(
                     selection = LocalMediaSelectionState(
@@ -390,7 +437,6 @@ class CinemaMediaSession(
         }
         val volumeChanged = cinema.volume.coerceIn(0f, 1f) != current.volume ||
             cinema.audioDuckingEnabled != current.audioDuckingEnabled
-        val playChanged = cinema.isPlaying != current.isPlaying
         val nextPlayback = state.playback.copy(
             volume = cinema.volume.coerceIn(0f, 1f),
             aspectRatio = cinema.aspectRatio,
@@ -423,6 +469,7 @@ class CinemaMediaSession(
             } else {
                 runCatching { backend.pause() }
                 state = state.copy(status = PlaybackStatus.PAUSED)
+                saveSnapshot()
             }
         }
         notifyState()
@@ -462,6 +509,22 @@ class CinemaMediaSession(
                     detail = message,
                 ),
             )
+        }
+    }
+
+    private fun captureBackendPosition() {
+        if (!backendPrepared) return
+        val position = runCatching { backend.currentPositionMs }.getOrNull()
+        val duration = runCatching { backend.durationMs }.getOrNull()
+        var playback = state.playback
+        if (position != null) {
+            playback = playback.copy(positionMs = position.coerceAtLeast(0L))
+        }
+        if (duration != null && duration > 0L) {
+            playback = playback.copy(durationMs = duration)
+        }
+        if (playback != state.playback) {
+            state = state.copy(playback = playback)
         }
     }
 

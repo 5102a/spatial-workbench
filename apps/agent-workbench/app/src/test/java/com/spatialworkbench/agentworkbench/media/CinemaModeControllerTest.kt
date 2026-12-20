@@ -129,6 +129,20 @@ class CinemaModeControllerTest {
     }
 
     @Test
+    fun resettingModeSessionClearsCinemaStateAndSavedLayout() {
+        val entered = CinemaModeController.enterCinema(workState())
+        CinemaModeSession.set(entered.modeState)
+        try {
+            assertEquals(CinemaPresentationMode.CINEMA, CinemaModeSession.current().mode)
+            assertNotNull(CinemaModeSession.current().savedLayout)
+        } finally {
+            CinemaModeSession.reset()
+        }
+        assertEquals(CinemaPresentationMode.WINDOW, CinemaModeSession.current().mode)
+        assertNull(CinemaModeSession.current().savedLayout)
+    }
+
+    @Test
     fun exitingCinemaRestoresPreviouslyActiveStageMode() {
         val work = WorkspaceReducer.reduce(
             workState(),

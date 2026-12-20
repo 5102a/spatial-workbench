@@ -74,6 +74,8 @@ sealed interface LocalMediaPickResult {
     ) : LocalMediaPickResult
 
     data class InvalidUri(val detail: String) : LocalMediaPickResult
+
+    data class PickerUnavailable(val detail: String) : LocalMediaPickResult
 }
 
 enum class LocalMediaSelectionError {
@@ -81,6 +83,7 @@ enum class LocalMediaSelectionError {
     URI_UNREADABLE,
     UNSUPPORTED_FORMAT,
     INVALID_URI,
+    PICKER_UNAVAILABLE,
 }
 
 data class LocalMediaSelectionState(
@@ -151,10 +154,28 @@ object LocalMediaValidation {
         "mp4", "m4v", "mkv", "webm", "mov", "3gp", "3g2", "avi", "ts", "m2ts",
         "mts", "flv", "wmv", "mpg", "mpeg", "ogv",
     )
+    private val ALLOWED_NETWORK_SCHEMES = setOf("http", "https", "rtsp", "rtsps")
 
     fun isContentUri(uri: String?): Boolean {
         val trimmed = uri?.trim().orEmpty()
         return trimmed.startsWith("content://") && trimmed.length > "content://".length
+    }
+
+    /**
+     * Only explicit network streaming schemes may reach MediaPlayer.setDataSource(String).
+     * Local files, content URIs, script/data schemes and whitespace/control characters fail closed.
+     */
+    fun isAllowedNetworkUrl(url: String?): Boolean {
+        val trimmed = url?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return false
+        val separator = trimmed.indexOf("://")
+        if (separator <= 0) return false
+        val scheme = trimmed.substring(0, separator).lowercase(Locale.ROOT)
+        if (scheme !in ALLOWED_NETWORK_SCHEMES) return false
+        val remainder = trimmed.substring(separator + 3)
+        val authority = remainder.substringBefore('/').substringBefore('?').substringBefore('#')
+        return authority.isNotBlank()
     }
 
     fun isSupportedVideo(mimeType: String?, displayName: String?, uri: String?): Boolean {
@@ -191,6 +212,10 @@ object LocalMediaValidation {
             LocalMediaSelectionError.INVALID_URI,
             result.detail.ifBlank { "Invalid local document URI" },
         )
+        is LocalMediaPickResult.PickerUnavailable -> LocalMediaValidationOutcome.Rejected(
+            LocalMediaSelectionError.PICKER_UNAVAILABLE,
+            result.detail.ifBlank { "Local media picker unavailable" },
+        )
         is LocalMediaPickResult.Authorized -> {
             val uri = result.uri.trim()
             val displayName = result.displayName.trim().ifBlank { "Local Video" }
@@ -222,15 +247,16 @@ sealed interface LocalMediaValidationOutcome {
 }
 
 object CinemaPlaybackMapping {
-    fun sourceFromUrl(sourceUrl: String, activeTitle: String): MediaSource {
+    fun sourceFromUrl(sourceUrl: String, activeTitle: String): MediaSource? {
         val trimmed = sourceUrl.trim()
         return when {
             trimmed.isEmpty() -> MediaSource.BuiltInDemo
-            trimmed.startsWith("content://") -> MediaSource.LocalDocument(
+            LocalMediaValidation.isContentUri(trimmed) -> MediaSource.LocalDocument(
                 uri = trimmed,
                 displayName = activeTitle.trim().ifBlank { "Local Video" },
             )
-            else -> MediaSource.NetworkUrl(trimmed)
+            LocalMediaValidation.isAllowedNetworkUrl(trimmed) -> MediaSource.NetworkUrl(trimmed)
+            else -> null
         }
     }
 
@@ -242,19 +268,21 @@ object CinemaPlaybackMapping {
 
     fun savedFromPlayback(
         playback: CinemaPlaybackState,
-        source: MediaSource? = null,
-    ): SavedPlaybackState {
-        val resolvedSource = source ?: sourceFromUrl(playback.sourceUrl, playback.activeTitle)
-        return SavedPlaybackState(
-            source = resolvedSource,
-            positionMs = playback.positionMs.coerceAtLeast(0L),
-            durationMs = playback.durationMs.coerceAtLeast(0L),
-            volume = playback.volume.coerceIn(0f, 1f),
-            isPlaying = playback.isPlaying,
-            theaterDimming = playback.theaterDimming,
-            audioDuckingEnabled = playback.audioDuckingEnabled,
-            aspectRatio = playback.aspectRatio,
-        )
+        source: MediaSource,
+    ): SavedPlaybackState = SavedPlaybackState(
+        source = source,
+        positionMs = playback.positionMs.coerceAtLeast(0L),
+        durationMs = playback.durationMs.coerceAtLeast(0L),
+        volume = playback.volume.coerceIn(0f, 1f),
+        isPlaying = playback.isPlaying,
+        theaterDimming = playback.theaterDimming,
+        audioDuckingEnabled = playback.audioDuckingEnabled,
+        aspectRatio = playback.aspectRatio,
+    )
+
+    fun savedFromPlayback(playback: CinemaPlaybackState): SavedPlaybackState? {
+        val source = sourceFromUrl(playback.sourceUrl, playback.activeTitle) ?: return null
+        return savedFromPlayback(playback, source)
     }
 
     fun playbackFromSaved(
@@ -285,7 +313,9 @@ object SavedPlaybackCodec {
         if (source is MediaSource.LocalDocument && !LocalMediaValidation.isContentUri(source.uri)) {
             return null
         }
-        if (source is MediaSource.NetworkUrl && source.url.isBlank()) return null
+        if (source is MediaSource.NetworkUrl && !LocalMediaValidation.isAllowedNetworkUrl(source.url)) {
+            return null
+        }
         val payload = jsonObject {
             put("version", VERSION)
             put("sourceKind", source.kind.name)
@@ -316,7 +346,7 @@ object SavedPlaybackCodec {
             MediaSourceKind.BUILTIN_DEMO.name -> MediaSource.BuiltInDemo
             MediaSourceKind.NETWORK_URL.name -> {
                 val trimmed = location.trim()
-                if (trimmed.isEmpty()) return null
+                if (!LocalMediaValidation.isAllowedNetworkUrl(trimmed)) return null
                 MediaSource.NetworkUrl(trimmed)
             }
             MediaSourceKind.LOCAL_DOCUMENT.name -> {

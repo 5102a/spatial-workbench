@@ -39,6 +39,7 @@ class CinemaPlaybackEngine private constructor(context: Context) {
     }
 
     fun ensurePrepared() {
+        if (session.current().selection.error != null) return
         session.syncFromWorkspace(SpatialWorkspaceStore.state.value.cinemaState) { uri ->
             LocalMediaPickerAndroid.isLocalUriAuthorized(appContext, uri)
         }
@@ -122,10 +123,6 @@ class CinemaPlaybackEngine private constructor(context: Context) {
 
     fun restoreSaved(validateLocal: (String) -> Boolean) {
         session.restoreSaved(validateLocal)
-    }
-
-    fun saveSnapshot() {
-        session.saveSnapshot()
     }
 
     fun onHostPause() {

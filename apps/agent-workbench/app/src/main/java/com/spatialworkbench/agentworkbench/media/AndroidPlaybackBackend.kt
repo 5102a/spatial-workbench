@@ -76,6 +76,15 @@ class AndroidPlaybackBackend(
     }
 
     override fun setSource(source: MediaSource) {
+        when (source) {
+            MediaSource.BuiltInDemo -> Unit
+            is MediaSource.NetworkUrl -> require(LocalMediaValidation.isAllowedNetworkUrl(source.url)) {
+                "Unsupported network media URL scheme"
+            }
+            is MediaSource.LocalDocument -> require(LocalMediaValidation.isContentUri(source.uri)) {
+                "Invalid local document URI"
+            }
+        }
         val mp = ensurePlayer()
         prepared = false
         lastPositionMs = 0L

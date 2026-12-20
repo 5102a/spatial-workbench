@@ -73,6 +73,46 @@ class SavedPlaybackCodecTest {
     }
 
     @Test
+    fun codecRejectsDisallowedNetworkSchemes() {
+        val base = SavedPlaybackState(
+            source = MediaSource.NetworkUrl("file:///sdcard/video.mp4"),
+            positionMs = 0L,
+            durationMs = 0L,
+            volume = 1f,
+            isPlaying = false,
+            theaterDimming = true,
+            audioDuckingEnabled = true,
+            aspectRatio = CinemaAspectRatio.WIDESCREEN_16_9,
+        )
+        assertNull(SavedPlaybackCodec.encode(base))
+        assertNull(
+            SavedPlaybackCodec.encode(
+                base.copy(source = MediaSource.NetworkUrl("content://docs/video.mp4")),
+            ),
+        )
+        for (scheme in listOf(
+            "file:///sdcard/x.mp4",
+            "content://docs/x.mp4",
+            "javascript:alert(1)",
+            "ftp://example.com/x.mp4",
+        )) {
+            val raw = """{"version":1,"sourceKind":"NETWORK_URL","sourceLocation":"$scheme","sourceDisplayName":"","sourceMimeType":"","positionMs":0,"durationMs":0,"volume":1,"isPlaying":false,"theaterDimming":true,"audioDuckingEnabled":true,"aspectRatio":"WIDESCREEN_16_9"}"""
+            assertNull("case $scheme", SavedPlaybackCodec.decode(raw))
+        }
+        for (url in listOf(
+            "http://example.com/a.mp4",
+            "https://example.com/a.mp4",
+            "rtsp://example.com/live",
+            "rtsps://example.com/live",
+        )) {
+            val saved = base.copy(source = MediaSource.NetworkUrl(url))
+            val encoded = SavedPlaybackCodec.encode(saved)
+            assertNotNull("case $url", encoded)
+            assertEquals("case $url", saved, SavedPlaybackCodec.decode(encoded!!))
+        }
+    }
+
+    @Test
     fun codecClampsVolumeAndPositionAndRejectsInvalidNumbers() {
         val raw = """{"version":1,"sourceKind":"NETWORK_URL","sourceLocation":"https://example.com/a.mp4","sourceDisplayName":"","sourceMimeType":"","positionMs":-5,"durationMs":1000,"volume":2.5,"isPlaying":false,"theaterDimming":true,"audioDuckingEnabled":false,"aspectRatio":"WIDESCREEN_16_9"}"""
         val decoded = SavedPlaybackCodec.decode(raw)

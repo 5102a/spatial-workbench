@@ -16,6 +16,132 @@ except ImportError:
 REPO = Path(__file__).resolve().parents[1]
 DOCS_WORKFLOW = REPO / ".github/workflows/docs.yml"
 ANDROID_WORKFLOW = REPO / ".github/workflows/android.yml"
+H1_SDK_COMMIT = "d08e1fda633a8ad3d09674634bfd5a9e56290613"
+H1_SDK_BASE_URL = (
+    "https://raw.githubusercontent.com/5102a/aether-desk/"
+    f"{H1_SDK_COMMIT}/sdk/android/maven/com/aetherdesk/aether-client-sdk/0.8.4"
+)
+# Upstream SHA256SUMS.txt records the Windows CRLF hash for .pom, whereas the
+# immutable Git blob served by raw.githubusercontent.com at H1_SDK_COMMIT uses LF.
+H1_SDK_POM_CRLF_SHA256 = (
+    "28567220ef0341b15f31181e1a0823b1fb7ef9e61e8dca35d89d548f078d3af8"
+)
+H1_SDK_POM_RAW_LF_SHA256 = (
+    "636f44cf0f1c6fe67c6948f28b3e2393d198fba44bf195867c8f8d1ea3d658f3"
+)
+H1_SDK_AAR_SHA256 = (
+    "b1ea910625662f50da6220f95f5456b9e446b0f370678c5e1f5232f2183dfce9"
+)
+H1_SDK_AAR_BYTES = "9019170"
+H1_SDK_MODULE_SHA256 = (
+    "dee70132c1565ae9fd1fa8647a15424311b3b1b3b1e684dc392a6efd2102fc5e"
+)
+H1_SDK_DOWNLOAD_STEP_NAME = (
+    "Download pinned Aether SDK 0.8.4 from aether-desk static dir"
+)
+H1_SDK_PREFLIGHT_STEP_NAME = "Preflight mavenLocal Aether SDK dependency"
+H1_SDK_FORBIDDEN_AUTH_PATTERNS = (
+    ("secrets.", re.compile(r"\bsecrets\.")),
+    ("GH_TOKEN", re.compile(r"\bGH_TOKEN\b")),
+    ("GITHUB_TOKEN", re.compile(r"\bGITHUB_TOKEN\b")),
+    ("Authorization", re.compile(r"\bAuthorization\b", re.IGNORECASE)),
+)
+H1_SDK_FORBIDDEN_BYPASS_PATTERNS = (
+    ("|| true", re.compile(r"\|\|\s*true\b")),
+    ("2>/dev/null", re.compile(r"2>\s*/dev/null\b")),
+    ("exit 0", re.compile(r"^\s*exit\s+0\b", re.MULTILINE)),
+)
+
+
+def validate_android_h1_sdk_pin(raw_text):
+    """Return structural or anti-bypass violations for the H1 SDK pin step."""
+    errors = []
+    for label, pattern in H1_SDK_FORBIDDEN_AUTH_PATTERNS:
+        if pattern.search(raw_text):
+            errors.append(f"android workflow must not reference credential token: {label}")
+
+    document = parse_yaml(raw_text)
+    jobs = document.get("jobs", {})
+    android_job = jobs.get("android")
+    if not isinstance(android_job, dict):
+        return errors + ["missing android job"]
+
+    steps = android_job.get("steps", [])
+    download_index = next(
+        (
+            index
+            for index, step in enumerate(steps)
+            if isinstance(step, dict) and step.get("name") == H1_SDK_DOWNLOAD_STEP_NAME
+        ),
+        None,
+    )
+    preflight_index = next(
+        (
+            index
+            for index, step in enumerate(steps)
+            if isinstance(step, dict) and step.get("name") == H1_SDK_PREFLIGHT_STEP_NAME
+        ),
+        None,
+    )
+    if download_index is None:
+        return errors + [f"missing step: {H1_SDK_DOWNLOAD_STEP_NAME}"]
+    if preflight_index is None:
+        return errors + [f"missing step: {H1_SDK_PREFLIGHT_STEP_NAME}"]
+    if download_index >= preflight_index:
+        errors.append("H1 SDK download step must run before Preflight step")
+
+    step = steps[download_index]
+    if "continue-on-error" in step:
+        errors.append("H1 SDK download step must not set continue-on-error")
+    if "if" in step:
+        errors.append("H1 SDK download step must not be conditional")
+
+    env = step.get("env")
+    if not isinstance(env, dict):
+        errors.append("H1 SDK download step must declare pinned env constants")
+        env = {}
+
+    if env.get("AETHER_SDK_COMMIT") != H1_SDK_COMMIT:
+        errors.append("AETHER_SDK_COMMIT must pin exact commit SHA")
+    if env.get("AETHER_SDK_BASE_URL") != H1_SDK_BASE_URL:
+        errors.append("AETHER_SDK_BASE_URL must pin exact raw aether-desk static dir URL")
+    if env.get("EXPECTED_POM_SHA256") != H1_SDK_POM_RAW_LF_SHA256:
+        errors.append("EXPECTED_POM_SHA256 must pin raw LF Git blob SHA-256")
+    if env.get("EXPECTED_POM_SHA256") == H1_SDK_POM_CRLF_SHA256:
+        errors.append("EXPECTED_POM_SHA256 must not use CRLF SHA256SUMS hash")
+    if env.get("EXPECTED_AAR_SHA256") != H1_SDK_AAR_SHA256:
+        errors.append("EXPECTED_AAR_SHA256 must pin authoritative AAR SHA-256")
+    if str(env.get("EXPECTED_AAR_BYTES", "")) != H1_SDK_AAR_BYTES:
+        errors.append("EXPECTED_AAR_BYTES must pin authoritative AAR byte size")
+    if env.get("EXPECTED_MODULE_SHA256") != H1_SDK_MODULE_SHA256:
+        errors.append("EXPECTED_MODULE_SHA256 must pin exact module SHA-256")
+
+    run = step.get("run")
+    if not isinstance(run, str):
+        return errors + ["H1 SDK download step must define a shell run script"]
+
+    for required_token in (
+        "set -euo pipefail",
+        "$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.8.4",
+        "curl -fsS",
+        "sha256sum",
+        "aether-client-sdk-0.8.4.pom",
+        "aether-client-sdk-0.8.4.aar",
+        "aether-client-sdk-0.8.4.module",
+        "$EXPECTED_POM_SHA256",
+        "$EXPECTED_AAR_SHA256",
+        "$EXPECTED_MODULE_SHA256",
+        "::error::H1_SDK_PIN_MISMATCH",
+        "exit 1",
+    ):
+        if required_token not in run:
+            errors.append(f"H1 SDK download script missing required token: {required_token}")
+
+    for label, pattern in H1_SDK_FORBIDDEN_BYPASS_PATTERNS:
+        if pattern.search(run):
+            errors.append(f"H1 SDK download script contains forbidden bypass pattern: {label}")
+
+    return errors
 
 
 def embedded_scripts(text):
@@ -203,6 +329,69 @@ class WorkflowStaticTest(unittest.TestCase):
         scripts = embedded_scripts(raw_text)
         self.assertEqual(len(scripts), 1)
         compile(scripts[0], "android-embedded-0.py", "exec")
+
+    def test_android_workflow_pins_public_aether_sdk_download_before_preflight(self):
+        raw_text = ANDROID_WORKFLOW.read_text(encoding="utf-8")
+        self.assertEqual(validate_android_h1_sdk_pin(raw_text), [])
+        self.assertIn(H1_SDK_COMMIT, raw_text)
+        self.assertIn(H1_SDK_BASE_URL, raw_text)
+        self.assertIn(H1_SDK_POM_RAW_LF_SHA256, raw_text)
+        self.assertIn(H1_SDK_AAR_SHA256, raw_text)
+        self.assertIn(H1_SDK_MODULE_SHA256, raw_text)
+        self.assertNotIn(H1_SDK_POM_CRLF_SHA256, raw_text)
+
+    def test_h1_sdk_pin_validator_rejects_tampered_workflows(self):
+        baseline = ANDROID_WORKFLOW.read_text(encoding="utf-8")
+        cases = {
+            "missing_download_step": baseline.replace(
+                H1_SDK_DOWNLOAD_STEP_NAME, "Other step"
+            ),
+            "wrong_commit": baseline.replace(H1_SDK_COMMIT, "0" * 40),
+            "wrong_aar_sha": baseline.replace(H1_SDK_AAR_SHA256, "a" * 64),
+            "crlf_pom_sha": baseline.replace(
+                H1_SDK_POM_RAW_LF_SHA256, H1_SDK_POM_CRLF_SHA256
+            ),
+            "wrong_module_sha": baseline.replace(H1_SDK_MODULE_SHA256, "b" * 64),
+            "swallow_or_true": baseline.replace(
+                "exit 1\n            fi\n          }",
+                "exit 1 || true\n            fi\n          }",
+            ),
+            "stderr_dev_null": baseline.replace(
+                "curl -fsS", "curl -fsS 2>/dev/null"
+            ),
+            "continue_on_error": baseline.replace(
+                "        id: download_aether_sdk\n",
+                "        id: download_aether_sdk\n        continue-on-error: true\n",
+            ),
+            "secrets_reference": baseline.replace(
+                "curl -fsS", 'curl -fsS -H "X-Key: ${{ secrets.SDK_KEY }}"'
+            ),
+            "github_token_reference": baseline.replace(
+                "curl -fsS", 'curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN"'
+            ),
+        }
+        for label, mutated in cases.items():
+            with self.subTest(case=label):
+                self.assertNotEqual(mutated, baseline)
+                self.assertTrue(
+                    validate_android_h1_sdk_pin(mutated),
+                    f"expected mutation {label} to fail validation",
+                )
+
+        # Moving download step after preflight must also fail.
+        download_marker = f"      - name: {H1_SDK_DOWNLOAD_STEP_NAME}\n"
+        preflight_marker = f"      - name: {H1_SDK_PREFLIGHT_STEP_NAME}\n"
+        gradle_marker = "      - name: Run Gradle unit tests, lint and assembleDebug\n"
+        download_pos = baseline.index(download_marker)
+        preflight_pos = baseline.index(preflight_marker)
+        gradle_pos = baseline.index(gradle_marker)
+        reordered = (
+            baseline[:download_pos]
+            + baseline[preflight_pos:gradle_pos]
+            + baseline[download_pos:preflight_pos]
+            + baseline[gradle_pos:]
+        )
+        self.assertTrue(validate_android_h1_sdk_pin(reordered))
 
 
 class CompleteTest(unittest.TestCase):

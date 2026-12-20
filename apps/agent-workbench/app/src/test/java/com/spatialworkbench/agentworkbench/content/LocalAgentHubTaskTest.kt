@@ -275,6 +275,72 @@ class LocalAgentHubTaskTest {
         )
         assertNull(
             AgentHubLocalTaskCodec.decode(
+                """{"schema":1,"tasks":[{"taskId":"a"}],"bindings":[]}""",
+            ),
+        )
+        assertNull(
+            AgentHubLocalTaskCodec.decode(
+                """{"schema":1,"tasks":[{"taskId":"a","synthetic":null}],"bindings":[]}""",
+            ),
+        )
+        assertNull(
+            AgentHubLocalTaskCodec.decode(
+                """{"schema":1,"tasks":[{"taskId":"a","synthetic":"true"}],"bindings":[]}""",
+            ),
+        )
+        assertNull(
+            AgentHubLocalTaskCodec.decode(
+                """{"schema":1.5,"tasks":[],"bindings":[]}""",
+            ),
+        )
+        assertNull(
+            AgentHubLocalTaskCodec.decode(
+                """{"schema":1,"tasks":[{"taskId":"a","synthetic":true,"updatedAtUnixMs":1.5}],"bindings":[]}""",
+            ),
+        )
+        assertNull(
+            AgentHubLocalTaskCodec.decode(
+                """{"schema":1,"tasks":[{"taskId":"a","synthetic":true,"updatedAtUnixMs":1.0}],"bindings":[]}""",
+            ),
+        )
+        assertNull(
+            AgentHubLocalTaskCodec.decode(
+                """{"schema":1,"tasks":[{"taskId":"a","synthetic":true,"updatedAtUnixMs":1e3}],"bindings":[]}""",
+            ),
+        )
+        assertNull(
+            AgentHubLocalTaskCodec.decode(
+                """{"schema":1,"tasks":[{"taskId":"a","synthetic":true,"updatedAtUnixMs":1e999}],"bindings":[]}""",
+            ),
+        )
+        assertNull(
+            AgentHubLocalTaskCodec.decode(
+                """{"schema":1,"tasks":[{"taskId":"a","synthetic":true,"updatedAtUnixMs":9223372036854775808}],"bindings":[]}""",
+            ),
+        )
+        assertNull(
+            AgentHubLocalTaskCodec.decode(
+                """{"schema":1,"tasks":[{"taskId":"a","synthetic":true,"updatedAtUnixMs":"NaN"}],"bindings":[]}""",
+            ),
+        )
+        assertNull(
+            AgentHubLocalTaskCodec.decode(
+                """{"schema":1,"tasks":[{"taskId":"a","synthetic":true,"expiresAtUnixMs":-1.25}],"bindings":[]}""",
+            ),
+        )
+        assertNull(
+            AgentHubLocalTaskCodec.decode(
+                """{"schema":1,"tasks":[{"taskId":"a","synthetic":true,"expiresAtUnixMs":-9223372036854775809}],"bindings":[]}""",
+            ),
+        )
+        val boundaryIntegers = AgentHubLocalTaskCodec.decode(
+            """{"schema":1,"tasks":[{"taskId":"a","synthetic":true,"updatedAtUnixMs":9007199254740993,"expiresAtUnixMs":-9007199254740993}],"bindings":[]}""",
+        )
+        assertNotNull(boundaryIntegers)
+        assertEquals(9007199254740993L, boundaryIntegers!!.tasks.single().updatedAtUnixMs)
+        assertEquals(-9007199254740993L, boundaryIntegers.tasks.single().expiresAtUnixMs)
+        assertNull(
+            AgentHubLocalTaskCodec.decode(
                 """{"schema":1,"tasks":[{"taskId":"a"},{"taskId":"a"}],"bindings":[]}""",
             ),
         )
@@ -315,7 +381,7 @@ class LocalAgentHubTaskTest {
         )
 
         val missingFields = AgentHubLocalTaskCodec.decode(
-            """{"schema":1,"tasks":[{"taskId":"b"}],"bindings":[]}""",
+            """{"schema":1,"tasks":[{"taskId":"b","synthetic":true}],"bindings":[]}""",
         )
         assertNotNull(missingFields)
         assertEquals(AgentHubAgentStatus.UNKNOWN, resolve(missingFields!!.tasks.single()))
@@ -412,8 +478,8 @@ class LocalAgentHubTaskTest {
         assertTrue(uiSource.contains("\${entry.marker}"))
         assertTrue(uiSource.contains("\${artifact.marker}"))
         assertTrue(uiCode.contains("approvalSheetState.items.size"))
-        assertTrue(uiSource.contains("SpatialApprovalHost"))
-        assertTrue(uiSource.contains("SpatialApprovalSheet"))
+        assertFalse(containsIdentifier(uiCode, "SpatialApprovalHost"))
+        assertFalse(containsIdentifier(uiCode, "SpatialApprovalSheet"))
         listOf(
             "approvalSheetController",
             "ApprovalBroker",
@@ -457,6 +523,65 @@ class LocalAgentHubTaskTest {
             "src/main/java/com/spatialworkbench/agentworkbench/content/SpatialApprovalSheet.kt",
         ).readText()
         assertTrue(sheetSource.contains("VOICE_APPROVAL_FORBIDDEN"))
+    }
+
+    private fun introducesApprovalEntry(code: String): Boolean =
+        listOf(
+            "SpatialApprovalHost",
+            "SpatialApprovalSheet",
+            "rememberSpatialApprovalHost",
+            "SpatialApprovalController",
+            "approvalSheetController",
+            "ApprovalHost",
+        ).any { containsIdentifier(code, it) }
+
+    @Test
+    fun localTaskSurfaceReusesExistingApprovalOverlayWithoutNewEntryPoints() {
+        val uiSource = locateAppFile(
+            "src/main/java/com/spatialworkbench/agentworkbench/content/LocalAgentHubTasksUi.kt",
+        ).readText()
+        val uiCode = stripKotlinCommentsAndStrings(uiSource)
+        assertTrue(uiCode.contains("approvalSheetState: ApprovalSheetUiState"))
+        assertTrue(uiCode.contains("approvalSheetState.items.size"))
+        assertFalse(introducesApprovalEntry(uiCode))
+        assertFalse(uiCode.contains("ApprovalSheetUiState("))
+        // The raw source mentions the overlay only in KDoc; the code never hosts one itself.
+        assertTrue(uiSource.contains("SpatialApprovalHost"))
+        assertTrue(uiSource.contains("SpatialApprovalSheet"))
+        assertFalse(uiCode.contains("SpatialApprovalHost"))
+        assertFalse(uiCode.contains("SpatialApprovalSheet"))
+        // Non-vacuous negative detector: adding any approval entry flips it to true.
+        assertTrue(
+            introducesApprovalEntry(
+                uiCode + "\n@Composable fun FakeEntry(state: Any) { SpatialApprovalHost(state) }",
+            ),
+        )
+        assertTrue(
+            introducesApprovalEntry(
+                uiCode + "\n@Composable fun FakeSheet(state: Any) { SpatialApprovalSheet(state) }",
+            ),
+        )
+
+        val homeCode = stripKotlinCommentsAndStrings(
+            locateAppFile(
+                "src/main/java/com/spatialworkbench/agentworkbench/content/HomePage.kt",
+            ).readText(),
+        )
+        assertEquals(1, Regex("""\brememberSpatialApprovalHost\s*\(""").findAll(homeCode).count())
+        assertEquals(1, Regex("""\bSpatialApprovalHost\s*\(""").findAll(homeCode).count())
+        assertTrue(homeCode.contains("approvalSheetState = approvalHost.sheetState"))
+        assertTrue(homeCode.contains("AgentAndA2aSettingsSection(strings = strings, approvalSheetState = approvalSheetState)"))
+
+        val hubCode = stripKotlinCommentsAndStrings(
+            locateAppFile(
+                "src/main/java/com/spatialworkbench/agentworkbench/content/AgentVoiceAndHubUi.kt",
+            ).readText(),
+        )
+        assertTrue(
+            Regex(
+                """AgentHubLocalTasksSection\(\s*strings = strings,\s*approvalSheetState = approvalSheetState,\s*nowUnixMs = approvalNowUnixMs,\s*\)""",
+            ).containsMatchIn(hubCode),
+        )
     }
 
     private companion object {

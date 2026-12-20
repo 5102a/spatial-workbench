@@ -297,6 +297,17 @@ data class AgentHubLocalTaskSnapshot(
  */
 object AgentHubLocalTaskCodec {
     const val SCHEMA_VERSION: Int = 1
+    private val STRICT_INTEGER_LITERAL: Regex = Regex("""-?(?:0|[1-9][0-9]*)""")
+
+    /**
+     * Strict integer field parser: only canonical JSON integer literals that fit in [Long] are
+     * accepted. Fractions, exponents, out-of-range values and non-finite forms fail closed.
+     */
+    private fun strictLong(field: JsonNumber): Long? {
+        val raw = field.rawText ?: return null
+        if (!STRICT_INTEGER_LITERAL.matches(raw)) return null
+        return raw.toLongOrNull()
+    }
 
     fun encode(snapshot: AgentHubLocalTaskSnapshot): String {
         val tasks = snapshot.tasks.map { task ->
@@ -344,8 +355,8 @@ object AgentHubLocalTaskCodec {
         } catch (_: JsonParseException) {
             return null
         }
-        val schema = (root["schema"] as? JsonNumber)?.asInt() ?: return null
-        if (schema != SCHEMA_VERSION) return null
+        val schema = (root["schema"] as? JsonNumber)?.let { strictLong(it) } ?: return null
+        if (schema != SCHEMA_VERSION.toLong()) return null
         val taskArray = root.arr("tasks") ?: return null
         val bindingArray = root.arr("bindings") ?: return null
         val tasks = ArrayList<AgentHubLocalTask>()
@@ -366,12 +377,12 @@ object AgentHubLocalTaskCodec {
             }
             val updatedAt = when (val field = obj["updatedAtUnixMs"]) {
                 null, JsonNull -> null
-                is JsonNumber -> field.asLong()
+                is JsonNumber -> strictLong(field) ?: return null
                 else -> return null
             }
             val expiresAt = when (val field = obj["expiresAtUnixMs"]) {
                 null, JsonNull -> null
-                is JsonNumber -> field.asLong()
+                is JsonNumber -> strictLong(field) ?: return null
                 else -> return null
             }
             val offline = when (val field = obj["offline"]) {
@@ -380,7 +391,6 @@ object AgentHubLocalTaskCodec {
                 else -> return null
             }
             val synthetic = when (val field = obj["synthetic"]) {
-                null, JsonNull -> true
                 is JsonBool -> field.value
                 else -> return null
             }

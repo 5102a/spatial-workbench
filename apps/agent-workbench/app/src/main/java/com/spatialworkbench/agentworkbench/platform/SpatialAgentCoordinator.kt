@@ -47,6 +47,7 @@ import com.spatialworkbench.agentworkbench.streaming.AetherTargetValidator
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -88,6 +89,45 @@ data class AgentChatEntry(
     val isError: Boolean = false,
 )
 
+/**
+ * Normalized A2A task state for the Agent Hub status matrix.
+ *
+ * Wire ids mirror the frozen A2A task states (`submitted`, `working`, `input-required`,
+ * `completed`, `failed`, `canceled`). Any null, blank or unrecognized wire value maps to
+ * [UNKNOWN] so the UI never renders an unverified state as success or completion.
+ */
+enum class A2aTaskState(val wireId: String) {
+    SUBMITTED("submitted"),
+    WORKING("working"),
+    INPUT_REQUIRED("input-required"),
+    COMPLETED("completed"),
+    FAILED("failed"),
+    CANCELED("canceled"),
+    UNKNOWN("unknown"),
+    ;
+
+    val isTerminal: Boolean
+        get() = this == COMPLETED || this == FAILED || this == CANCELED
+
+    val isSuccess: Boolean
+        get() = this == COMPLETED
+
+    val needsAttention: Boolean
+        get() = this == INPUT_REQUIRED
+
+    val isRecoverable: Boolean
+        get() = this == FAILED || this == CANCELED
+
+    companion object {
+        fun fromWire(value: String?): A2aTaskState {
+            val normalized = value?.trim()?.lowercase(Locale.ROOT)
+            if (normalized.isNullOrEmpty()) return UNKNOWN
+            if (normalized == "cancelled") return CANCELED
+            return entries.firstOrNull { it != UNKNOWN && it.wireId == normalized } ?: UNKNOWN
+        }
+    }
+}
+
 data class AgentCoordinatorUiState(
     val settings: AgentRuntimeSettings = AgentRuntimeSettings(),
     val messages: List<AgentChatEntry> = listOf(
@@ -117,6 +157,7 @@ data class AgentCoordinatorUiState(
     val remoteTaskReply: String? = null,
     val remoteTaskError: String? = null,
     val remoteTaskAgentId: String? = null,
+    val remoteTaskState: A2aTaskState = A2aTaskState.UNKNOWN,
     val lastTestStatus: String? = null,
 )
 
@@ -1296,6 +1337,7 @@ object SpatialAgentCoordinator {
                 remoteTaskReply = null,
                 remoteTaskError = null,
                 remoteTaskAgentId = null,
+                remoteTaskState = A2aTaskState.UNKNOWN,
             )
         }
     }
@@ -1316,6 +1358,7 @@ object SpatialAgentCoordinator {
                         remoteTaskReply = null,
                         remoteTaskError = error,
                         remoteTaskAgentId = cleanAgentId,
+                        remoteTaskState = A2aTaskState.FAILED,
                     )
                 }
             }
@@ -1335,6 +1378,7 @@ object SpatialAgentCoordinator {
                 remoteTaskReply = null,
                 remoteTaskError = null,
                 remoteTaskAgentId = cleanAgentId,
+                remoteTaskState = A2aTaskState.WORKING,
                 selectedRemoteAgentId = cleanAgentId,
                 selectedRemotePeerId = cleanPeerRef ?: it.selectedRemotePeerId,
             )
@@ -1359,8 +1403,8 @@ object SpatialAgentCoordinator {
                     result != null -> result
                     cancelled -> AcpA2aTaskResult(
                         ok = false,
-                        state = "cancelled",
-                        error = "Remote A2A task cancelled",
+                        state = "canceled",
+                        error = "Remote A2A task canceled",
                     )
                     else -> AcpA2aTaskResult(
                         ok = false,
@@ -1368,6 +1412,11 @@ object SpatialAgentCoordinator {
                         error = "Remote A2A task failed",
                     )
                 }
+                val finalState = A2aTaskState.fromWire(finalResult.state)
+                val isAwaitingApproval = finalState == A2aTaskState.INPUT_REQUIRED
+                val isFailed = finalState == A2aTaskState.FAILED ||
+                    finalState == A2aTaskState.UNKNOWN ||
+                    finalResult.error == "REMOTE_CONTROL_DISABLED"
                 val reply = finalResult.replyText?.trim()?.takeIf { it.isNotEmpty() }
                 val error = finalResult.error?.trim()?.takeIf { it.isNotEmpty() }
                 val owned = remoteTaskGate.finish(lease) {
@@ -1378,41 +1427,75 @@ object SpatialAgentCoordinator {
                         cur.copy(
                             remoteTaskRunning = false,
                             remoteTaskReply = if (selectionMatches) {
-                                if (finalResult.ok) reply else null
+                                val replyState = finalState == A2aTaskState.COMPLETED ||
+                                    finalState == A2aTaskState.SUBMITTED ||
+                                    finalState == A2aTaskState.WORKING ||
+                                    isAwaitingApproval
+                                if (replyState) reply else null
                             } else {
                                 cur.remoteTaskReply
                             },
                             remoteTaskError = if (selectionMatches) {
-                                if (finalResult.ok) null else (error ?: "Remote A2A task failed")
+                                if (isFailed) (error ?: "Remote A2A task failed") else null
                             } else {
                                 cur.remoteTaskError
                             },
                             remoteTaskAgentId = if (selectionMatches) cleanAgentId else cur.remoteTaskAgentId,
+                            remoteTaskState = if (selectionMatches) finalState else cur.remoteTaskState,
                         )
                     }
                 }
                 if (owned) {
-                    if (finalResult.ok) {
-                        appendChat(
-                            AgentChatEntry(
-                                role = AgentMessageRole.A2A_REMOTE,
-                                text = reply ?: if (isZh) "远端 Agent 已完成任务。" else "Remote agent completed the task.",
-                                meta = "A2A · $cleanAgentId",
-                            ),
-                        )
-                    } else {
-                        appendChat(
-                            AgentChatEntry(
-                                role = AgentMessageRole.A2A_REMOTE,
-                                text = if (error == "REMOTE_CONTROL_DISABLED") {
-                                    if (isZh) "本机已关闭远端控制策略，未发送任务。" else "Local remote-control policy is disabled; task was not sent."
-                                } else {
-                                    (error ?: "Remote A2A task failed")
-                                },
-                                meta = "A2A · $cleanAgentId",
-                                isError = true,
-                            ),
-                        )
+                    when {
+                        finalState == A2aTaskState.COMPLETED || (finalResult.ok && !isFailed) -> {
+                            appendChat(
+                                AgentChatEntry(
+                                    role = AgentMessageRole.A2A_REMOTE,
+                                    text = reply ?: if (isZh) "远端 Agent 已完成任务。" else "Remote agent completed the task.",
+                                    meta = if (finalState == A2aTaskState.COMPLETED) {
+                                        "A2A · $cleanAgentId"
+                                    } else {
+                                        "A2A · $cleanAgentId · ${finalState.wireId}"
+                                    },
+                                ),
+                            )
+                        }
+                        isAwaitingApproval -> {
+                            appendChat(
+                                AgentChatEntry(
+                                    role = AgentMessageRole.A2A_REMOTE,
+                                    text = reply ?: if (isZh) {
+                                        "远端任务等待人工审批（input-required）。"
+                                    } else {
+                                        "Remote task is waiting for human approval (input-required)."
+                                    },
+                                    meta = "A2A · $cleanAgentId · ${A2aTaskState.INPUT_REQUIRED.wireId}",
+                                ),
+                            )
+                        }
+                        finalState == A2aTaskState.CANCELED -> {
+                            appendChat(
+                                AgentChatEntry(
+                                    role = AgentMessageRole.A2A_REMOTE,
+                                    text = if (isZh) "远端任务已取消。" else "Remote task was canceled.",
+                                    meta = "A2A · $cleanAgentId · ${A2aTaskState.CANCELED.wireId}",
+                                ),
+                            )
+                        }
+                        else -> {
+                            appendChat(
+                                AgentChatEntry(
+                                    role = AgentMessageRole.A2A_REMOTE,
+                                    text = if (error == "REMOTE_CONTROL_DISABLED") {
+                                        if (isZh) "本机已关闭远端控制策略，未发送任务。" else "Local remote-control policy is disabled; task was not sent."
+                                    } else {
+                                        (error ?: "Remote A2A task failed")
+                                    },
+                                    meta = "A2A · $cleanAgentId",
+                                    isError = true,
+                                ),
+                            )
+                        }
                     }
                 }
             }
@@ -1668,35 +1751,8 @@ object SpatialAgentCoordinator {
         }
     }
 
-    private fun parseA2aRpcReply(ok: Boolean, jsonRpcBody: String, transportError: String?): AcpA2aTaskResult {
-        if (!ok) {
-            return AcpA2aTaskResult(ok = false, state = "failed", error = transportError ?: "Remote A2A call failed")
-        }
-        val parsed = runCatching { MiniJson.parseObject(jsonRpcBody) }.getOrNull()
-            ?: return AcpA2aTaskResult(ok = true, state = "completed", replyText = jsonRpcBody)
-        parsed.obj("error")?.let { errObj ->
-            return AcpA2aTaskResult(
-                ok = false,
-                state = "failed",
-                error = errObj.str("message") ?: "A2A error ${errObj.int("code")}",
-            )
-        }
-        val res = parsed.obj("result") ?: return AcpA2aTaskResult(ok = true, state = "completed", replyText = jsonRpcBody)
-        val taskId = res.str("id").orEmpty()
-        val status = res.obj("status")
-        val state = status?.str("state") ?: "completed"
-        val replyText = status?.obj("message")?.arr("parts")?.items.orEmpty()
-            .mapNotNull { (it as? JsonObject)?.str("text") }
-            .joinToString("\n")
-            .ifBlank { jsonRpcBody.take(400) }
-        return AcpA2aTaskResult(
-            ok = state != "failed",
-            taskId = taskId,
-            state = state,
-            replyText = replyText,
-            error = if (state == "failed") replyText else null,
-        )
-    }
+    private fun parseA2aRpcReply(ok: Boolean, jsonRpcBody: String, transportError: String?): AcpA2aTaskResult =
+        parseA2aTaskRpcReply(ok, jsonRpcBody, transportError)
 
     private fun syncRemoteAgentsIntoWorkspace(remoteAgents: List<AcpRemoteAgentSummary>) {
         val existing = SpatialWorkspaceStore.state.value.agents.filterNot { it.id.startsWith("a2a:") }
@@ -1916,4 +1972,53 @@ object SpatialAgentCoordinator {
             st.copy(messages = (st.messages + entry).takeLast(36))
         }
     }
+}
+
+/**
+ * Pure A2A JSON-RPC reply normalizer used by [SpatialAgentCoordinator]. Kept top-level so JVM
+ * unit tests can exercise the state matrix without initializing the Android main looper.
+ *
+ * `input-required` means the remote task is waiting for local approval; it is not success.
+ * `submitted`/`working` remain accepted (async in-flight) for the ACP tool envelope, while the
+ * Agent Hub state matrix tracks the exact normalized state. Unrecognized or blank states
+ * normalize to [A2aTaskState.UNKNOWN] and are never reported as success.
+ */
+internal fun parseA2aTaskRpcReply(ok: Boolean, jsonRpcBody: String, transportError: String?): AcpA2aTaskResult {
+    if (!ok) {
+        return AcpA2aTaskResult(ok = false, state = "failed", error = transportError ?: "Remote A2A call failed")
+    }
+    val parsed = runCatching { MiniJson.parseObject(jsonRpcBody) }.getOrNull()
+        ?: return AcpA2aTaskResult(ok = true, state = "completed", replyText = jsonRpcBody)
+    parsed.obj("error")?.let { errObj ->
+        return AcpA2aTaskResult(
+            ok = false,
+            state = "failed",
+            error = errObj.str("message") ?: "A2A error ${errObj.int("code")}",
+        )
+    }
+    val res = parsed.obj("result") ?: return AcpA2aTaskResult(ok = true, state = "completed", replyText = jsonRpcBody)
+    val taskId = res.str("id").orEmpty()
+    val status = res.obj("status")
+    val rawState = status?.str("state") ?: "completed"
+    val taskState = A2aTaskState.fromWire(rawState)
+    val replyText = status?.obj("message")?.arr("parts")?.items.orEmpty()
+        .mapNotNull { (it as? JsonObject)?.str("text") }
+        .joinToString("\n")
+        .ifBlank { jsonRpcBody.take(400) }
+    val accepted = taskState == A2aTaskState.COMPLETED ||
+        taskState == A2aTaskState.SUBMITTED ||
+        taskState == A2aTaskState.WORKING
+    return AcpA2aTaskResult(
+        ok = accepted,
+        taskId = taskId,
+        state = taskState.wireId,
+        replyText = replyText,
+        error = when (taskState) {
+            A2aTaskState.FAILED -> replyText
+            A2aTaskState.INPUT_REQUIRED -> "APPROVAL_REQUIRED_ON_HOST"
+            A2aTaskState.CANCELED -> "Remote A2A task canceled"
+            A2aTaskState.UNKNOWN -> "Unrecognized A2A task state: $rawState"
+            else -> null
+        },
+    )
 }

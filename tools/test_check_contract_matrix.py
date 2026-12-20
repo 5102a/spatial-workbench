@@ -14,6 +14,7 @@ try:
         A2A_METHODS,
         ACP_COMMAND_COUNT,
         ACP_COMMANDS,
+        ACP_HITL_CAPABILITY,
         ACP_PROTOCOL,
         AETHER_SDK_VERSION,
         GATEWAY_ADDRESS,
@@ -28,6 +29,7 @@ except ImportError:
         A2A_METHODS,
         ACP_COMMAND_COUNT,
         ACP_COMMANDS,
+        ACP_HITL_CAPABILITY,
         ACP_PROTOCOL,
         AETHER_SDK_VERSION,
         GATEWAY_ADDRESS,
@@ -51,6 +53,7 @@ aether-client-sdk = {{ group = "com.aetherdesk", name = "aether-client-sdk", ver
 def acp_source(
     commands,
     protocol=ACP_PROTOCOL,
+    capability=ACP_HITL_CAPABILITY,
     bridge=True,
     bridge_style="real",
 ):
@@ -80,15 +83,24 @@ def acp_source(
 package com.spatialworkbench.acp
 
 class SpatialAcpRegistry {{
-    fun catalogJson(): JsonObject = jsonObject {{
-        put("protocol", "{protocol}")
-        put("count", commands.size)
-        putArray("tools", commands.values.map {{ cmd ->
-            jsonObject {{
-                put("name", cmd.spec.name)
-            }}
-        }})
+    fun catalogJson(
+        ctx: ExecutionContext,
+        protocolVersion: String = "{protocol}",
+    ): JsonObject {{
+        val visible = commands.values.filter {{ policyEngine.isVisibleTo(ctx, it.spec.name) }}
+        return jsonObject {{
+            put("protocol", protocolVersion)
+            put("count", visible.size)
+            putStringArray("capabilities", listOf("{capability}"))
+            putArray("tools", visible.map {{ cmd ->
+                jsonObject {{
+                    put("name", cmd.spec.name)
+                }}
+            }})
+        }}
     }}
+
+    fun catalogJson(): JsonObject = catalogJson(ExecutionContext.unverifiedRemotePeer())
 
     private fun register(
         name: String,
@@ -2106,24 +2118,284 @@ class SpatialAgentCoordinator {}
         self.assertEqual(item["status"], "drift")
         self.assertEqual(item["missing"], ["tasks/cancel"])
 
+    def test_acp_protocol_accepts_qualified_string_explicit_lambda_and_extra_capabilities(self):
+        source = acp_source(ACP_COMMANDS).replace(
+            'protocolVersion: String = "spatial-acp/1.1"',
+            'protocolVersion: kotlin.String = "spatial-acp/1.1"',
+            1,
+        ).replace(
+            "{ policyEngine.isVisibleTo(ctx, it.spec.name) }",
+            "{ cmd -> policyEngine.isVisibleTo(ctx, cmd.spec.name) }",
+            1,
+        ).replace(
+            'listOf("urn:spatial-workbench:hitl:v1")',
+            'listOf("urn:spatial-workbench:base:v1", "urn:spatial-workbench:hitl:v1")',
+            1,
+        ).replace(
+            "return jsonObject {",
+            'val decoy = jsonObject { put("protocol", "spatial-acp/1.0") }\n        return jsonObject {',
+            1,
+        )
+        self.write(
+            "packages/spatial-acp/src/main/kotlin/com/spatialworkbench/acp/SpatialAcpRegistry.kt",
+            source,
+        )
+        report = build_report(self.root)
+        self.assertTrue(report.ok, report.errors())
+        self.assertEqual(self.status(report, "contract.acp.protocol")["status"], "ok")
+        self.assertEqual(self.status(report, "contract.acp.selfDescription")["status"], "ok")
+        self.assertEqual(self.status(report, "contract.acp.commands")["count"], ACP_COMMAND_COUNT)
+
+    def test_acp_protocol_rejects_drifts_and_decoys(self):
+        base = acp_source(ACP_COMMANDS)
+        cases = {
+            "downgraded_default_1_0": base.replace(
+                'protocolVersion: String = "spatial-acp/1.1"',
+                'protocolVersion: String = "spatial-acp/1.0"',
+                1,
+            ),
+            "bumped_default_2_0": base.replace(
+                'protocolVersion: String = "spatial-acp/1.1"',
+                'protocolVersion: String = "spatial-acp/2.0"',
+                1,
+            ),
+            "missing_default": base.replace(
+                'protocolVersion: String = "spatial-acp/1.1"',
+                "protocolVersion: String",
+                1,
+            ),
+            "nullable_protocol_param": base.replace(
+                'protocolVersion: String = "spatial-acp/1.1"',
+                'protocolVersion: String? = "spatial-acp/1.1"',
+                1,
+            ),
+            "missing_put_protocol": base.replace(
+                '            put("protocol", protocolVersion)\n',
+                "",
+                1,
+            ),
+            "hardcoded_1_0_put": base.replace(
+                'put("protocol", protocolVersion)',
+                'put("protocol", "spatial-acp/1.0")',
+                1,
+            ),
+            "hardcoded_1_1_put_bypasses_param": base.replace(
+                'put("protocol", protocolVersion)',
+                'put("protocol", "spatial-acp/1.1")',
+                1,
+            ),
+            "comment_decoy_put_protocol": base.replace(
+                'put("protocol", protocolVersion)',
+                '// put("protocol", protocolVersion)',
+                1,
+            ),
+            "string_decoy_put_protocol": base.replace(
+                'put("protocol", protocolVersion)',
+                'val decoy = "put(\\"protocol\\", protocolVersion)"',
+                1,
+            ),
+            "dead_branch_put_protocol": base.replace(
+                'put("protocol", protocolVersion)',
+                'if (false) { put("protocol", protocolVersion) }',
+                1,
+            ),
+            "nested_if_true_protocol_override": base.replace(
+                'put("protocol", protocolVersion)',
+                'put("protocol", protocolVersion)\n            if (true) { put("protocol", "spatial-acp/1.0") }',
+                1,
+            ),
+            "missing_capability": base.replace(
+                '            putStringArray("capabilities", listOf("urn:spatial-workbench:hitl:v1"))\n',
+                "",
+                1,
+            ),
+            "wrong_capability_version": base.replace(
+                "urn:spatial-workbench:hitl:v1",
+                "urn:spatial-workbench:hitl:v0",
+                1,
+            ),
+            "comment_decoy_capability": base.replace(
+                'putStringArray("capabilities", listOf("urn:spatial-workbench:hitl:v1"))',
+                '// putStringArray("capabilities", listOf("urn:spatial-workbench:hitl:v1"))',
+                1,
+            ),
+            "string_decoy_capability": base.replace(
+                'putStringArray("capabilities", listOf("urn:spatial-workbench:hitl:v1"))',
+                'val decoy = "urn:spatial-workbench:hitl:v1"',
+                1,
+            ),
+            "decoy_ctx_overload_with_1_0": base.replace(
+                "    fun catalogJson(",
+                '    fun catalogJson(ctx: ExecutionContext, protocolVersion: String = "spatial-acp/1.0", legacy: Boolean): JsonObject {\n'
+                '        return jsonObject { put("protocol", protocolVersion) }\n'
+                '    }\n\n'
+                '    fun catalogJson(',
+                1,
+            ),
+            "missing_ctx_execution_context_param": base.replace(
+                "ctx: ExecutionContext,",
+                "ctx: Any,",
+                1,
+            ),
+        }
+        for label, source in cases.items():
+            with self.subTest(case=label):
+                self.assertNotEqual(source, base)
+                self.write(
+                    "packages/spatial-acp/src/main/kotlin/com/spatialworkbench/acp/SpatialAcpRegistry.kt",
+                    source,
+                )
+                report = build_report(self.root)
+                self.assertFalse(report.ok)
+                self.assertEqual(self.status(report, "contract.acp.protocol")["status"], "drift")
+
+    def test_acp_self_description_rejects_mismatch_unfiltered_and_decoys(self):
+        base = acp_source(ACP_COMMANDS)
+        cases = {
+            "count_commands_size": base.replace(
+                'put("count", visible.size)',
+                'put("count", commands.size)',
+                1,
+            ),
+            "count_literal_31": base.replace(
+                'put("count", visible.size)',
+                'put("count", 31)',
+                1,
+            ),
+            "tools_commands_values_map": base.replace(
+                'putArray("tools", visible.map',
+                'putArray("tools", commands.values.map',
+                1,
+            ),
+            "missing_is_visible_filter": base.replace(
+                "val visible = commands.values.filter { policyEngine.isVisibleTo(ctx, it.spec.name) }",
+                "val visible = commands.values",
+                1,
+            ),
+            "constant_true_filter": base.replace(
+                "policyEngine.isVisibleTo(ctx, it.spec.name)",
+                "true",
+                1,
+            ),
+            "constant_not_false_filter": base.replace(
+                "policyEngine.isVisibleTo(ctx, it.spec.name)",
+                "!false",
+                1,
+            ),
+            "or_true_bypass_filter": base.replace(
+                "policyEngine.isVisibleTo(ctx, it.spec.name)",
+                "policyEngine.isVisibleTo(ctx, it.spec.name) || true",
+                1,
+            ),
+            "true_or_bypass_filter": base.replace(
+                "policyEngine.isVisibleTo(ctx, it.spec.name)",
+                "true || policyEngine.isVisibleTo(ctx, it.spec.name)",
+                1,
+            ),
+            "comment_decoy_filter": base.replace(
+                "policyEngine.isVisibleTo(ctx, it.spec.name)",
+                "/* policyEngine.isVisibleTo(ctx, it.spec.name) */ true",
+                1,
+            ),
+            "string_decoy_visible_decl": base.replace(
+                "val visible = commands.values.filter { policyEngine.isVisibleTo(ctx, it.spec.name) }",
+                'val decoy = "val visible = commands.values.filter { policyEngine.isVisibleTo(ctx, it.spec.name) }"\n'
+                "        val visible = commands.values",
+                1,
+            ),
+            "mutable_var_visible": base.replace(
+                "val visible = commands.values.filter { policyEngine.isVisibleTo(ctx, it.spec.name) }",
+                "var visible = commands.values.filter { policyEngine.isVisibleTo(ctx, it.spec.name) }",
+                1,
+            ),
+            "reassigned_visible": base.replace(
+                "return jsonObject {",
+                "visible = commands.values\n        return jsonObject {",
+                1,
+            ),
+            "shadowed_visible_inside_json_object": base.replace(
+                'put("count", visible.size)',
+                'val visible = emptyList<Any>()\n            put("count", visible.size)',
+                1,
+            ),
+            "dead_branch_visible_decl": base.replace(
+                "val visible = commands.values.filter { policyEngine.isVisibleTo(ctx, it.spec.name) }",
+                "if (false) { val visible = commands.values.filter { policyEngine.isVisibleTo(ctx, it.spec.name) } }",
+                1,
+            ),
+            "chained_visible_filter": base.replace(
+                "val visible = commands.values.filter { policyEngine.isVisibleTo(ctx, it.spec.name) }",
+                "val visible = commands.values.filter { policyEngine.isVisibleTo(ctx, it.spec.name) }.plus(commands.values)",
+                1,
+            ),
+            "chained_tools_take_zero": base.replace(
+                "            })\n        }\n    }",
+                "            }.take(0))\n        }\n    }",
+                1,
+            ),
+            "nested_if_true_count_override": base.replace(
+                'put("count", visible.size)',
+                'put("count", visible.size)\n            if (true) { put("count", commands.size) }',
+                1,
+            ),
+            "shadowed_ctx": base.replace(
+                "val visible = commands.values.filter { policyEngine.isVisibleTo(ctx, it.spec.name) }",
+                "val ctx = ExecutionContext.localAgent()\n        val visible = commands.values.filter { policyEngine.isVisibleTo(ctx, it.spec.name) }",
+                1,
+            ),
+            "chained_return_json_object": base.replace(
+                "        }\n    }\n\n    fun catalogJson(): JsonObject",
+                '        }.apply { put("count", commands.size) }\n    }\n\n    fun catalogJson(): JsonObject',
+                1,
+            ),
+        }
+        for label, source in cases.items():
+            with self.subTest(case=label):
+                self.assertNotEqual(source, base)
+                self.write(
+                    "packages/spatial-acp/src/main/kotlin/com/spatialworkbench/acp/SpatialAcpRegistry.kt",
+                    source,
+                )
+                report = build_report(self.root)
+                self.assertFalse(report.ok)
+                self.assertEqual(
+                    self.status(report, "contract.acp.selfDescription")["status"],
+                    "drift",
+                )
+
+    def test_acp_absent_catalog_reports_missing(self):
+        source = acp_source(ACP_COMMANDS)
+        start = source.index("    fun catalogJson(")
+        end = source.index("    private fun register(")
+        self.write(
+            "packages/spatial-acp/src/main/kotlin/com/spatialworkbench/acp/SpatialAcpRegistry.kt",
+            source[:start] + source[end:],
+        )
+        report = build_report(self.root)
+        self.assertFalse(report.ok)
+        self.assertEqual(self.status(report, "contract.acp.catalog")["status"], "missing")
+        self.assertEqual(self.status(report, "contract.acp.selfDescription")["status"], "missing")
+
     def test_repository_reports_exact_merged_status(self):
         repo = Path(__file__).resolve().parents[1]
         report = build_report(repo)
         statuses = {item["id"]: item["status"] for item in report.items}
         self.assertEqual(len(report.items), 17)
         self.assertFalse(report.ok)
-        # PR #38 (origin/main 882ac39) changed SpatialAcpRegistry.catalogJson:
-        # default protocolVersion moved spatial-acp/1.0 -> spatial-acp/1.1 and
-        # count moved commands.size -> visible.size. These two drifts are real
-        # production changes pending baseline reconciliation, not parser gaps.
+        # Path B explicitly bumped the ACP contract baseline to spatial-acp/1.1
+        # with caller-scoped visible filtering per PR #38 (882ac39, source
+        # commit a91048e) and hitl_design.md:439-441,462. Three M1 frozen
+        # constants remain genuinely missing.
         expected_ok = {
             "contract.a2a.directAcp",
             "contract.a2a.jsonRpcMethods",
             "contract.a2a.jsonRpcVersion",
+            "contract.acp.commands",
+            "contract.acp.protocol",
+            "contract.acp.selfDescription",
             "contract.agentHub.acpBridge",
             "contract.agentHub.sdkDeclarations",
             "contract.android.workflow",
-            "contract.acp.commands",
             "contract.gradle.aetherSdk",
             "contract.mcp.jsonRpcVersion",
             "contract.mcp.methods",
@@ -2131,8 +2403,6 @@ class SpatialAgentCoordinator {}
             "contract.mcp.sessionHeader",
         }
         expected_non_ok = {
-            "contract.acp.protocol": "drift",
-            "contract.acp.selfDescription": "drift",
             "contract.a2a.baselineVersion": "missing",
             "contract.tunnel.alpn": "missing",
             "contract.gateway.loopback": "missing",

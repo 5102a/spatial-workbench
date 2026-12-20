@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -78,10 +79,16 @@ class SpaceLayoutRestoreTest {
         assertEquals(first, layout.window(WorkspaceContainerId.MAIN_PLANAR)?.objectId)
 
         // Reordering a backing collection must not change the window-to-object binding.
+        var bound = applied(SpaceLayoutOps.bindWindow(layout, "second", sameTitleOtherSource)).layout
+        bound = applied(SpaceLayoutOps.bindWindow(bound, "third", sameSourceOtherId)).layout
         val reordered = listOf(sameSourceOtherId, first, sameTitleOtherSource)
-        assertEquals(first, reordered[1])
-        assertEquals("vault-a", layout.window(WorkspaceContainerId.MAIN_PLANAR)?.objectId?.source)
-        assertEquals("doc-1", layout.window(WorkspaceContainerId.MAIN_PLANAR)?.objectId?.id)
+        val containerByObjectKey = bound.windows.associate { it.objectId.stableKey to it.containerId }
+        assertEquals(
+            listOf("third", WorkspaceContainerId.MAIN_PLANAR, "second"),
+            reordered.map { containerByObjectKey.getValue(it.stableKey) },
+        )
+        assertEquals("vault-a", bound.window(WorkspaceContainerId.MAIN_PLANAR)?.objectId?.source)
+        assertEquals("doc-1", bound.window(WorkspaceContainerId.MAIN_PLANAR)?.objectId?.id)
 
         rejected(
             SpaceLayoutOps.bindWindow(layout, "second", first),
@@ -823,5 +830,269 @@ class SpaceLayoutRestoreTest {
         assertEquals(snapshot.playback, reentry.playback)
         assertFalse(reentry.autoPlay)
         assertFalse(reentry.decisionAutoApproved)
+    }
+
+    @Test
+    fun structureRejectsOpenAndClosedContainerOrObjectConflicts() {
+        val (layout, _) = twoWindowLayout()
+        val closed = applied(SpaceLayoutOps.closeWindow(layout, "cinema")).layout
+        val closedRecord = closed.closedWindows.single()
+        assertTrue(closed.isValidStructure)
+
+        val conflictingContainer = closed.copy(
+            windows = closed.windows + BoundWindow(
+                containerId = closedRecord.containerId,
+                objectId = objectId("other-doc"),
+                rect = WindowRect(10, 10, 400, 300),
+            ),
+        )
+        assertFalse(conflictingContainer.isValidStructure)
+        assertEquals(
+            SpaceDecodeFailure.INVALID_STRUCTURE,
+            (SpaceLayoutCodec.decode(SpaceLayoutCodec.encode(conflictingContainer)) as SpaceLayoutDecodeResult.Degraded).reason,
+        )
+
+        val conflictingObject = closed.copy(
+            windows = closed.windows + BoundWindow(
+                containerId = "reopened",
+                objectId = closedRecord.objectId,
+                rect = WindowRect(10, 10, 400, 300),
+            ),
+        )
+        assertFalse(conflictingObject.isValidStructure)
+        assertEquals(
+            SpaceDecodeFailure.INVALID_STRUCTURE,
+            (SpaceLayoutCodec.decode(SpaceLayoutCodec.encode(conflictingObject)) as SpaceLayoutDecodeResult.Degraded).reason,
+        )
+
+        // A snapshot carrying a conflicting layout decodes as degraded, never Decoded.
+        val snapshot = SpaceLeaveSnapshotFactory.capture(
+            snapshotId = "leave-conflict",
+            trigger = SpaceLeaveTrigger.FOCUS_LOST,
+            sceneId = "scene:cave",
+            nowMs = 1_000L,
+            layout = closed,
+        )
+        val conflictingSnapshot = snapshot.copy(layout = conflictingObject)
+        val decoded = SpaceSnapshotCodec.decode(SpaceSnapshotCodec.encode(conflictingSnapshot))
+        assertEquals(SpaceDecodeFailure.INVALID_STRUCTURE, (decoded as SpaceSnapshotDecodeResult.Degraded).reason)
+    }
+
+    @Test
+    fun initialRejectsInvalidPrimaryObjectAndContainer() {
+        assertThrows(IllegalArgumentException::class.java) {
+            SpaceLayout.initial(SpatialObjectId(SpatialObjectKind.DOCUMENT, " ", "doc-1"))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            SpaceLayout.initial(SpatialObjectId(SpatialObjectKind.DOCUMENT, "vault", " "))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            SpaceLayout.initial(objectId("doc-1"), containerId = " ")
+        }
+        val layout = SpaceLayout.initial(objectId("doc-1"))
+        assertEquals(WorkspaceContainerId.MAIN_PLANAR, layout.primaryContainerId)
+        assertTrue(layout.isValidStructure)
+    }
+
+    @Test
+    fun bindWindowRejectsInvalidBoundsContainerAndObject() {
+        val primary = objectId("architect", SpatialObjectKind.AGENT_SESSION, "workspace")
+        val invalidBoundsLayout = SpaceLayout(
+            bounds = SpaceLayoutBounds(width = 0, height = 0),
+            windows = emptyList(),
+        )
+        rejected(
+            SpaceLayoutOps.bindWindow(invalidBoundsLayout, "second", objectId("doc")),
+            SpaceLayoutRejection.INVALID_BOUNDS,
+        )
+        val layout = SpaceLayout.initial(primary)
+        rejected(
+            SpaceLayoutOps.bindWindow(layout, " ", objectId("doc")),
+            SpaceLayoutRejection.INVALID_CONTAINER,
+        )
+        rejected(
+            SpaceLayoutOps.bindWindow(layout, "second", SpatialObjectId(SpatialObjectKind.DOCUMENT, " ", "doc")),
+            SpaceLayoutRejection.INVALID_OBJECT,
+        )
+        rejected(
+            SpaceLayoutOps.bindWindow(layout, "second", SpatialObjectId(SpatialObjectKind.DOCUMENT, "vault", " ")),
+            SpaceLayoutRejection.INVALID_OBJECT,
+        )
+        assertEquals(1, layout.windows.size)
+        assertTrue(layout.isValidStructure)
+    }
+
+    @Test
+    fun offlineReentryDegradesExpiredAndIncompleteSnapshotsAndHoldsPendingDecision() {
+        val (snapshot, available) = sampleSnapshot(withPendingDecision = true, nowMs = 1_000L, ttlMs = 1_000L)
+        val held = SpaceReentryEngine.reenter(
+            SpaceReentrySession(),
+            SpaceReentryRequest(snapshot, ReentryAvailability.OFFLINE, available, nowMs = 2_000L),
+        ).outcome
+        assertEquals(ReentryStatus.OFFLINE_RETAINED, held.status)
+        assertFalse(held.online)
+        assertEquals(snapshot.pendingDecision, held.pendingDecision)
+        assertFalse(held.decisionAutoApproved)
+        assertFalse(held.autoPlay)
+        assertTrue(held.layout.windows.isEmpty())
+        assertEquals(
+            listOf(
+                SpaceReentryEffect.SURFACE_OFFLINE,
+                SpaceReentryEffect.RETAIN_SNAPSHOT,
+                SpaceReentryEffect.HOLD_PENDING_DECISION,
+            ),
+            held.effects,
+        )
+
+        val expired = SpaceReentryEngine.reenter(
+            SpaceReentrySession(),
+            SpaceReentryRequest(snapshot, ReentryAvailability.OFFLINE, available, nowMs = 2_001L),
+        ).outcome
+        assertEquals(ReentryStatus.DEGRADED_SAFE_DEFAULT, expired.status)
+        assertEquals(ReentryDegradeReason.SNAPSHOT_EXPIRED, expired.degradedReason)
+        assertFalse(expired.online)
+        assertNull(expired.pendingDecision)
+        assertTrue(expired.effects.isEmpty())
+        assertEquals(snapshot, expired.retainedSnapshot)
+
+        val incomplete = snapshot.copy(snapshotId = " ")
+        val incompleteOutcome = SpaceReentryEngine.reenter(
+            SpaceReentrySession(),
+            SpaceReentryRequest(incomplete, ReentryAvailability.OFFLINE, available, nowMs = 1_500L),
+        ).outcome
+        assertEquals(ReentryStatus.DEGRADED_SAFE_DEFAULT, incompleteOutcome.status)
+        assertEquals(ReentryDegradeReason.SNAPSHOT_INCOMPLETE, incompleteOutcome.degradedReason)
+        assertFalse(incompleteOutcome.online)
+        assertNull(incompleteOutcome.pendingDecision)
+        assertTrue(incompleteOutcome.effects.isEmpty())
+    }
+
+    @Test
+    fun reentryCacheKeyEscapesSeparatorsAndInvalidatesOnAvailabilityOrExpiryChange() {
+        val (baseSnapshot, available) = sampleSnapshot(nowMs = 1_000L, ttlMs = 1_000L)
+        val pipeA = baseSnapshot.copy(snapshotId = "a|b", sceneId = "c")
+        val pipeB = baseSnapshot.copy(snapshotId = "a", sceneId = "b|c")
+        val firstRequest = SpaceReentryRequest(pipeA, ReentryAvailability.ONLINE, available, nowMs = 1_500L)
+        val first = SpaceReentryEngine.reenter(SpaceReentrySession(), firstRequest)
+        assertTrue(first.ledgerAppended)
+        assertEquals(ReentryStatus.RESTORED, first.outcome.status)
+        assertFalse(first.outcome.alreadyApplied)
+
+        // Escaped key fields keep pipe-bearing ids from colliding with a different split.
+        val second = SpaceReentryEngine.reenter(
+            first.session,
+            SpaceReentryRequest(pipeB, ReentryAvailability.ONLINE, available, nowMs = 1_500L),
+        )
+        assertTrue(second.ledgerAppended)
+        assertFalse(second.outcome.alreadyApplied)
+        assertEquals(ReentryStatus.RESTORED, second.outcome.status)
+        assertEquals(2, second.session.ledger.size)
+        assertEquals(listOf("a|b", "a"), second.session.ledger.map { it.snapshotId })
+
+        val repeated = SpaceReentryEngine.reenter(second.session, firstRequest)
+        assertFalse(repeated.ledgerAppended)
+        assertTrue(repeated.outcome.alreadyApplied)
+        assertTrue(repeated.outcome.effects.isEmpty())
+
+        // A changed available-object set recomputes instead of reusing the cached outcome.
+        val fewerObjects = SpaceReentryEngine.reenter(
+            second.session,
+            SpaceReentryRequest(pipeA, ReentryAvailability.ONLINE, setOf(available.first()), nowMs = 1_500L),
+        )
+        assertTrue(fewerObjects.ledgerAppended)
+        assertFalse(fewerObjects.outcome.alreadyApplied)
+        assertEquals(ReentryStatus.RESTORED, fewerObjects.outcome.status)
+        assertEquals(1, fewerObjects.outcome.droppedWindowCount)
+        assertNull(fewerObjects.outcome.playback)
+
+        // Crossing the expiry boundary must not return the cached RESTORED outcome.
+        val expired = SpaceReentryEngine.reenter(
+            second.session,
+            SpaceReentryRequest(pipeA, ReentryAvailability.ONLINE, available, nowMs = 2_001L),
+        )
+        assertTrue(expired.ledgerAppended)
+        assertFalse(expired.outcome.alreadyApplied)
+        assertEquals(ReentryStatus.DEGRADED_SAFE_DEFAULT, expired.outcome.status)
+        assertEquals(ReentryDegradeReason.SNAPSHOT_EXPIRED, expired.outcome.degradedReason)
+
+        val expiredRepeat = SpaceReentryEngine.reenter(
+            expired.session,
+            SpaceReentryRequest(pipeA, ReentryAvailability.ONLINE, available, nowMs = 2_001L),
+        )
+        assertFalse(expiredRepeat.ledgerAppended)
+        assertTrue(expiredRepeat.outcome.alreadyApplied)
+        assertEquals(ReentryStatus.DEGRADED_SAFE_DEFAULT, expiredRepeat.outcome.status)
+        assertTrue(expiredRepeat.outcome.effects.isEmpty())
+    }
+
+    @Test
+    fun bridgeMediaIdentityRequiresValidUrlAndRejectsDefaultTelemetry() {
+        val base = WorkspaceState.initial()
+        val cinemaOpen = base.copy(openWindowIds = setOf(WorkspaceContainerId.CINEMA_PLAYER_PLANAR))
+        val firstUrl = "https://media.example/first.mp4"
+        val secondUrl = "https://media.example/second.mp4"
+        val first = cinemaOpen.copy(
+            cinemaState = CinemaPlaybackState(
+                positionMs = 1_200L,
+                durationMs = 6_000L,
+                sourceUrl = firstUrl,
+                activeTitle = "Same Title",
+            ),
+        )
+        val second = cinemaOpen.copy(cinemaState = first.cinemaState.copy(sourceUrl = secondUrl))
+        val firstId = SpaceWorkspaceBridge.cinemaMediaObjectId(first.cinemaState)
+        val secondId = SpaceWorkspaceBridge.cinemaMediaObjectId(second.cinemaState)
+        assertEquals(SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, "cinema-url", firstUrl), firstId)
+        assertEquals(SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, "cinema-url", secondUrl), secondId)
+        assertNotEquals(firstId, secondId)
+        assertEquals("Same Title", first.cinemaState.activeTitle)
+        assertEquals("Same Title", second.cinemaState.activeTitle)
+
+        // A title without a URL is never a media identity and never merges same-title items.
+        val sameTitleNoUrl = cinemaOpen.copy(
+            cinemaState = first.cinemaState.copy(sourceUrl = " ", activeTitle = "Same Title"),
+        )
+        assertNull(SpaceWorkspaceBridge.cinemaMediaObjectId(sameTitleNoUrl.cinemaState))
+        val noUrlSnapshot = SpaceWorkspaceBridge.captureSnapshot(
+            state = sameTitleNoUrl,
+            snapshotId = "leave-no-url",
+            trigger = SpaceLeaveTrigger.BACKGROUND,
+            nowMs = 5_000L,
+            sceneId = "scene:alpine",
+        )
+        assertTrue(noUrlSnapshot.layout.windows.isEmpty())
+        assertNull(noUrlSnapshot.playback)
+
+        // Whitespace or control characters make the URL invalid.
+        val invalidUrl = cinemaOpen.copy(
+            cinemaState = first.cinemaState.copy(sourceUrl = "https://media.example/a b.mp4"),
+        )
+        assertNull(SpaceWorkspaceBridge.cinemaMediaObjectId(invalidUrl.cinemaState))
+
+        // Unloaded default telemetry (position 0 / default duration) is never a checkpoint.
+        val defaultTelemetry = cinemaOpen.copy(
+            cinemaState = CinemaPlaybackState(sourceUrl = firstUrl, activeTitle = "Same Title"),
+        )
+        assertEquals(
+            SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, "cinema-url", firstUrl),
+            SpaceWorkspaceBridge.cinemaMediaObjectId(defaultTelemetry.cinemaState),
+        )
+        assertNull(SpaceWorkspaceBridge.capturePlayback(defaultTelemetry))
+        val defaultSnapshot = SpaceWorkspaceBridge.captureSnapshot(
+            state = defaultTelemetry,
+            snapshotId = "leave-default-telemetry",
+            trigger = SpaceLeaveTrigger.HOME,
+            nowMs = 5_000L,
+            sceneId = "scene:alpine",
+        )
+        assertNull(defaultSnapshot.playback)
+        assertEquals(1, defaultSnapshot.layout.windows.size)
+        assertTrue(defaultSnapshot.layout.window(WorkspaceContainerId.CINEMA_PLAYER_PLANAR) != null)
+
+        // Real telemetry with the same title still yields a checkpoint bound to the URL object.
+        assertEquals(
+            PlaybackCheckpoint(firstId!!, 1_200L, 6_000L, wasPlaying = true),
+            SpaceWorkspaceBridge.capturePlayback(first),
+        )
     }
 }

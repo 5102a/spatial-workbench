@@ -176,6 +176,9 @@ data class SpaceLayout(
             if (closedWindows.any { !it.isValid }) return false
             if (closedWindows.map { it.containerId }.toSet().size != closedWindows.size) return false
             val openIds = windows.map { it.containerId }.toSet()
+            val openObjectKeys = windows.map { it.objectId.stableKey }.toSet()
+            if (closedWindows.any { it.containerId in openIds }) return false
+            if (closedWindows.any { it.objectId.stableKey in openObjectKeys }) return false
             if (windows.isEmpty()) {
                 if (primaryContainerId != null || secondaryContainerId != null) return false
             } else {
@@ -195,6 +198,8 @@ data class SpaceLayout(
             bounds: SpaceLayoutBounds = SpaceLayoutBounds(),
             containerId: String = WorkspaceContainerId.MAIN_PLANAR,
         ): SpaceLayout {
+            require(primaryObjectId.isValid) { "primaryObjectId must have non-blank source and id" }
+            require(containerId.isNotBlank()) { "containerId must not be blank" }
             val safeBounds = SpaceLayoutBounds.safe(bounds)
             val rect = WindowRect(48, 48, safeBounds.width - 96, safeBounds.height - 96).clamped(safeBounds)
             return SpaceLayout(
@@ -688,11 +693,13 @@ data class PlaybackCheckpoint(
     companion object {
         /**
          * Builds a checkpoint only from real, range-valid playback telemetry. Missing media
-         * identity, zero/invalid duration, or an out-of-range position yields `null`
-         * (unavailable) instead of fabricating a zero position.
+         * identity, unloaded default telemetry (position 0 / default duration), zero/invalid
+         * duration, or an out-of-range position yields `null` (unavailable) instead of
+         * fabricating a zero position.
          */
         fun fromCinema(cinema: CinemaPlaybackState, mediaObjectId: SpatialObjectId?): PlaybackCheckpoint? {
             if (mediaObjectId == null || !mediaObjectId.isValid) return null
+            if (isDefaultCinemaTelemetry(cinema)) return null
             if (cinema.durationMs <= 0L) return null
             if (cinema.positionMs < 0L || cinema.positionMs > cinema.durationMs) return null
             return PlaybackCheckpoint(
@@ -1052,11 +1059,14 @@ data class SpaceReentryResult(
  * - PENDING_DECISION restores presentation state, keeps the pending decision held, never
  *   auto-approves it and never replays old operations/writes/commands.
  * - Repeated re-entry for the same snapshot + availability is idempotent: no duplicate
- *   effects or ledger entries.
+ *   effects or ledger entries. The idempotency key is structurally encoded from the
+ *   availability, escaped snapshot identity fields, validity/expiry state, and the
+ *   available-object fingerprint, so a changed object set or crossing the expiry boundary
+ *   recomputes instead of reusing a stale outcome.
  */
 object SpaceReentryEngine {
     fun reenter(session: SpaceReentrySession, request: SpaceReentryRequest): SpaceReentryResult {
-        val key = sessionKey(request.snapshot, request.availability)
+        val key = sessionKey(request)
         val cached = session.appliedOutcomes[key]
         if (cached != null) {
             val repeated = cached.copy(effects = emptyList(), alreadyApplied = true)
@@ -1075,39 +1085,53 @@ object SpaceReentryEngine {
         return SpaceReentryResult(session = nextSession, outcome = outcome, ledgerAppended = true)
     }
 
-    private fun sessionKey(snapshot: SpaceSnapshot, availability: ReentryAvailability): String =
-        listOf(
-            availability.name,
-            snapshot.snapshotId,
-            snapshot.sceneId,
+    private fun sessionKey(request: SpaceReentryRequest): String {
+        val snapshot = request.snapshot
+        val availableFingerprint = request.availableObjects
+            .map { encodeSpaceField(it.stableKey) }
+            .sorted()
+            .joinToString("|")
+        return listOf(
+            request.availability.name,
+            encodeSpaceField(snapshot.snapshotId),
+            encodeSpaceField(snapshot.sceneId),
             snapshot.capturedAtMs.toString(),
+            snapshot.expiresAtMs.toString(),
+            snapshot.isComplete.toString(),
+            snapshot.isExpired(request.nowMs).toString(),
+            availableFingerprint,
         ).joinToString("|")
+    }
 
     private fun computeOutcome(request: SpaceReentryRequest): ReentryOutcome {
         val snapshot = request.snapshot
         val safeBounds = SpaceLayoutBounds.safe(snapshot.layout.bounds)
-        if (request.availability == ReentryAvailability.OFFLINE) {
+        val offline = request.availability == ReentryAvailability.OFFLINE
+        if (!snapshot.isComplete) {
+            return degradedOutcome(snapshot, safeBounds, ReentryDegradeReason.SNAPSHOT_INCOMPLETE, online = !offline)
+        }
+        if (snapshot.isExpired(request.nowMs)) {
+            return degradedOutcome(snapshot, safeBounds, ReentryDegradeReason.SNAPSHOT_EXPIRED, online = !offline)
+        }
+        if (offline) {
+            val pending = snapshot.pendingDecision?.takeIf { it.isValid }
+            val effects = buildList {
+                add(SpaceReentryEffect.SURFACE_OFFLINE)
+                add(SpaceReentryEffect.RETAIN_SNAPSHOT)
+                if (pending != null) add(SpaceReentryEffect.HOLD_PENDING_DECISION)
+            }
             return ReentryOutcome(
                 status = ReentryStatus.OFFLINE_RETAINED,
                 online = false,
                 layout = SpaceLayout.safeDefault(safeBounds),
                 selectedObject = null,
                 playback = null,
-                pendingDecision = snapshot.pendingDecision?.takeIf { it.isValid },
+                pendingDecision = pending,
                 decisionAutoApproved = false,
                 autoPlay = false,
                 retainedSnapshot = snapshot,
-                effects = listOf(
-                    SpaceReentryEffect.SURFACE_OFFLINE,
-                    SpaceReentryEffect.RETAIN_SNAPSHOT,
-                ),
+                effects = effects,
             )
-        }
-        if (!snapshot.isComplete) {
-            return degradedOutcome(snapshot, safeBounds, ReentryDegradeReason.SNAPSHOT_INCOMPLETE)
-        }
-        if (snapshot.isExpired(request.nowMs)) {
-            return degradedOutcome(snapshot, safeBounds, ReentryDegradeReason.SNAPSHOT_EXPIRED)
         }
         val sanitized = SpaceLayoutOps.sanitizeForObjects(snapshot.layout, request.availableObjects)
         val droppedWindows = snapshot.layout.windows.size - sanitized.windows.size
@@ -1151,9 +1175,10 @@ object SpaceReentryEngine {
         snapshot: SpaceSnapshot,
         bounds: SpaceLayoutBounds,
         reason: ReentryDegradeReason,
+        online: Boolean = true,
     ): ReentryOutcome = ReentryOutcome(
         status = ReentryStatus.DEGRADED_SAFE_DEFAULT,
-        online = true,
+        online = online,
         layout = SpaceLayout.safeDefault(bounds),
         selectedObject = null,
         playback = null,
@@ -1243,12 +1268,9 @@ object SpaceWorkspaceBridge {
 
     fun cinemaMediaObjectId(cinema: CinemaPlaybackState): SpatialObjectId? {
         val sourceUrl = cinema.sourceUrl.trim()
-        if (sourceUrl.isNotEmpty()) {
-            return SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, "cinema-url", sourceUrl)
-        }
-        val title = cinema.activeTitle.trim()
-        if (title.isEmpty()) return null
-        return SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, "cinema-title", title)
+        if (sourceUrl.isEmpty()) return null
+        if (sourceUrl.any { it.isWhitespace() || it.isISOControl() }) return null
+        return SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, "cinema-url", sourceUrl)
     }
 
     fun containerObjectId(state: WorkspaceState, containerId: String): SpatialObjectId? = when (containerId) {
@@ -1345,6 +1367,11 @@ object SpaceWorkspaceBridge {
         playback = capturePlayback(state),
         pendingDecision = pendingDecision,
     )
+}
+
+private fun isDefaultCinemaTelemetry(cinema: CinemaPlaybackState): Boolean {
+    val defaults = CinemaPlaybackState()
+    return cinema.positionMs == defaults.positionMs && cinema.durationMs == defaults.durationMs
 }
 
 private fun encodeSpaceField(value: String): String {

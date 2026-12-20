@@ -13,6 +13,7 @@ import com.aetherdesk.sdk.AetherConnectionState
 import com.aetherdesk.sdk.AetherMouseButton
 import com.spatialworkbench.acp.AcpA2aTaskResult
 import com.spatialworkbench.acp.AcpActionOutcome
+import com.spatialworkbench.acp.AcpExecutionEnvelope
 import com.spatialworkbench.acp.AcpMcpServerInfo
 import com.spatialworkbench.acp.AcpRemoteAgentSummary
 import com.spatialworkbench.acp.AcpSkillDocument
@@ -25,6 +26,12 @@ import com.spatialworkbench.acp.AcpWebSearchItem
 import com.spatialworkbench.acp.AcpWorkspaceFileEntry
 import com.spatialworkbench.acp.SpatialAcpHost
 import com.spatialworkbench.acp.SpatialAcpRegistry
+import com.spatialworkbench.acp.security.ApprovalBroker
+import com.spatialworkbench.acp.security.AuditLogSink
+import com.spatialworkbench.acp.security.FileAuditSink
+import com.spatialworkbench.acp.security.InMemoryAuditSink
+import com.spatialworkbench.acp.security.SpatialPolicyEngine
+import com.spatialworkbench.acp.security.TamperEvidentAuditLogger
 import com.spatialworkbench.agentcore.ai.HttpPiAiClient
 import com.spatialworkbench.agentcore.ai.PiMessage
 import com.spatialworkbench.agentcore.json.JsonObject
@@ -33,7 +40,10 @@ import com.spatialworkbench.agentcore.json.jsonObject
 import com.spatialworkbench.agentcore.loop.PiAgentConfig
 import com.spatialworkbench.agentcore.loop.PiAgentEvent
 import com.spatialworkbench.agentcore.loop.PiAgentRuntime
+import com.spatialworkbench.agentcore.loop.PiToolOutput
 import com.spatialworkbench.agentcore.loop.SpokenSpeechRewriter
+import com.spatialworkbench.agentcore.security.ExecutionContext
+import com.spatialworkbench.agentcore.security.SensitiveRedactor
 import com.spatialworkbench.agentcore.loop.WakeDecisionClassifier
 import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
@@ -45,6 +55,7 @@ import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
 import com.spatialworkbench.agentworkbench.streaming.AetherTargetValidator
 import java.io.File
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.Locale
@@ -545,10 +556,56 @@ object SpatialAgentCoordinator {
             )
     }
 
-    val acpRegistry: SpatialAcpRegistry = SpatialAcpRegistry(
+    /**
+     * Shared local HITL security runtime: one real [TamperEvidentAuditLogger], [ApprovalBroker],
+     * [SpatialPolicyEngine] and [SpatialAcpRegistry] instance. Replaced once during
+     * [ensureInitialized] with a file-backed audit sink under `filesDir/security-audit`.
+     */
+    @Volatile
+    private var securityWiring: AgentSecurityWiring = AgentSecurityWiring(
         host = acpHost,
         allowRemoteControl = { _state.value.settings.allowRemoteControl },
+        auditSink = InMemoryAuditSink(),
     )
+
+    val acpRegistry: SpatialAcpRegistry
+        get() = securityWiring.registry
+
+    internal val approvalBroker: ApprovalBroker
+        get() = securityWiring.approvalBroker
+
+    internal val policyEngine: SpatialPolicyEngine
+        get() = securityWiring.policyEngine
+
+    internal val auditLogger: TamperEvidentAuditLogger
+        get() = securityWiring.auditLogger
+
+    private fun initializeSecurityWiring(context: Context) {
+        val auditDir = File(context.filesDir, "security-audit")
+        val fileSink: AuditLogSink = runCatching {
+            if (!auditDir.exists() && !auditDir.mkdirs() && !auditDir.isDirectory) {
+                throw IOException("Unable to create security audit directory")
+            }
+            FileAuditSink(File(auditDir, "audit.jsonl"))
+        }.getOrElse { err ->
+            Log.e(TAG, "Security audit file sink unavailable; T2/T3 will fail closed", err)
+            UnavailableAuditSink(err)
+        }
+        securityWiring = runCatching {
+            AgentSecurityWiring(
+                host = acpHost,
+                allowRemoteControl = { _state.value.settings.allowRemoteControl },
+                auditSink = fileSink,
+            )
+        }.getOrElse { err ->
+            Log.e(TAG, "Security audit logger recovery failed; T2/T3 will fail closed", err)
+            AgentSecurityWiring(
+                host = acpHost,
+                allowRemoteControl = { _state.value.settings.allowRemoteControl },
+                auditSink = UnavailableAuditSink(err),
+            )
+        }
+    }
 
     private val rewriterAiClient: HttpPiAiClient = HttpPiAiClient()
     private val speechRewriter: SpokenSpeechRewriter = SpokenSpeechRewriter(rewriterAiClient)
@@ -560,7 +617,12 @@ object SpatialAgentCoordinator {
     val piRuntime: PiAgentRuntime = PiAgentRuntime(
         initialConfig = PiAgentConfig(),
         aiClient = HttpPiAiClient(),
-        toolProvider = { acpRegistry.asPiAgentTools() },
+        toolProvider = { emptyList() },
+        acpExecutor = { ctx, tool, args -> securityWiring.executeAsToolOutput(ctx, tool, args) },
+        visibleToolsProvider = { ctx -> securityWiring.registry.asVisiblePiAgentTools(ctx) },
+        onTaskCanceled = { taskId ->
+            securityWiring.approvalBroker.cancelForTaskWithAudit(taskId).getOrThrow()
+        },
     )
 
     fun ensureInitialized(context: Context) {
@@ -568,6 +630,7 @@ object SpatialAgentCoordinator {
         synchronized(initLock) {
             if (appContext != null) return
             appContext = ctx
+            initializeSecurityWiring(ctx)
             val loaded = AgentRuntimePrefsStore.load(ctx)
             applySettingsInternal(loaded, persist = false)
 
@@ -916,6 +979,9 @@ object SpatialAgentCoordinator {
         }
         turnAbortFlag.set(false)
         inRewritingPhase.set(false)
+        val turnTraceId = newUuidV7TraceId()
+        val turnTaskId = ExecutionContext.newTaskId()
+        val turnContextId = "ctx_${turnTaskId.takeLast(8)}"
 
         scope.launch {
             voiceAssistant?.setAgentBusy(true)
@@ -930,9 +996,25 @@ object SpatialAgentCoordinator {
             }
 
             try {
+                val voiceReflexCtx = securityWiring.localVoiceReflexContext(
+                    traceId = turnTraceId,
+                    taskId = turnTaskId,
+                    contextId = turnContextId,
+                )
+                val localUiCtx = securityWiring.localUserUiContext(
+                    traceId = turnTraceId,
+                    taskId = turnTaskId,
+                    contextId = turnContextId,
+                )
+                val localAgentCtx = securityWiring.localAgentContext(
+                    agentId = settings.a2aAgentId,
+                    traceId = turnTraceId,
+                    taskId = turnTaskId,
+                    contextId = turnContextId,
+                )
                 // Fast-path local ACP reflex (<20ms, zero LLM thinking wait) for crisp, unambiguous voice UI actions.
                 if (fromVoice) {
-                    tryInstantVoiceAcpReflex(text, isZh)?.let { (instantReply, usedTools) ->
+                    tryInstantVoiceAcpReflex(text, isZh, voiceReflexCtx)?.let { (instantReply, usedTools) ->
                         _state.update {
                             it.copy(
                                 isRunning = false,
@@ -956,7 +1038,11 @@ object SpatialAgentCoordinator {
                 }
 
                 if (!settings.llmConfig.isConfigured()) {
-                    val (quickReply, usedTools) = tryOfflineQuickAcpCommand(text, isZh)
+                    val (quickReply, usedTools) = tryOfflineQuickAcpCommand(
+                        text,
+                        isZh,
+                        if (fromVoice) voiceReflexCtx else localUiCtx,
+                    )
                     _state.update {
                         it.copy(
                             isRunning = false,
@@ -1000,7 +1086,7 @@ object SpatialAgentCoordinator {
                 }
 
                 val finalEvent = try {
-                    piRuntime.runTurn(text) { ev ->
+                    piRuntime.runTurn(text, ctx = localAgentCtx) { ev ->
                         when (ev) {
                             is PiAgentEvent.TurnStart -> Unit
                             is PiAgentEvent.TextDelta -> {
@@ -1565,7 +1651,10 @@ object SpatialAgentCoordinator {
                     }
                 },
                 onAgentRpc = { agentId, jsonRpcBody ->
-                    Log.i(TAG, "Inbound A2A RPC -> agent=$agentId (${jsonRpcBody.length} bytes)")
+                    val inboundCtx = securityWiring.unverifiedRemoteContext(
+                        callerAgentId = "unknown-remote",
+                    )
+                    Log.i(TAG, "Inbound A2A RPC -> agent=$agentId trace=${inboundCtx.traceId} (${jsonRpcBody.length} bytes)")
                     appendChat(
                         AgentChatEntry(
                             role = AgentMessageRole.A2A_REMOTE,
@@ -1573,7 +1662,7 @@ object SpatialAgentCoordinator {
                             meta = "Inbound QUIC",
                         ),
                     )
-                    piRuntime.handleA2aJsonRpc(jsonRpcBody)
+                    piRuntime.handleA2aJsonRpc(inboundCtx, jsonRpcBody)
                 },
             )
             a2aHostSession = session
@@ -1781,6 +1870,7 @@ object SpatialAgentCoordinator {
 
     private fun runParallelSubagentsBlocking(tasks: List<AcpSubagentTaskSpec>): List<AcpSubagentTaskReport> {
         val currentCfg = piRuntime.currentConfig()
+        val parentCtx = securityWiring.currentContext()
         val readOnlyWhitelist = setOf(
             "acp.catalog",
             "workspace.get_state",
@@ -1794,15 +1884,13 @@ object SpatialAgentCoordinator {
             "skills.list",
             "skills.load",
         )
-        val scopedTools = acpRegistry.asPiAgentTools().filter { tool ->
-            tool.spec.name in readOnlyWhitelist
-        }
         return runBlocking(Dispatchers.IO) {
-            tasks.take(3).map { spec ->
+            tasks.take(3).mapIndexed { index, spec ->
                 async {
+                    val childCtx = securityWiring.subagentContext(parentCtx, spec.role, index)
                     val childRuntime = PiAgentRuntime(
                         initialConfig = PiAgentConfig(
-                            agentId = "subagent-${spec.role.lowercase().replace(Regex("[^a-z0-9]+"), "-")}",
+                            agentId = childCtx.callerAgentId,
                             agentName = spec.role,
                             systemPrompt = "你是星澜派发的只读调研子智能体（角色：${spec.role}）。" +
                                 "请专注完成交给你的调研与核查任务，充分利用可用只读工具（联网搜索、网页读取、工作区读取、技能与远端列表查询），" +
@@ -1812,14 +1900,20 @@ object SpatialAgentCoordinator {
                             llmConfig = currentCfg.llmConfig,
                         ),
                         aiClient = HttpPiAiClient(),
-                        toolProvider = { scopedTools },
+                        toolProvider = { emptyList() },
+                        acpExecutor = { ctx, tool, args -> securityWiring.executeAsToolOutput(ctx, tool, args) },
+                        visibleToolsProvider = { ctx ->
+                            securityWiring.registry.asVisiblePiAgentTools(ctx).filter { tool ->
+                                tool.spec.name in readOnlyWhitelist
+                            }
+                        },
                     )
                     activeSubagentRuntimes.add(childRuntime)
                     if (turnAbortFlag.get()) {
                         childRuntime.abort()
                     }
                     try {
-                        when (val ev = childRuntime.runTurn(spec.prompt)) {
+                        when (val ev = childRuntime.runTurn(spec.prompt, ctx = childCtx)) {
                             is PiAgentEvent.Completed -> AcpSubagentTaskReport(
                                 role = spec.role,
                                 ok = true,
@@ -1877,45 +1971,52 @@ object SpatialAgentCoordinator {
      * feel instantaneous without waiting for a thinking LLM roundtrip. Complex/compound utterances
      * (longer than 18 chars or containing conjunctions/questions) always go to DeepSeek V4.1 Flash.
      */
-    private fun tryInstantVoiceAcpReflex(text: String, isZh: Boolean): Pair<String, List<String>>? {
+    private fun tryInstantVoiceAcpReflex(
+        text: String,
+        isZh: Boolean,
+        ctx: ExecutionContext,
+    ): Pair<String, List<String>>? {
         val clean = text.trim()
         if (clean.length > 18) return null
         val lower = clean.lowercase()
         val compoundMarkers = listOf("并且", "然后", "顺便", "同时", "再", "怎么", "为什么", "帮我问", "codex", "claude", "?", "？")
         if (compoundMarkers.any { lower.contains(it) }) return null
 
+        fun executeReflex(toolName: String, args: JsonObject = JsonObject()): AcpExecutionEnvelope =
+            securityWiring.execute(ctx, toolName, args)
+
         val pair = when {
             lower == "撤销" || lower == "撤回" || lower == "undo" ->
-                acpRegistry.execute("workspace.undo") to (if (isZh) "已撤销上一步操作。" else "Undone.")
+                executeReflex("workspace.undo") to (if (isZh) "已撤销上一步操作。" else "Undone.")
             (lower.contains("影院") || lower.contains("巨幕")) && (lower.contains("切") || lower.contains("开") || lower.contains("进") || lower.contains("看")) ->
-                acpRegistry.execute("layout.set_center_deck", jsonObject { put("module", "CINEMA_THEATER") }) to
+                executeReflex("layout.set_center_deck", jsonObject { put("module", "CINEMA_THEATER") }) to
                     (if (isZh) "已切换到巨幕影院。" else "Switched to Cinema Theater.")
             (lower.contains("串流") || lower.contains("电脑桌面")) && (lower.contains("切") || lower.contains("开")) ->
-                acpRegistry.execute("layout.apply_topology", jsonObject { put("topology", "STREAM_WORKSTATION") }) to
+                executeReflex("layout.apply_topology", jsonObject { put("topology", "STREAM_WORKSTATION") }) to
                     (if (isZh) "已切换到串流工作站。" else "Switched to Stream Workstation.")
             (lower.contains("透视") || lower.contains("mr")) && (lower.contains("退") || lower.contains("关")) ->
-                acpRegistry.execute("environment.switch", jsonObject { put("target", "shared_space") }) to
+                executeReflex("environment.switch", jsonObject { put("target", "shared_space") }) to
                     (if (isZh) "已回到共享空间。" else "Back in Shared Space.")
             (lower.contains("透视") || lower.contains("mr")) && (lower.contains("开") || lower.contains("切") || lower.contains("进")) ->
-                acpRegistry.execute("environment.switch", jsonObject { put("target", "mr_passthrough") }) to
+                executeReflex("environment.switch", jsonObject { put("target", "mr_passthrough") }) to
                     (if (isZh) "已开启实景透视。" else "MR Passthrough enabled.")
             (lower.contains("深色") || lower.contains("暗色") || lower.contains("暗夜")) && (lower.contains("主题") || lower.contains("模式") || lower.contains("换") || lower.contains("切")) ->
-                acpRegistry.execute("theme.set_ui_skin", jsonObject { put("skin", "MIDNIGHT_COCKPIT") }) to
+                executeReflex("theme.set_ui_skin", jsonObject { put("skin", "MIDNIGHT_COCKPIT") }) to
                     (if (isZh) "已切换到深色午夜主题。" else "Switched to Midnight dark theme.")
             (lower.contains("浅色") || lower.contains("亮色") || lower.contains("冰川")) && (lower.contains("主题") || lower.contains("模式") || lower.contains("换") || lower.contains("切")) ->
-                acpRegistry.execute("theme.set_ui_skin", jsonObject { put("skin", "ALPINE_GLASS") }) to
+                executeReflex("theme.set_ui_skin", jsonObject { put("skin", "ALPINE_GLASS") }) to
                     (if (isZh) "已切换到通透浅色主题。" else "Switched to Alpine Glass light theme.")
             lower.contains("右翼") && (lower.contains("关") || lower.contains("收") || lower.contains("隐")) ->
-                acpRegistry.execute("window.set_open", jsonObject { put("window", "right_wing"); put("open", false) }) to
+                executeReflex("window.set_open", jsonObject { put("window", "right_wing"); put("open", false) }) to
                     (if (isZh) "已收起右翼面板。" else "Right wing hidden.")
             lower.contains("左翼") && (lower.contains("关") || lower.contains("收") || lower.contains("隐")) ->
-                acpRegistry.execute("window.set_open", jsonObject { put("window", "left_wing"); put("open", false) }) to
+                executeReflex("window.set_open", jsonObject { put("window", "left_wing"); put("open", false) }) to
                     (if (isZh) "已收起左翼面板。" else "Left wing hidden.")
             lower.contains("激光") && (lower.contains("切") || lower.contains("开") || lower.contains("用")) ->
-                acpRegistry.execute("input.configure", jsonObject { put("controlMode", "hand_laser_precision") }) to
+                executeReflex("input.configure", jsonObject { put("controlMode", "hand_laser_precision") }) to
                     (if (isZh) "已切换到手势激光精确模式。" else "Switched to Hand-Laser precision mode.")
             lower.contains("眼动") && (lower.contains("切") || lower.contains("开") || lower.contains("用")) ->
-                acpRegistry.execute("input.configure", jsonObject { put("controlMode", "eye_gaze_pinch") }) to
+                executeReflex("input.configure", jsonObject { put("controlMode", "eye_gaze_pinch") }) to
                     (if (isZh) "已切回眼动加捏合模式。" else "Switched to Eye-Gaze + Pinch mode.")
             else -> null
         }
@@ -1924,34 +2025,46 @@ object SpatialAgentCoordinator {
         return if (env.ok) spoken to listOf(env.tool) else null
     }
 
-    private fun tryOfflineQuickAcpCommand(text: String, isZh: Boolean): Pair<String, List<String>> {
+    private fun tryOfflineQuickAcpCommand(
+        text: String,
+        isZh: Boolean,
+        ctx: ExecutionContext,
+    ): Pair<String, List<String>> {
         val lower = text.lowercase()
+        fun executeQuick(toolName: String, args: JsonObject = JsonObject()): AcpExecutionEnvelope =
+            securityWiring.execute(ctx, toolName, args)
+
         val env = when {
             lower.contains("撤销") || lower.contains("undo") ->
-                acpRegistry.execute("workspace.undo")
+                executeQuick("workspace.undo")
             lower.contains("影院") || lower.contains("巨幕") || lower.contains("cinema") ->
-                acpRegistry.execute("layout.set_center_deck", jsonObject { put("module", "CINEMA_THEATER") })
+                executeQuick("layout.set_center_deck", jsonObject { put("module", "CINEMA_THEATER") })
             lower.contains("双联") || lower.contains("分屏") || lower.contains("hybrid") ->
-                acpRegistry.execute("layout.set_center_deck", jsonObject { put("module", "HYBRID_SPLIT") })
+                executeQuick("layout.set_center_deck", jsonObject { put("module", "HYBRID_SPLIT") })
             lower.contains("串流") || lower.contains("桌面") || lower.contains("stream") ->
-                acpRegistry.execute("layout.apply_topology", jsonObject { put("topology", "STREAM_WORKSTATION") })
+                executeQuick("layout.apply_topology", jsonObject { put("topology", "STREAM_WORKSTATION") })
             lower.contains("工作台") || lower.contains("ai") || lower.contains("cockpit") ->
-                acpRegistry.execute("layout.set_center_deck", jsonObject { put("module", "AGENT_WORKBENCH") })
+                executeQuick("layout.set_center_deck", jsonObject { put("module", "AGENT_WORKBENCH") })
             lower.contains("透视") || lower.contains("mr") || lower.contains("passthrough") ->
-                acpRegistry.execute("environment.switch", jsonObject { put("target", "mr_passthrough") })
+                executeQuick("environment.switch", jsonObject { put("target", "mr_passthrough") })
             lower.contains("共享空间") || lower.contains("退出") || lower.contains("shared") ->
-                acpRegistry.execute("environment.switch", jsonObject { put("target", "shared_space") })
+                executeQuick("environment.switch", jsonObject { put("target", "shared_space") })
             lower.contains("激光") || lower.contains("laser") ->
-                acpRegistry.execute("input.configure", jsonObject { put("controlMode", "hand_laser_precision") })
+                executeQuick("input.configure", jsonObject { put("controlMode", "hand_laser_precision") })
             lower.contains("眼动") || lower.contains("gaze") ->
-                acpRegistry.execute("input.configure", jsonObject { put("controlMode", "eye_gaze_pinch") })
+                executeQuick("input.configure", jsonObject { put("controlMode", "eye_gaze_pinch") })
             lower.contains("发现") || lower.contains("远端") || lower.contains("discover") ->
-                acpRegistry.execute("a2a.discover_agents")
+                executeQuick("a2a.discover_agents")
             lower.contains("状态") || lower.contains("status") ->
-                acpRegistry.execute("workspace.get_state")
+                executeQuick("workspace.get_state")
             else -> null
         }
         if (env != null) {
+            if (!env.ok) {
+                val reason = (env.error ?: env.status).ifBlank { "DENIED" }
+                val failedReply = if (isZh) "操作未执行（$reason）。" else "Action not executed ($reason)."
+                return failedReply to emptyList()
+            }
             val reply = if (isZh) {
                 "已完成操作。在控制中心配置好模型 API 后，即可支持多步自然语言规划。"
             } else {
@@ -2021,4 +2134,168 @@ internal fun parseA2aTaskRpcReply(ok: Boolean, jsonRpcBody: String, transportErr
             else -> null
         },
     )
+}
+
+private val TRACE_V7_RANDOM = java.security.SecureRandom()
+
+/**
+ * Generates an RFC 9562 UUIDv7-shaped trace id (`tr_` + 32 lowercase hex chars) using the
+ * standard JDK 17/Android API 35 libraries (no UUIDv7 platform API exists on these targets).
+ */
+internal fun newUuidV7TraceId(nowUnixMs: Long = System.currentTimeMillis()): String {
+    val randomBytes = ByteArray(10)
+    TRACE_V7_RANDOM.nextBytes(randomBytes)
+    val timestamp48 = nowUnixMs and 0xFFFFFFFFFFFFL
+    val randA12 = ((randomBytes[0].toInt() and 0xFF) shl 4) or
+        ((randomBytes[1].toInt() and 0xF0) ushr 4)
+    val variantNibble = 0x8 or (randomBytes[1].toInt() and 0x03)
+    val randB60 = ((randomBytes[2].toLong() and 0x0F) shl 56) or
+        ((randomBytes[3].toLong() and 0xFF) shl 48) or
+        ((randomBytes[4].toLong() and 0xFF) shl 40) or
+        ((randomBytes[5].toLong() and 0xFF) shl 32) or
+        ((randomBytes[6].toLong() and 0xFF) shl 24) or
+        ((randomBytes[7].toLong() and 0xFF) shl 16) or
+        ((randomBytes[8].toLong() and 0xFF) shl 8) or
+        (randomBytes[9].toLong() and 0xFF)
+    return "tr_" +
+        String.format(Locale.ROOT, "%012x", timestamp48) +
+        "7" +
+        String.format(Locale.ROOT, "%03x", randA12) +
+        String.format(Locale.ROOT, "%x", variantNibble) +
+        String.format(Locale.ROOT, "%015x", randB60)
+}
+
+internal fun envelopeToPiToolOutput(env: AcpExecutionEnvelope): PiToolOutput = PiToolOutput(
+    contentJson = SensitiveRedactor.redactJsonString(env.toJson().stringify()),
+    summary = SensitiveRedactor.redactText(env.summary),
+    isError = !env.ok,
+)
+
+/**
+ * Fail-closed audit sink used when the on-disk sink or existing audit chain cannot be opened.
+ * T0 events may fall back to the logger's in-memory buffer, while T2/T3 and approval decisions
+ * fail closed with `AUDIT_WRITE_FAILED` before any host side effect executes.
+ */
+internal class UnavailableAuditSink(private val failure: Throwable) : AuditLogSink {
+    override fun append(line: String, forceFlush: Boolean) {
+        throw IOException("AUDIT_SINK_UNAVAILABLE", failure)
+    }
+
+    override fun readLines(): List<String> = emptyList()
+}
+
+/**
+ * Shared process-local HITL security runtime wiring real [TamperEvidentAuditLogger],
+ * [ApprovalBroker], [SpatialPolicyEngine] and [SpatialAcpRegistry] instances.
+ *
+ * Honest boundary: this makes the local Kotlin PEP/approval/audit chain real, but the Rust
+ * Gateway backend does not enforce approvals yet (`HitlApprovalSpec.BACKEND_ENFORCED == false`)
+ * and SDK 0.8.4 does not expose upstream T+2 bindings (`on_agent_rpc_v2`, verified remote peer
+ * identity, A2A trace headers). Until those upstream pieces land this is not an end-to-end
+ * security closed loop.
+ */
+internal class AgentSecurityWiring(
+    host: SpatialAcpHost,
+    allowRemoteControl: () -> Boolean,
+    auditSink: AuditLogSink,
+    clock: () -> Long = { System.currentTimeMillis() },
+) {
+    val auditLogger: TamperEvidentAuditLogger = TamperEvidentAuditLogger(sink = auditSink, clock = clock)
+    val policyEngine: SpatialPolicyEngine = SpatialPolicyEngine(allowRemoteControl = allowRemoteControl)
+    val approvalBroker: ApprovalBroker = ApprovalBroker(auditLogger = auditLogger, clock = clock)
+    val registry: SpatialAcpRegistry = SpatialAcpRegistry(
+        host = host,
+        allowRemoteControl = allowRemoteControl,
+        auditLogger = auditLogger,
+        approvalBroker = approvalBroker,
+        policyEngine = policyEngine,
+    )
+
+    private val currentCtx = ThreadLocal<ExecutionContext?>()
+
+    fun currentContext(): ExecutionContext? = currentCtx.get()
+
+    fun execute(
+        ctx: ExecutionContext,
+        toolName: String,
+        args: JsonObject = JsonObject(),
+    ): AcpExecutionEnvelope {
+        val previous = currentCtx.get()
+        currentCtx.set(ctx)
+        return try {
+            registry.execute(ctx, toolName, args)
+        } finally {
+            if (previous == null) currentCtx.remove() else currentCtx.set(previous)
+        }
+    }
+
+    fun executeAsToolOutput(
+        ctx: ExecutionContext,
+        toolName: String,
+        args: JsonObject = JsonObject(),
+    ): PiToolOutput = envelopeToPiToolOutput(execute(ctx, toolName, args))
+
+    fun localAgentContext(
+        agentId: String = AgentRuntimeSettings.DEFAULT_AGENT_ID,
+        traceId: String = newUuidV7TraceId(),
+        taskId: String = ExecutionContext.newTaskId(),
+        contextId: String = "ctx_${taskId.takeLast(8)}",
+    ): ExecutionContext = ExecutionContext.localAgent(
+        callerAgentId = agentId,
+        traceId = traceId,
+        taskId = taskId,
+        contextId = contextId,
+    )
+
+    fun localUserUiContext(
+        traceId: String = newUuidV7TraceId(),
+        taskId: String = ExecutionContext.newTaskId(),
+        contextId: String = "ctx_${taskId.takeLast(8)}",
+    ): ExecutionContext = ExecutionContext.localUserUi(
+        traceId = traceId,
+        taskId = taskId,
+        contextId = contextId,
+    )
+
+    fun localVoiceReflexContext(
+        traceId: String = newUuidV7TraceId(),
+        taskId: String = ExecutionContext.newTaskId(),
+        contextId: String = "ctx_${taskId.takeLast(8)}",
+    ): ExecutionContext = ExecutionContext.localVoiceReflex(
+        traceId = traceId,
+        taskId = taskId,
+        contextId = contextId,
+    )
+
+    fun unverifiedRemoteContext(
+        callerAgentId: String = "unknown-remote",
+        traceId: String = newUuidV7TraceId(),
+        taskId: String = ExecutionContext.newTaskId(),
+        contextId: String = "ctx_${taskId.takeLast(8)}",
+        hopCount: Int = 1,
+    ): ExecutionContext = ExecutionContext.unverifiedRemotePeer(
+        callerAgentId = callerAgentId,
+        traceId = traceId,
+        taskId = taskId,
+        contextId = contextId,
+        hopCount = hopCount,
+    )
+
+    fun subagentContext(parent: ExecutionContext?, role: String, index: Int = 0): ExecutionContext {
+        val slug = role.trim().lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9]+"), "-")
+            .trim('-')
+            .ifBlank { "subagent" }
+        val agentId = if (index <= 0) "subagent-$slug" else "subagent-$slug-${index + 1}"
+        val base = parent ?: currentContext()
+            ?: return ExecutionContext.subagent(callerAgentId = agentId)
+        return ExecutionContext.subagent(
+            callerAgentId = agentId,
+            traceId = base.traceId,
+            taskId = base.taskId,
+            contextId = base.contextId,
+            hopCount = base.hopCount + 1,
+            tainted = base.tainted,
+        )
+    }
 }

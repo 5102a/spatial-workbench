@@ -34,10 +34,10 @@ data class AgentRuntimeSettings(
     val ttsReplyEnabled: Boolean = true,
     val wakeWordEnabled: Boolean = true,
     val wakeWords: String = WakeWordMatcher.DEFAULT_WAKE_WORDS,
-    val a2aHostEnabled: Boolean = true,
+    val a2aHostEnabled: Boolean = false,
     val a2aAgentId: String = DEFAULT_AGENT_ID,
     val a2aAgentName: String = DEFAULT_AGENT_NAME,
-    val allowRemoteControl: Boolean = true,
+    val allowRemoteControl: Boolean = false,
     val mcpServersSpec: String = "",
 ) {
     companion object {
@@ -69,11 +69,66 @@ data class AgentRuntimeSettings(
     }
 }
 
+internal const val AGENT_SECURITY_SCHEMA_VERSION = 1
+
+internal data class SecurityPrefsResolution(
+    val a2aHostEnabled: Boolean,
+    val allowRemoteControl: Boolean,
+    val needsMigration: Boolean,
+    val upgradeNoticePending: Boolean,
+)
+
+/**
+ * Resolves the fail-closed security toggles (`a2aHostEnabled`, `allowRemoteControl`).
+ * Fresh installs and legacy installs without the security schema migration are forced off;
+ * only a value written after migration (an explicit user re-enable) survives reload.
+ */
+internal fun resolveSecurityPrefsForLoad(
+    storedA2aHostEnabled: Boolean,
+    storedAllowRemoteControl: Boolean,
+    storedSchemaVersion: Int,
+    hasExistingPreferences: Boolean,
+): SecurityPrefsResolution {
+    if (storedSchemaVersion >= AGENT_SECURITY_SCHEMA_VERSION) {
+        return SecurityPrefsResolution(
+            a2aHostEnabled = storedA2aHostEnabled,
+            allowRemoteControl = storedAllowRemoteControl,
+            needsMigration = false,
+            upgradeNoticePending = false,
+        )
+    }
+    return SecurityPrefsResolution(
+        a2aHostEnabled = false,
+        allowRemoteControl = false,
+        needsMigration = true,
+        upgradeNoticePending = hasExistingPreferences,
+    )
+}
+
+/**
+ * Applies one-shot auto-pair security toggles fail-closed: when `a2aHostEnabled` or
+ * `allowRemoteControl` is omitted from the auto-pair JSON, the result is `false` even if
+ * [base] had previously enabled it. Only an explicit field in the auto-pair file can set `true`.
+ */
+internal fun applyAutoPairSecurityPrefs(
+    base: AgentRuntimeSettings,
+    explicitA2aHostEnabled: Boolean?,
+    explicitAllowRemoteControl: Boolean?,
+): AgentRuntimeSettings = base.copy(
+    a2aHostEnabled = explicitA2aHostEnabled ?: false,
+    allowRemoteControl = explicitAllowRemoteControl ?: false,
+)
+
 /**
  * Persists Pi-Core LLM API configuration, Voice STT/TTS engine settings, and AetherDesk A2A Hub
  * registration toggles in app-private SharedPreferences (excluded from Android Cloud Backup &
  * Device Transfer), with one-shot local provisioning via `agent_llm_autopair.json` that deletes
  * the temporary provisioning file immediately upon import so secrets never linger on external storage.
+ *
+ * Security toggles default to fail-closed (`a2aHostEnabled=false`, `allowRemoteControl=false`).
+ * Legacy installs are migrated once and receive a pending one-time guidance flag
+ * ([consumeSecurityUpgradeNotice]); the Controls → Nova & A2A UI must present the guidance before
+ * the user explicitly re-enables either toggle.
  */
 object AgentRuntimePrefsStore {
     private const val TAG = "AgentRuntimePrefsStore"
@@ -101,9 +156,25 @@ object AgentRuntimePrefsStore {
     private const val KEY_ALLOW_REMOTE_CONTROL = "allow_remote_control"
     private const val KEY_MCP_SERVERS_SPEC = "mcp_servers_spec"
     private const val KEY_AUTOPAIR_MTIME = "llm_autopair_mtime"
+    private const val KEY_SECURITY_SCHEMA_VERSION = "agent_security_schema_version"
+    private const val KEY_SECURITY_UPGRADE_NOTICE_PENDING = "agent_security_upgrade_notice_pending"
 
     fun load(context: Context): AgentRuntimeSettings {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val securityResolution = resolveSecurityPrefsForLoad(
+            storedA2aHostEnabled = prefs.getBoolean(KEY_A2A_HOST_ENABLED, false),
+            storedAllowRemoteControl = prefs.getBoolean(KEY_ALLOW_REMOTE_CONTROL, false),
+            storedSchemaVersion = prefs.getInt(KEY_SECURITY_SCHEMA_VERSION, 0),
+            hasExistingPreferences = prefs.all.isNotEmpty(),
+        )
+        if (securityResolution.needsMigration) {
+            prefs.edit()
+                .putBoolean(KEY_A2A_HOST_ENABLED, securityResolution.a2aHostEnabled)
+                .putBoolean(KEY_ALLOW_REMOTE_CONTROL, securityResolution.allowRemoteControl)
+                .putInt(KEY_SECURITY_SCHEMA_VERSION, AGENT_SECURITY_SCHEMA_VERSION)
+                .putBoolean(KEY_SECURITY_UPGRADE_NOTICE_PENDING, securityResolution.upgradeNoticePending)
+                .apply()
+        }
         val existingAgentId = prefs.getString(KEY_A2A_AGENT_ID, AgentRuntimeSettings.DEFAULT_AGENT_ID)
             .orEmpty().ifBlank { AgentRuntimeSettings.DEFAULT_AGENT_ID }
         val existingAgentName = prefs.getString(KEY_A2A_AGENT_NAME, AgentRuntimeSettings.DEFAULT_AGENT_NAME)
@@ -128,10 +199,10 @@ object AgentRuntimePrefsStore {
             wakeWordEnabled = prefs.getBoolean(KEY_WAKE_WORD_ENABLED, true),
             wakeWords = prefs.getString(KEY_WAKE_WORDS, WakeWordMatcher.DEFAULT_WAKE_WORDS)
                 .orEmpty().ifBlank { WakeWordMatcher.DEFAULT_WAKE_WORDS },
-            a2aHostEnabled = prefs.getBoolean(KEY_A2A_HOST_ENABLED, true),
+            a2aHostEnabled = securityResolution.a2aHostEnabled,
             a2aAgentId = existingAgentId,
             a2aAgentName = existingAgentName,
-            allowRemoteControl = prefs.getBoolean(KEY_ALLOW_REMOTE_CONTROL, true),
+            allowRemoteControl = securityResolution.allowRemoteControl,
             mcpServersSpec = prefs.getString(KEY_MCP_SERVERS_SPEC, "").orEmpty(),
         )
 
@@ -176,7 +247,28 @@ object AgentRuntimePrefsStore {
             .putString(KEY_A2A_AGENT_NAME, settings.a2aAgentName.trim().ifBlank { AgentRuntimeSettings.DEFAULT_AGENT_NAME })
             .putBoolean(KEY_ALLOW_REMOTE_CONTROL, settings.allowRemoteControl)
             .putString(KEY_MCP_SERVERS_SPEC, settings.mcpServersSpec.trim())
+            .putInt(KEY_SECURITY_SCHEMA_VERSION, AGENT_SECURITY_SCHEMA_VERSION)
             .apply()
+    }
+
+    /**
+     * True when a migrated legacy install still needs to show the fail-closed security guidance.
+     * UI carrier follow-up: surface it in Controls → Nova & A2A before the user re-enables toggles.
+     */
+    fun isSecurityUpgradeNoticePending(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SECURITY_UPGRADE_NOTICE_PENDING, false)
+
+    /**
+     * Consumes the pending one-time guidance flag, returning true at most once per migrated install.
+     */
+    fun consumeSecurityUpgradeNotice(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val pending = prefs.getBoolean(KEY_SECURITY_UPGRADE_NOTICE_PENDING, false)
+        if (pending) {
+            prefs.edit().putBoolean(KEY_SECURITY_UPGRADE_NOTICE_PENDING, false).apply()
+        }
+        return pending
     }
 
     private fun readLocalAutoPair(
@@ -211,38 +303,46 @@ object AgentRuntimePrefsStore {
                 }
                 if (baseUrl.isBlank() || model.isBlank()) return@runCatching null
                 Log.i(TAG, "Imported one-shot local agent LLM profile (provider=${provider.wireId}, model=$model, effort=${reasoningEffort.wireId})")
-                Triple(
-                    base.copy(
-                        llmConfig = base.llmConfig.copy(
-                            provider = provider,
-                            baseUrl = baseUrl,
-                            apiKey = apiKey,
-                            model = model,
-                            reasoningEffort = reasoningEffort,
-                            streamingEnabled = if (json.has("streamingEnabled")) json.optBoolean("streamingEnabled", true) else base.llmConfig.streamingEnabled,
-                        ),
-                        voiceEngineMode = if (json.has("voiceEngineMode")) VoiceEngineMode.parse(json.optString("voiceEngineMode")) else base.voiceEngineMode,
-                        voiceApiBaseUrl = if (json.has("voiceApiBaseUrl")) json.optString("voiceApiBaseUrl", "").trim() else base.voiceApiBaseUrl,
-                        voiceApiKey = if (json.has("voiceApiKey")) json.optString("voiceApiKey", "").trim() else base.voiceApiKey,
-                        sttModel = if (json.has("sttModel")) json.optString("sttModel", "").trim().ifBlank { base.sttModel } else base.sttModel,
-                        ttsModel = if (json.has("ttsModel")) json.optString("ttsModel", "").trim().ifBlank { base.ttsModel } else base.ttsModel,
-                        ttsVoice = if (json.has("ttsVoice")) json.optString("ttsVoice", "").trim().ifBlank { base.ttsVoice } else base.ttsVoice,
-                        ttsReplyEnabled = if (json.has("ttsReplyEnabled")) json.optBoolean("ttsReplyEnabled", true) else base.ttsReplyEnabled,
-                        wakeWordEnabled = if (json.has("wakeWordEnabled")) json.optBoolean("wakeWordEnabled", true) else base.wakeWordEnabled,
-                        wakeWords = if (json.has("wakeWords")) {
-                            json.optString("wakeWords", "").trim().ifBlank { WakeWordMatcher.DEFAULT_WAKE_WORDS }
-                        } else {
-                            base.wakeWords
-                        },
-                        a2aHostEnabled = if (json.has("a2aHostEnabled")) json.optBoolean("a2aHostEnabled", true) else base.a2aHostEnabled,
-                        a2aAgentId = if (json.has("a2aAgentId")) json.optString("a2aAgentId", "").trim().ifBlank { base.a2aAgentId } else base.a2aAgentId,
-                        a2aAgentName = if (json.has("a2aAgentName")) json.optString("a2aAgentName", "").trim().ifBlank { base.a2aAgentName } else base.a2aAgentName,
-                        allowRemoteControl = if (json.has("allowRemoteControl")) json.optBoolean("allowRemoteControl", true) else base.allowRemoteControl,
-                        mcpServersSpec = if (json.has("mcpServersSpec")) json.optString("mcpServersSpec", "").trim() else base.mcpServersSpec,
+                val importedWithoutSecurity = base.copy(
+                    llmConfig = base.llmConfig.copy(
+                        provider = provider,
+                        baseUrl = baseUrl,
+                        apiKey = apiKey,
+                        model = model,
+                        reasoningEffort = reasoningEffort,
+                        streamingEnabled = if (json.has("streamingEnabled")) json.optBoolean("streamingEnabled", true) else base.llmConfig.streamingEnabled,
                     ),
-                    file,
-                    file.lastModified(),
+                    voiceEngineMode = if (json.has("voiceEngineMode")) VoiceEngineMode.parse(json.optString("voiceEngineMode")) else base.voiceEngineMode,
+                    voiceApiBaseUrl = if (json.has("voiceApiBaseUrl")) json.optString("voiceApiBaseUrl", "").trim() else base.voiceApiBaseUrl,
+                    voiceApiKey = if (json.has("voiceApiKey")) json.optString("voiceApiKey", "").trim() else base.voiceApiKey,
+                    sttModel = if (json.has("sttModel")) json.optString("sttModel", "").trim().ifBlank { base.sttModel } else base.sttModel,
+                    ttsModel = if (json.has("ttsModel")) json.optString("ttsModel", "").trim().ifBlank { base.ttsModel } else base.ttsModel,
+                    ttsVoice = if (json.has("ttsVoice")) json.optString("ttsVoice", "").trim().ifBlank { base.ttsVoice } else base.ttsVoice,
+                    ttsReplyEnabled = if (json.has("ttsReplyEnabled")) json.optBoolean("ttsReplyEnabled", true) else base.ttsReplyEnabled,
+                    wakeWordEnabled = if (json.has("wakeWordEnabled")) json.optBoolean("wakeWordEnabled", true) else base.wakeWordEnabled,
+                    wakeWords = if (json.has("wakeWords")) {
+                        json.optString("wakeWords", "").trim().ifBlank { WakeWordMatcher.DEFAULT_WAKE_WORDS }
+                    } else {
+                        base.wakeWords
+                    },
+                    a2aAgentId = if (json.has("a2aAgentId")) json.optString("a2aAgentId", "").trim().ifBlank { base.a2aAgentId } else base.a2aAgentId,
+                    a2aAgentName = if (json.has("a2aAgentName")) json.optString("a2aAgentName", "").trim().ifBlank { base.a2aAgentName } else base.a2aAgentName,
+                    mcpServersSpec = if (json.has("mcpServersSpec")) json.optString("mcpServersSpec", "").trim() else base.mcpServersSpec,
                 )
+                val imported = applyAutoPairSecurityPrefs(
+                    base = importedWithoutSecurity,
+                    explicitA2aHostEnabled = if (json.has("a2aHostEnabled")) {
+                        json.optBoolean("a2aHostEnabled", false)
+                    } else {
+                        null
+                    },
+                    explicitAllowRemoteControl = if (json.has("allowRemoteControl")) {
+                        json.optBoolean("allowRemoteControl", false)
+                    } else {
+                        null
+                    },
+                )
+                Triple(imported, file, file.lastModified())
             }.getOrNull()
             if (parsed != null) return parsed
         }

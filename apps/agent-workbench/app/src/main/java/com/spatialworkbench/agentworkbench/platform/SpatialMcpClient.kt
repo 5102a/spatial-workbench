@@ -13,6 +13,8 @@ import java.net.HttpURLConnection
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.URI
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 
@@ -82,6 +84,7 @@ internal class McpPolicyException(
 object SpatialMcpClient {
     internal const val MAX_RESPONSE_BYTES: Int = 1_048_576
     internal const val MAX_ERROR_BYTES: Int = 256
+    private const val ERROR_SNIPPET_READ_SLACK_BYTES: Int = 1_024
     internal const val CONNECT_TIMEOUT_MS: Int = 8_000
     internal const val READ_TIMEOUT_MS: Int = 20_000
 
@@ -212,20 +215,21 @@ object SpatialMcpClient {
             putObject("params") {}
         }.stringify()
 
+        val safeEndpointUrl = SensitiveRedactor.redactUrl(cfg.endpointUrl)
         return try {
             val sessionId = postJsonRpc(cfg.endpointUrl, initBody, null, transport, resolver).second
             val (listResp, _) = postJsonRpc(cfg.endpointUrl, listBody, sessionId, transport, resolver)
             val parsed = parseToolsListResponse(listResp)
             AcpMcpServerInfo(
                 name = cfg.name,
-                endpointUrl = cfg.endpointUrl,
+                endpointUrl = safeEndpointUrl,
                 connected = true,
                 tools = parsed,
             )
         } catch (err: Throwable) {
             AcpMcpServerInfo(
                 name = cfg.name,
-                endpointUrl = cfg.endpointUrl,
+                endpointUrl = safeEndpointUrl,
                 connected = false,
                 error = publicError(err),
             )
@@ -615,20 +619,61 @@ object SpatialMcpClient {
         return response.body to response.sessionId
     }
 
+    /**
+     * Read a bounded error-body preview. Reads a small slack beyond [maxBytes] so tokens that
+     * straddle the output boundary are seen in full, redacts before truncation, and then cuts
+     * to at most [maxBytes] UTF-8 bytes on a code-point boundary (no split surrogate pairs or
+     * multi-byte sequences).
+     */
     internal fun readErrorSnippet(stream: InputStream?, maxBytes: Int): String {
-        if (stream == null) return ""
-        stream.use { input ->
+        if (stream == null || maxBytes <= 0) return ""
+        val readLimit = if (maxBytes > Int.MAX_VALUE - ERROR_SNIPPET_READ_SLACK_BYTES) {
+            Int.MAX_VALUE
+        } else {
+            maxBytes + ERROR_SNIPPET_READ_SLACK_BYTES
+        }
+        val raw = stream.use { input ->
             val out = ByteArrayOutputStream()
             val buffer = ByteArray(4_096)
-            var remaining = maxBytes
+            var remaining = readLimit
             while (remaining > 0) {
                 val read = input.read(buffer, 0, minOf(buffer.size, remaining))
                 if (read < 0) break
                 out.write(buffer, 0, read)
                 remaining -= read
             }
-            return out.toString(StandardCharsets.UTF_8.name())
+            out.toByteArray()
         }
+        val decoded = decodeUtf8DroppingIncomplete(raw)
+        val redacted = SensitiveRedactor.redactText(decoded, Int.MAX_VALUE)
+        return truncateUtf8(redacted, maxBytes)
+    }
+
+    private fun decodeUtf8DroppingIncomplete(bytes: ByteArray): String {
+        val decoder = StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.IGNORE)
+            .onUnmappableCharacter(CodingErrorAction.IGNORE)
+        return decoder.decode(ByteBuffer.wrap(bytes)).toString()
+    }
+
+    private fun truncateUtf8(text: String, maxBytes: Int): String {
+        var used = 0
+        var end = 0
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val byteCount = when {
+                cp <= 0x7F -> 1
+                cp <= 0x7FF -> 2
+                cp <= 0xFFFF -> 3
+                else -> 4
+            }
+            if (used + byteCount > maxBytes) break
+            used += byteCount
+            i += Character.charCount(cp)
+            end = i
+        }
+        return if (end == text.length) text else text.substring(0, end)
     }
 
     private fun readBounded(stream: InputStream?, maxBytes: Int): String? {

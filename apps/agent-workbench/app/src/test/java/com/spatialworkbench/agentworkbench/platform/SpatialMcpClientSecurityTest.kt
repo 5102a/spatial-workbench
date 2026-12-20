@@ -183,6 +183,128 @@ class SpatialMcpClientSecurityTest {
     }
 
     @Test
+    fun redactsEndpointUrlUserInfoAndQuerySecretsInInspectionDiagnostics() {
+        val transport = RecordingTransport(defaultHandler())
+        val resolver = RecordingResolver()
+        val userInfoUrl = "https://svc-user:svc-pass@mcp.example.com:8443/rpc"
+        val rejected = SpatialMcpClient.inspectServer(
+            ConfiguredMcpServer("svc", userInfoUrl),
+            transport,
+            resolver,
+        )
+        assertFalse(rejected.connected)
+        assertTrue(rejected.error.orEmpty().contains("MCP_USERINFO_NOT_ALLOWED"))
+        assertEquals("https://[REDACTED]@mcp.example.com:8443/rpc", rejected.endpointUrl)
+        assertFalse(rejected.endpointUrl.contains("svc-user"))
+        assertFalse(rejected.endpointUrl.contains("svc-pass"))
+        assertEquals(0, transport.calls.size)
+        assertEquals(0, resolver.queried.size)
+
+        val variants = listOf(
+            "https://only-user@mcp.example.com/mcp" to "https://[REDACTED]@mcp.example.com/mcp",
+            "https://svc%40corp:p%40ss@[::1]:8443/mcp" to "https://[REDACTED]@[::1]:8443/mcp",
+        )
+        for ((raw, expected) in variants) {
+            val info = SpatialMcpClient.inspectServer(ConfiguredMcpServer("v", raw), transport, resolver)
+            assertFalse(info.connected)
+            assertEquals(expected, info.endpointUrl)
+        }
+
+        val listed = SpatialMcpClient.inspectServers("svc=$userInfoUrl", transport, resolver)
+        assertEquals(1, listed.size)
+        assertFalse(listed[0].connected)
+        assertEquals("https://[REDACTED]@mcp.example.com:8443/rpc", listed[0].endpointUrl)
+        assertTrue(listed[0].error.orEmpty().contains("MCP_USERINFO_NOT_ALLOWED"))
+
+        val call = SpatialMcpClient.callTool(
+            "svc=$userInfoUrl",
+            "svc",
+            "search_notes",
+            jsonObject {},
+            transport,
+            resolver,
+        )
+        assertFalse(call.ok)
+        assertEquals("MCP_USERINFO_NOT_ALLOWED", call.error)
+        assertFalse(call.summary.contains("svc-user"))
+        assertFalse(call.summary.contains("svc-pass"))
+        assertEquals(0, transport.calls.size)
+        assertEquals(0, resolver.queried.size)
+
+        val connected = SpatialMcpClient.inspectServer(
+            ConfiguredMcpServer("remote", "https://mcp.example.com/mcp?token=endpointSecret42&v=1"),
+            transport,
+            RecordingResolver(answers = mapOf("mcp.example.com" to listOf(inet("93.184.216.34")))),
+        )
+        assertTrue(connected.connected)
+        assertEquals("https://mcp.example.com/mcp?token=[REDACTED]&v=1", connected.endpointUrl)
+        assertFalse(connected.endpointUrl.contains("endpointSecret42"))
+
+        val plain = SpatialMcpClient.inspectServer(
+            ConfiguredMcpServer("remote", "https://mcp.example.com/mcp"),
+            transport,
+            RecordingResolver(answers = mapOf("mcp.example.com" to listOf(inet("93.184.216.34")))),
+        )
+        assertTrue(plain.connected)
+        assertEquals("https://mcp.example.com/mcp", plain.endpointUrl)
+    }
+
+    @Test
+    fun readErrorSnippetRedactsCrossBoundaryTokensBeforeTruncating() {
+        val skSecret = "sk-" + "abcdefghijklmnop1234"
+        val skRaw = "A".repeat(250) + skSecret
+        val skSnippet = SpatialMcpClient.readErrorSnippet(skRaw.byteInputStream(), SpatialMcpClient.MAX_ERROR_BYTES)
+        assertTrue(skSnippet.toByteArray(Charsets.UTF_8).size <= SpatialMcpClient.MAX_ERROR_BYTES)
+        assertFalse(skSnippet.contains("sk-"))
+        assertFalse(skSnippet.contains("abc"))
+        assertEquals("A".repeat(250) + "[REDAC", skSnippet)
+        assertFalse(skSnippet.contains("\uFFFD"))
+
+        val bearerSecret = "secretToken987"
+        val bearerRaw = "B".repeat(248) + "Bearer " + bearerSecret
+        val bearerSnippet = SpatialMcpClient.readErrorSnippet(bearerRaw.byteInputStream(), SpatialMcpClient.MAX_ERROR_BYTES)
+        assertTrue(bearerSnippet.toByteArray(Charsets.UTF_8).size <= SpatialMcpClient.MAX_ERROR_BYTES)
+        assertFalse(bearerSnippet.contains(bearerSecret))
+        assertFalse(bearerSnippet.contains("Bearer s"))
+        assertTrue(bearerSnippet.startsWith("B".repeat(248)))
+        assertTrue(bearerSnippet.contains("Bearer ["))
+        assertFalse(bearerSnippet.contains("\uFFFD"))
+
+        val inlineRaw = "C".repeat(248) + " " + "token=inlineSecret999"
+        val inlineSnippet = SpatialMcpClient.readErrorSnippet(inlineRaw.byteInputStream(), SpatialMcpClient.MAX_ERROR_BYTES)
+        assertTrue(inlineSnippet.toByteArray(Charsets.UTF_8).size <= SpatialMcpClient.MAX_ERROR_BYTES)
+        assertFalse(inlineSnippet.contains("inlineSecret999"))
+        assertFalse(inlineSnippet.contains("token=i"))
+        assertTrue(inlineSnippet.startsWith("C".repeat(248) + " token=["))
+    }
+
+    @Test
+    fun readErrorSnippetTruncatesUtf8WithoutReplacementOrSplitSurrogates() {
+        val cjk = "中".repeat(100)
+        val cjkSnippet = SpatialMcpClient.readErrorSnippet(cjk.byteInputStream(), SpatialMcpClient.MAX_ERROR_BYTES)
+        assertEquals("中".repeat(85), cjkSnippet)
+        assertEquals(255, cjkSnippet.toByteArray(Charsets.UTF_8).size)
+        assertFalse(cjkSnippet.contains("\uFFFD"))
+
+        val emojiRaw = "a".repeat(253) + "😀"
+        val emojiSnippet = SpatialMcpClient.readErrorSnippet(emojiRaw.byteInputStream(), SpatialMcpClient.MAX_ERROR_BYTES)
+        assertEquals("a".repeat(253), emojiSnippet)
+        assertTrue(emojiSnippet.toByteArray(Charsets.UTF_8).size <= SpatialMcpClient.MAX_ERROR_BYTES)
+        assertFalse(emojiSnippet.contains("\uFFFD"))
+        for (i in emojiSnippet.indices) {
+            assertFalse(Character.isSurrogate(emojiSnippet[i]))
+        }
+
+        val exact = "中".repeat(85) + "a"
+        assertEquals(256, exact.toByteArray(Charsets.UTF_8).size)
+        assertEquals(exact, SpatialMcpClient.readErrorSnippet(exact.byteInputStream(), SpatialMcpClient.MAX_ERROR_BYTES))
+
+        val ascii = "E".repeat(SpatialMcpClient.MAX_ERROR_BYTES + 64)
+        val asciiSnippet = SpatialMcpClient.readErrorSnippet(ascii.byteInputStream(), SpatialMcpClient.MAX_ERROR_BYTES)
+        assertEquals("E".repeat(SpatialMcpClient.MAX_ERROR_BYTES), asciiSnippet)
+    }
+
+    @Test
     fun truncatesOversizedErrorBodiesInsteadOfDroppingThem() {
         val oversized = "E".repeat(SpatialMcpClient.MAX_ERROR_BYTES + 128)
         val snippet = SpatialMcpClient.readErrorSnippet(oversized.byteInputStream(), SpatialMcpClient.MAX_ERROR_BYTES)

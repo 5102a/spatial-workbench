@@ -147,7 +147,7 @@ class HitlSecurityGateTest {
         override fun listMcpServers(): List<AcpMcpServerInfo> = listOf(
             AcpMcpServerInfo(
                 name = "local-mcp",
-                endpointUrl = "https://mcp.example.com/rpc?token=superSecretToken999&v=1",
+                endpointUrl = "https://svc-user:svc-pass@mcp.example.com/rpc?token=superSecretToken999&v=1",
                 connected = true,
                 tools = listOf(AcpMcpToolInfo("fs.write", "Write file")),
             ),
@@ -755,7 +755,11 @@ class HitlSecurityGateTest {
             jsonObject { put("path", "notes/priv.md"); put("content", "privateDiaryBody123") },
         )
         val mcpList = h.registry.execute(local, "mcp.list_servers")
-        assertFalse(mcpList.toJson().stringify().contains("superSecretToken999"))
+        val mcpListJson = mcpList.toJson().stringify()
+        assertFalse(mcpListJson.contains("superSecretToken999"))
+        assertFalse(mcpListJson.contains("svc-user"))
+        assertFalse(mcpListJson.contains("svc-pass"))
+        assertTrue(mcpListJson.contains("https://[REDACTED]@mcp.example.com/rpc?token=[REDACTED]&v=1"))
 
         val auditDump = h.sink.readLines().joinToString("\n")
         assertFalse(auditDump.contains(skSecret))
@@ -1550,6 +1554,27 @@ class HitlSecurityGateTest {
         val expiredNow = approveByPhysicalUi(h.broker, id1)
         assertTrue(expiredNow is ApprovalTransitionResult.Rejected)
         assertEquals("APPROVAL_EXPIRED", (expiredNow as ApprovalTransitionResult.Rejected).reasonCode)
+    }
+
+    @Test
+    fun m13AcpSensitiveRedactorFacadeAndMcpListServersStripUrlUserInfo() {
+        val redacted = SensitiveRedactor.redactUrl(
+            "https://svc-user:svc-pass@mcp.example.com:8443/rpc?token=tok123&v=1",
+        )
+        assertEquals("https://[REDACTED]@mcp.example.com:8443/rpc?token=[REDACTED]&v=1", redacted)
+        assertFalse(redacted.contains("svc-user"))
+        assertFalse(redacted.contains("svc-pass"))
+        assertEquals("https://[REDACTED]@[::1]:9443/mcp", SensitiveRedactor.redactUrl("https://only-user@[::1]:9443/mcp"))
+        assertEquals("https://mcp.example.com/mcp", SensitiveRedactor.redactUrl("https://mcp.example.com/mcp"))
+
+        val h = newHarness()
+        val mcpList = h.registry.execute(ExecutionContext.localAgent(), "mcp.list_servers")
+        val json = mcpList.toJson().stringify()
+        assertFalse(json.contains("svc-user"))
+        assertFalse(json.contains("svc-pass"))
+        assertFalse(json.contains("superSecretToken999"))
+        assertTrue(json.contains("endpointUrl"))
+        assertTrue(json.contains("https://[REDACTED]@mcp.example.com/rpc?token=[REDACTED]&v=1"))
     }
 
     @Test

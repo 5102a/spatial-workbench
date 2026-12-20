@@ -846,6 +846,73 @@ class PiAgentCoreTest {
     }
 
     @Test
+    fun m13SensitiveRedactorStripsUrlUserInfoAndKeepsDiagnosticUrlParts() {
+        val cases = listOf(
+            Triple(
+                "https://alice:s3cr3tPass@mcp.example.com:8443/rpc?token=urlTok1&v=1#section?token=urlTok2",
+                "https://[REDACTED]@mcp.example.com:8443/rpc?token=[REDACTED]&v=1#section?token=[REDACTED]",
+                listOf("alice", "s3cr3tPass", "urlTok1", "urlTok2"),
+            ),
+            Triple(
+                "http://only-user@example.com/path",
+                "http://[REDACTED]@example.com/path",
+                listOf("only-user"),
+            ),
+            Triple(
+                "https://user%40corp:p%40ss%3Aword@example.com/a@b",
+                "https://[REDACTED]@example.com/a@b",
+                listOf("user%40corp", "p%40ss%3Aword", "user@corp"),
+            ),
+            Triple(
+                "https://first@second@example.com/mcp",
+                "https://[REDACTED]@example.com/mcp",
+                listOf("first", "second"),
+            ),
+            Triple(
+                "https://alice:pass@[::1]:9443/mcp?x=1",
+                "https://[REDACTED]@[::1]:9443/mcp?x=1",
+                listOf("alice", "pass"),
+            ),
+            Triple(
+                "https://mcp.example.com/mcp",
+                "https://mcp.example.com/mcp",
+                emptyList(),
+            ),
+            Triple(
+                "https://example.com/users/@alice?token=urlTok3",
+                "https://example.com/users/@alice?token=[REDACTED]",
+                listOf("urlTok3"),
+            ),
+        )
+        for ((raw, expected, secrets) in cases) {
+            val redacted = SensitiveRedactor.redactUrl(raw)
+            assertEquals("Unexpected redaction for $raw", expected, redacted)
+            for (secret in secrets) {
+                assertFalse("Leaked $secret in $redacted", redacted.contains(secret))
+            }
+        }
+        assertEquals("HTTPS://[REDACTED]@mcp.example.com/mcp", SensitiveRedactor.redactUrl("HTTPS://alice:pass@mcp.example.com/mcp"))
+        assertEquals("//[REDACTED]@example.com/path", SensitiveRedactor.redactUrl("//alice:pass@example.com/path"))
+
+        val text = SensitiveRedactor.redactText(
+            "connect https://alice:s3cr3t@mcp.example.com/rpc?token=urlTok4 failed",
+        )
+        assertFalse(text.contains("alice"))
+        assertFalse(text.contains("s3cr3t"))
+        assertFalse(text.contains("urlTok4"))
+        assertTrue(text.contains("https://[REDACTED]@mcp.example.com/rpc?token=[REDACTED]"))
+
+        val json = SensitiveRedactor.redactJsonString(
+            """{"endpointUrl":"https://svc-user:svc-pass@api.example.com/mcp?token=jsonTok5","label":"ok"}""",
+        )
+        assertFalse(json.contains("svc-user"))
+        assertFalse(json.contains("svc-pass"))
+        assertFalse(json.contains("jsonTok5"))
+        assertTrue(json.contains("https://[REDACTED]@api.example.com/mcp?token=[REDACTED]"))
+        assertTrue(json.contains("\"label\":\"ok\""))
+    }
+
+    @Test
     fun m5SanitizeApprovalWireDataRecursesIntoArraysAndNormalizesKeys() {
         val runtime = PiAgentRuntime(
             initialConfig = PiAgentConfig(llmConfig = LlmEndpointConfig(apiKey = "")),

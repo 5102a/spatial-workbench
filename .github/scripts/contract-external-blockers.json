@@ -1,59 +1,10 @@
 {
   "schemaVersion": 1,
-  "policyVersion": "1.0.0",
+  "policyVersion": "1.1.0",
   "updatedAt": "2026-12-20",
-  "approvedBy": "chief:msg_233117bfc4b1",
+  "approvedBy": "chief:msg_c5f24f8a5da3",
   "maxWindowDays": 14,
-  "contractBlockers": [
-    {
-      "id": "contract.a2a.baselineVersion",
-      "expectedStatus": "missing",
-      "expectedValue": "0.3.0",
-      "blockerType": "external_upstream",
-      "upstreamOwner": "AD / AetherDesk",
-      "reason": "M1 frozen constant A2A_BASELINE=0.3.0 awaiting upstream delivery",
-      "firstRecordedOn": "2026-12-20",
-      "entryUpdatedAt": "2026-12-20",
-      "upstreamCommittedEta": "2026-12-23",
-      "expiresOn": "2026-12-27",
-      "renewalCount": 0,
-      "trackingItem": "item-29",
-      "owner": "@5102a",
-      "escalationTarget": "chief-assistant"
-    },
-    {
-      "id": "contract.tunnel.alpn",
-      "expectedStatus": "missing",
-      "expectedValue": "aether-tunnel/1",
-      "blockerType": "external_upstream",
-      "upstreamOwner": "AD / AetherDesk",
-      "reason": "M1 frozen constant TUNNEL_ALPN=aether-tunnel/1 awaiting upstream delivery",
-      "firstRecordedOn": "2026-12-20",
-      "entryUpdatedAt": "2026-12-20",
-      "upstreamCommittedEta": "2026-12-23",
-      "expiresOn": "2026-12-27",
-      "renewalCount": 0,
-      "trackingItem": "item-29",
-      "owner": "@5102a",
-      "escalationTarget": "chief-assistant"
-    },
-    {
-      "id": "contract.gateway.loopback",
-      "expectedStatus": "missing",
-      "expectedValue": "127.0.0.1:17860",
-      "blockerType": "external_upstream",
-      "upstreamOwner": "AD / AetherDesk",
-      "reason": "M1 frozen constant GATEWAY_ADDRESS=127.0.0.1:17860 awaiting upstream delivery",
-      "firstRecordedOn": "2026-12-20",
-      "entryUpdatedAt": "2026-12-20",
-      "upstreamCommittedEta": "2026-12-23",
-      "expiresOn": "2026-12-27",
-      "renewalCount": 0,
-      "trackingItem": "item-29",
-      "owner": "@5102a",
-      "escalationTarget": "chief-assistant"
-    }
-  ],
+  "contractBlockers": [],
   "h1PreflightBlocker": {
     "id": "preflight.mavenLocal.aetherClientSdk",
     "coordinate": "com.aetherdesk:aether-client-sdk:0.8.4",
@@ -70,7 +21,23 @@
     "owner": "@5102a",
     "escalationTarget": "chief-assistant"
   },
-  "retiredBlockerHistory": {},
+  "retiredBlockerHistory": {
+    "contract.a2a.baselineVersion": {
+      "firstRecordedOn": "2026-12-20",
+      "maxRenewalCount": 0,
+      "retiredOn": "2026-12-20"
+    },
+    "contract.tunnel.alpn": {
+      "firstRecordedOn": "2026-12-20",
+      "maxRenewalCount": 0,
+      "retiredOn": "2026-12-20"
+    },
+    "contract.gateway.loopback": {
+      "firstRecordedOn": "2026-12-20",
+      "maxRenewalCount": 0,
+      "retiredOn": "2026-12-20"
+    }
+  },
   "changelog": [
     {
       "version": "1.0.0",
@@ -78,6 +45,13 @@
       "author": "@5102a",
       "rulingRef": "chief:msg_233117bfc4b1",
       "summary": "Initial M1 external blocker allowlist and H1 Option A keep_fail record per Chief ruling msg_233117bfc4b1; ACP drifts explicitly excluded."
+    },
+    {
+      "version": "1.1.0",
+      "date": "2026-12-20",
+      "author": "@5102a",
+      "rulingRef": "chief:msg_c5f24f8a5da3",
+      "summary": "Retire all 3 M1 frozen constant blockers into retiredBlockerHistory and empty contractBlockers after PR #45 (5a889b4) aligned A2A_BASELINE, TUNNEL_ALPN, and GATEWAY_ADDRESS per Chief ruling msg_c5f24f8a5da3; H1 keep_fail preserved."
     }
   ]
 }

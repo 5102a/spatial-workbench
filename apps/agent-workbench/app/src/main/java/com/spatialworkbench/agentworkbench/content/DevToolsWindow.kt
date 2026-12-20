@@ -1,6 +1,7 @@
 package com.spatialworkbench.agentworkbench.content
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -21,10 +22,8 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import com.spatialworkbench.agentworkbench.i18n.WorkbenchLocalizer
@@ -39,14 +38,23 @@ import com.spatialworkbench.agentworkbench.platform.CompanionBridgeClient
 import com.spatialworkbench.agentworkbench.platform.SpatialEyeGazeMonitor
 import com.spatialworkbench.agentworkbench.platform.WorkspacePrefsStore
 import com.spatialworkbench.agentworkbench.spatialkit.GlassButtonVariant
-import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialThemeTokens
+import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialV2Tokens
 import com.spatialworkbench.agentworkbench.spatialkit.MrSurfaceKind
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialAlwaysDarkTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialAnchorBinding
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialColorTokenV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialDensityV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignThemeV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassCard
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialPanelScaffold
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialPrimitiveTokens
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialRoleDomainV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSceneLayout
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialTextStyleTokenV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeProvider
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialTypography
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialVec3
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
 import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
@@ -55,9 +63,85 @@ import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerId
 import kotlinx.coroutines.launch
 
 /**
- * Built-in low-level Spatial DevTools console for inspecting live FPS, JVM memory,
- * multi-endpoint input bridge focus & RTT, one-click event injection, and MR spatial anchor bindings.
+ * Built-in low-level Spatial DevTools console in the [SpatialRoleDomainV2.DIAGNOSTICS] role domain.
+ *
+ * Read-only boundary: telemetry (FPS, JVM heap, container count and eye-tracking status) and route
+ * history are only displayed and never write Host defaults. The existing input-router and MR
+ * anchor controls remain explicit local debug/persistence actions outside that telemetry contract.
+ *
+ * Theme boundary: diagnostics panels follow the active Spatial Dark / Porcelain Light v2 tokens
+ * and use the Always-Dark telemetry surface only for the routed-event log, without introducing a
+ * new light canvas.
+ *
+ * Platform layout note: the 125-degree cockpit geometry stays in the PICO host layout and is not
+ * replaced by the flat v2 reference layout.
+ *
+ * Verification boundary: the Compose runtime semantics tree and a visual screenshot are
+ * unverified in this JVM-only slice.
  */
+object DevToolsDiagnosticsSpec {
+    val roleDomain: SpatialRoleDomainV2 = SpatialRoleDomainV2.DIAGNOSTICS
+    const val MUTATES_HOST_DEFAULTS: Boolean = false
+    const val COMPOSE_SEMANTICS_TREE_VERIFIED: Boolean = false
+    const val VISUAL_SNAPSHOT_VERIFIED: Boolean = false
+    const val TELEMETRY_FONT_FEATURE_SETTINGS: String = "tnum"
+    const val TELEMETRY_SOFT_WRAP: Boolean = true
+    const val TELEMETRY_MAX_LINES: Int = Int.MAX_VALUE
+
+    val telemetryTypography: SpatialTextStyleTokenV2 =
+        SpatialDesignTokensV2.typographyAndroidPico.telemetryMono
+
+    fun telemetryStyle() = SpatialTypography.telemetryMono
+
+    fun telemetryLine(
+        fps: Int,
+        heapUsedMb: Int,
+        heapMaxMb: Int,
+        containers: Int,
+        eyeTrackingStatus: String,
+    ): String =
+        "FPS $fps · Heap $heapUsedMb/$heapMaxMb MB · Containers $containers · EyeTracking: $eyeTrackingStatus"
+
+    fun inputRouterSummary(
+        heading: String,
+        endpointLabel: String,
+        rttMs: Long?,
+        totalDispatched: Int,
+    ): String {
+        val rtt = rttMs?.let { "${it}ms" } ?: "--"
+        return "$heading · Active: $endpointLabel · RTT: $rtt · Total: $totalDispatched"
+    }
+
+    fun routeHistoryLine(endpointName: String, rttMs: Long?, wireLine: String): String {
+        val rtt = rttMs?.let { " (${it}ms)" } ?: ""
+        return "[$endpointName]$rtt $wireLine"
+    }
+
+    /**
+     * Always-Dark routed-event log palette. It mirrors SpatialTelemetryHudSpec's frozen always-dark
+     * boundary: [SpatialAlwaysDarkTokensV2.TELEMETRY_BG] plus the dark semantic status tokens are
+     * returned for both global themes so the log stays readable without a light canvas.
+     */
+    fun routeLogPalette(theme: SpatialDesignThemeV2): RouteLogPalette {
+        val dark = SpatialDesignTokensV2.dark.colors
+        return RouteLogPalette(
+            background = SpatialAlwaysDarkTokensV2.TELEMETRY_BG,
+            border = dark.border,
+            muted = dark.muted,
+            delivered = dark.success,
+            failed = dark.danger,
+        )
+    }
+}
+
+data class RouteLogPalette(
+    val background: SpatialColorTokenV2,
+    val border: SpatialColorTokenV2,
+    val muted: SpatialColorTokenV2,
+    val delivered: SpatialColorTokenV2,
+    val failed: SpatialColorTokenV2,
+)
+
 @Composable
 fun DevToolsWindow() {
     val context = LocalContext.current
@@ -99,29 +183,45 @@ fun DevToolsWindow() {
         themeId = state.effectiveUiTheme,
         eyeGazeCursorEnabled = state.eyeGazeCursorEnabled,
     ) {
-        val tokens = LocalSpatialThemeTokens.current
-        SpatialPanelScaffold(paddingDp = 18.dp) {
+        val v2 = LocalSpatialV2Tokens.current
+        val colors = v2.colors
+        val spacing = SpatialDesignTokensV2.spacing
+        val radii = SpatialDesignTokensV2.radii
+        val cardRecipe = SpatialPrimitiveTokens.cardRecipe(SpatialDensityV2.REGULAR)
+        val telemetryStyle = DevToolsDiagnosticsSpec.telemetryStyle()
+        val routePalette = DevToolsDiagnosticsSpec.routeLogPalette(v2.theme)
+        val containers = state.openWindowIds.size + if (state.isInImmersiveSpace) 1 else 0
+        val telemetryLine = DevToolsDiagnosticsSpec.telemetryLine(
+            fps = state.devTools.fps,
+            heapUsedMb = state.devTools.heapUsedMb,
+            heapMaxMb = state.devTools.heapMaxMb,
+            containers = containers,
+            eyeTrackingStatus = eyeTelemetry.statusText,
+        )
+        SpatialPanelScaffold(density = SpatialDensityV2.REGULAR) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(spacing.bentoGridGapDp.dp),
             ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(spacing.scaleDp.first().dp)) {
                 Text(
                     text = strings.devToolsTitle,
-                    color = tokens.primaryText.toComposeColor(),
-                    style = PicoTheme.typography.titleMedium,
+                    color = colors.fg.toComposeColor(),
+                    style = SpatialTypography.sectionTitle,
                 )
                 Text(
-                    text = "FPS ${state.devTools.fps} · Heap ${state.devTools.heapUsedMb}/${state.devTools.heapMaxMb} MB · Containers ${state.openWindowIds.size + if (state.isInImmersiveSpace) 1 else 0} · EyeTracking: ${eyeTelemetry.statusText}",
-                    color = tokens.secondaryText.toComposeColor(),
-                    style = PicoTheme.typography.labelSmall,
+                    text = telemetryLine,
+                    color = colors.muted.toComposeColor(),
+                    style = telemetryStyle,
+                    softWrap = DevToolsDiagnosticsSpec.TELEMETRY_SOFT_WRAP,
+                    maxLines = DevToolsDiagnosticsSpec.TELEMETRY_MAX_LINES,
                 )
             }
             SpatialGlassButton(
@@ -140,16 +240,22 @@ fun DevToolsWindow() {
         // Multi-Endpoint Input Router & Injection Tools
         SpatialGlassCard(
             modifier = Modifier.fillMaxWidth(),
-            cornerRadiusDp = 16.dp,
-            contentPaddingDp = 14.dp,
+            cornerRadiusDp = cardRecipe.cornerRadiusDp.dp,
+            contentPaddingDp = cardRecipe.contentPaddingDp.dp,
         ) {
             Text(
-                text = "${strings.inputRouterHeading} · Active: ${strings.endpointLabel(state.focusRouter.activeEndpoint)} · RTT: ${state.focusRouter.lastRttMs?.let { "${it}ms" } ?: "--"} · Total: ${state.focusRouter.totalDispatched}",
-                color = tokens.primaryText.toComposeColor(),
-                style = PicoTheme.typography.titleSmall,
+                text = DevToolsDiagnosticsSpec.inputRouterSummary(
+                    heading = strings.inputRouterHeading,
+                    endpointLabel = strings.endpointLabel(state.focusRouter.activeEndpoint),
+                    rttMs = state.focusRouter.lastRttMs,
+                    totalDispatched = state.focusRouter.totalDispatched,
+                ),
+                color = colors.fg.toComposeColor(),
+                style = SpatialTypography.cardTitle,
+                softWrap = DevToolsDiagnosticsSpec.TELEMETRY_SOFT_WRAP,
             )
 
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(spacing.inlineIconTextDp.dp)) {
                 InputTargetEndpoint.entries.forEach { ep ->
                     SpatialGlassButton(
                         text = strings.endpointLabel(ep),
@@ -162,7 +268,7 @@ fun DevToolsWindow() {
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(spacing.siblingControlsDp.dp)) {
                 SpatialGlassButton(
                     text = strings.injectClickButton,
                     variant = GlassButtonVariant.PRIMARY,
@@ -244,25 +350,37 @@ fun DevToolsWindow() {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Color(0xFF101520))
-                    .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                    .clip(RoundedCornerShape(radii.controlMdDp.dp))
+                    .background(routePalette.background.toComposeColor())
+                    .border(1.dp, routePalette.border.toComposeColor(), RoundedCornerShape(radii.controlMdDp.dp))
+                    .padding(spacing.bentoGridGapMobileDp.dp),
+                verticalArrangement = Arrangement.spacedBy(spacing.scaleDp.first().dp),
             ) {
                 val recent = state.focusRouter.recentRoutes.takeLast(6)
                 if (recent.isEmpty()) {
                     Text(
                         text = "No routed input events yet.",
-                        color = Color(0xFF94A3B8),
-                        style = PicoTheme.typography.labelSmall,
+                        color = routePalette.muted.toComposeColor(),
+                        style = telemetryStyle,
+                        softWrap = DevToolsDiagnosticsSpec.TELEMETRY_SOFT_WRAP,
+                        maxLines = DevToolsDiagnosticsSpec.TELEMETRY_MAX_LINES,
                     )
                 } else {
                     recent.forEach { rec ->
-                        val rtt = rec.rttMs?.let { " (${it}ms)" } ?: ""
                         Text(
-                            text = "[${rec.endpoint.name}]$rtt ${rec.wireLine}",
-                            color = if (rec.delivered) Color(0xFF7FD1AE) else Color(0xFFFCA5A5),
-                            style = PicoTheme.typography.labelSmall,
+                            text = DevToolsDiagnosticsSpec.routeHistoryLine(
+                                endpointName = rec.endpoint.name,
+                                rttMs = rec.rttMs,
+                                wireLine = rec.wireLine,
+                            ),
+                            color = if (rec.delivered) {
+                                routePalette.delivered.toComposeColor()
+                            } else {
+                                routePalette.failed.toComposeColor()
+                            },
+                            style = telemetryStyle,
+                            softWrap = DevToolsDiagnosticsSpec.TELEMETRY_SOFT_WRAP,
+                            maxLines = DevToolsDiagnosticsSpec.TELEMETRY_MAX_LINES,
                         )
                     }
                 }
@@ -272,8 +390,8 @@ fun DevToolsWindow() {
         // P4 MR Spatial Anchor Registry & Persistence
         SpatialGlassCard(
             modifier = Modifier.fillMaxWidth(),
-            cornerRadiusDp = 16.dp,
-            contentPaddingDp = 14.dp,
+            cornerRadiusDp = cardRecipe.cornerRadiusDp.dp,
+            contentPaddingDp = cardRecipe.contentPaddingDp.dp,
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -282,8 +400,8 @@ fun DevToolsWindow() {
             ) {
                 Text(
                     text = "${strings.mrAnchorsHeading} (${state.mrAnchors.bindings.size}) · HW PlaneTracking: ${if (state.mrAnchors.hardwareTrackingAvailable) "ON" else "Simulated/Emulator"}",
-                    color = tokens.primaryText.toComposeColor(),
-                    style = PicoTheme.typography.titleSmall,
+                    color = colors.fg.toComposeColor(),
+                    style = SpatialTypography.cardTitle,
                 )
                 SpatialGlassButton(
                     text = strings.saveMrAnchorButton,
@@ -305,8 +423,9 @@ fun DevToolsWindow() {
             state.mrAnchors.bindings.forEach { anchor ->
                 Text(
                     text = "• ${anchor.objectId} -> ${strings.surfaceKindLabel(anchor.surfaceKind)} [${anchor.anchorId}] (${anchor.position.x}, ${anchor.position.y}, ${anchor.position.z})",
-                    color = tokens.secondaryText.toComposeColor(),
-                    style = PicoTheme.typography.labelSmall,
+                    color = colors.fg2.toComposeColor(),
+                    style = SpatialTypography.body,
+                    softWrap = true,
                 )
             }
         }

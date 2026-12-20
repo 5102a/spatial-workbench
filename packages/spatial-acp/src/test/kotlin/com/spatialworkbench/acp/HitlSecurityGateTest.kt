@@ -1566,6 +1566,23 @@ class HitlSecurityGateTest {
         assertFalse(redacted.contains("svc-pass"))
         assertEquals("https://[REDACTED]@[::1]:9443/mcp", SensitiveRedactor.redactUrl("https://only-user@[::1]:9443/mcp"))
         assertEquals("https://mcp.example.com/mcp", SensitiveRedactor.redactUrl("https://mcp.example.com/mcp"))
+        assertEquals(
+            "https://[REDACTED]@mcp.example.com/rpc",
+            SensitiveRedactor.redactUrl(" \thttps://svc-user:svc-pass@mcp.example.com/rpc"),
+        )
+        assertEquals("//[REDACTED]@mcp.example.com/rpc", SensitiveRedactor.redactUrl(" //svc-user:svc-pass@mcp.example.com/rpc"))
+        val embedded = SensitiveRedactor.redactText("err //svc-user:svc-pass@mcp.example.com/rpc and ftp://u:p@host/p")
+        assertFalse(embedded.contains("svc-user"))
+        assertFalse(embedded.contains("svc-pass"))
+        assertTrue(embedded.contains("//[REDACTED]@mcp.example.com/rpc"))
+        assertTrue(embedded.contains("ftp://[REDACTED]@host/p"))
+        val preview = SensitiveRedactor.redactArgsJson(
+            "web.fetch",
+            """{"url":" https://svc-user:svc-pass@mcp.example.com/rpc"}""",
+        )
+        assertFalse(preview.contains("svc-user"))
+        assertFalse(preview.contains("svc-pass"))
+        assertTrue(preview.contains("https://[REDACTED]@mcp.example.com/rpc"))
 
         val h = newHarness()
         val mcpList = h.registry.execute(ExecutionContext.localAgent(), "mcp.list_servers")

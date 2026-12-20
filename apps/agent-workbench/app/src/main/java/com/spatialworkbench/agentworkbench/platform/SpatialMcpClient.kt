@@ -84,7 +84,11 @@ internal class McpPolicyException(
 object SpatialMcpClient {
     internal const val MAX_RESPONSE_BYTES: Int = 1_048_576
     internal const val MAX_ERROR_BYTES: Int = 256
-    private const val ERROR_SNIPPET_READ_SLACK_BYTES: Int = 1_024
+    private const val ERROR_SNIPPET_BOUNDARY_SLACK_BYTES: Int = 1_024
+    private const val ERROR_SNIPPET_MAX_EXTRA_READ_BYTES: Int = 16_384
+    private val INCOMPLETE_TOKEN_TAIL = Regex(
+        "(?i)(^|[\\s&;,?\"'=])(?:sk(?:-[A-Za-z0-9_-]{0,15})?|gh(?:[pousr]_(?:[A-Za-z0-9]{0,19})?)?|AK(?:I(?:A[0-9A-Z]{0,15})?)?|Bearer(?:\\s+[A-Za-z0-9._~+/=-]{0,7})?|eyJ[A-Za-z0-9_.-]*)$",
+    )
     internal const val CONNECT_TIMEOUT_MS: Int = 8_000
     internal const val READ_TIMEOUT_MS: Int = 20_000
 
@@ -215,7 +219,7 @@ object SpatialMcpClient {
             putObject("params") {}
         }.stringify()
 
-        val safeEndpointUrl = SensitiveRedactor.redactUrl(cfg.endpointUrl)
+        val safeEndpointUrl = SensitiveRedactor.redactUrl(cfg.endpointUrl.trim())
         return try {
             val sessionId = postJsonRpc(cfg.endpointUrl, initBody, null, transport, resolver).second
             val (listResp, _) = postJsonRpc(cfg.endpointUrl, listBody, sessionId, transport, resolver)
@@ -620,34 +624,68 @@ object SpatialMcpClient {
     }
 
     /**
-     * Read a bounded error-body preview. Reads a small slack beyond [maxBytes] so tokens that
-     * straddle the output boundary are seen in full, redacts before truncation, and then cuts
-     * to at most [maxBytes] UTF-8 bytes on a code-point boundary (no split surrogate pairs or
-     * multi-byte sequences).
+     * Read a bounded error-body preview. Reads in chunks until EOF, enough redacted bytes plus
+     * a boundary slack are available, or a hard read cap is reached. Reading past the output
+     * boundary lets complete tokens be redacted before truncation; redaction is applied before
+     * cutting to at most [maxBytes] UTF-8 bytes on a code-point boundary (no split surrogate
+     * pairs or multi-byte sequences). If the hard cap is reached before EOF, an incomplete
+     * token candidate at the read boundary is discarded instead of leaking a short prefix.
      */
     internal fun readErrorSnippet(stream: InputStream?, maxBytes: Int): String {
         if (stream == null || maxBytes <= 0) return ""
-        val readLimit = if (maxBytes > Int.MAX_VALUE - ERROR_SNIPPET_READ_SLACK_BYTES) {
-            Int.MAX_VALUE
-        } else {
-            maxBytes + ERROR_SNIPPET_READ_SLACK_BYTES
-        }
-        val raw = stream.use { input ->
-            val out = ByteArrayOutputStream()
+        val readLimit = saturatingAdd(maxBytes, ERROR_SNIPPET_MAX_EXTRA_READ_BYTES)
+        val minBeforeEarlyStop = minOf(readLimit, saturatingAdd(maxBytes, ERROR_SNIPPET_BOUNDARY_SLACK_BYTES))
+        return stream.use { input ->
+            val raw = ByteArrayOutputStream()
             val buffer = ByteArray(4_096)
-            var remaining = readLimit
-            while (remaining > 0) {
+            var eof = false
+            var snippet = ""
+            var satisfiedAtRawSize = -1
+            while (!eof) {
+                val remaining = readLimit - raw.size()
+                if (remaining <= 0) {
+                    // Probe for EOF without retaining the byte: an exact cap-sized body is not
+                    // treated as a truncated boundary.
+                    eof = input.read() < 0
+                    break
+                }
                 val read = input.read(buffer, 0, minOf(buffer.size, remaining))
-                if (read < 0) break
-                out.write(buffer, 0, read)
-                remaining -= read
+                if (read < 0) {
+                    eof = true
+                    break
+                }
+                if (read == 0) continue
+                raw.write(buffer, 0, read)
+                val decoded = decodeUtf8DroppingIncomplete(raw.toByteArray())
+                val redacted = SensitiveRedactor.redactText(decoded, Int.MAX_VALUE)
+                snippet = truncateUtf8(redacted, maxBytes)
+                if (snippet.toByteArray(StandardCharsets.UTF_8).size >= maxBytes && satisfiedAtRawSize < 0) {
+                    satisfiedAtRawSize = raw.size()
+                }
+                if (raw.size() >= minBeforeEarlyStop &&
+                    satisfiedAtRawSize >= 0 &&
+                    raw.size() - satisfiedAtRawSize >= ERROR_SNIPPET_BOUNDARY_SLACK_BYTES
+                ) {
+                    break
+                }
             }
-            out.toByteArray()
+            if (!eof && raw.size() >= readLimit) {
+                val decoded = decodeUtf8DroppingIncomplete(raw.toByteArray())
+                val safeDecoded = dropIncompleteTokenTail(decoded)
+                if (safeDecoded != decoded) {
+                    val redacted = SensitiveRedactor.redactText(safeDecoded, Int.MAX_VALUE)
+                    snippet = truncateUtf8(redacted, maxBytes)
+                }
+            }
+            snippet
         }
-        val decoded = decodeUtf8DroppingIncomplete(raw)
-        val redacted = SensitiveRedactor.redactText(decoded, Int.MAX_VALUE)
-        return truncateUtf8(redacted, maxBytes)
     }
+
+    private fun saturatingAdd(a: Int, b: Int): Int =
+        if (a > Int.MAX_VALUE - b) Int.MAX_VALUE else a + b
+
+    private fun dropIncompleteTokenTail(text: String): String =
+        INCOMPLETE_TOKEN_TAIL.replace(text) { m -> m.groupValues[1] }
 
     private fun decodeUtf8DroppingIncomplete(bytes: ByteArray): String {
         val decoder = StandardCharsets.UTF_8.newDecoder()

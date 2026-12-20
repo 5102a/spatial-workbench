@@ -1,6 +1,7 @@
 package com.spatialworkbench.agentworkbench.platform
 
 import com.spatialworkbench.agentcore.json.jsonObject
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.UnknownHostException
 import org.junit.Assert.assertEquals
@@ -34,6 +35,24 @@ class SpatialMcpClientSecurityTest {
             callCount += 1
             if (fail) throw UnknownHostException(host)
             return answers[host] ?: defaultAddress
+        }
+    }
+
+    private class ChunkedInputStream(
+        private val bytes: ByteArray,
+        private val maxChunk: Int,
+    ) : InputStream() {
+        private var offset = 0
+
+        override fun read(): Int = if (offset >= bytes.size) -1 else bytes[offset++].toInt() and 0xFF
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (offset >= bytes.size) return -1
+            if (len == 0) return 0
+            val n = minOf(len, maxChunk, bytes.size - offset)
+            System.arraycopy(bytes, offset, b, off, n)
+            offset += n
+            return n
         }
     }
 
@@ -200,6 +219,30 @@ class SpatialMcpClientSecurityTest {
         assertEquals(0, transport.calls.size)
         assertEquals(0, resolver.queried.size)
 
+        val leadingVariants = listOf(
+            " https://svc-user:svc-pass@mcp.example.com/mcp",
+            "\thttps://svc-user:svc-pass@mcp.example.com/mcp",
+            "\nhttps://svc-user:svc-pass@mcp.example.com/mcp",
+            "\r\nhttps://svc-user:svc-pass@mcp.example.com/mcp",
+            "\uFEFFhttps://svc-user:svc-pass@mcp.example.com/mcp",
+            "\u00A0https://svc-user:svc-pass@mcp.example.com/mcp",
+        )
+        for (raw in leadingVariants) {
+            val info = SpatialMcpClient.inspectServer(ConfiguredMcpServer("lead", raw), transport, resolver)
+            assertFalse("Expected rejection for $raw", info.connected)
+            assertFalse("Leaked user in ${info.endpointUrl}", info.endpointUrl.contains("svc-user"))
+            assertFalse("Leaked pass in ${info.endpointUrl}", info.endpointUrl.contains("svc-pass"))
+            assertEquals("https://[REDACTED]@mcp.example.com/mcp", info.endpointUrl)
+            assertEquals(0, transport.calls.size)
+            assertEquals(0, resolver.queried.size)
+            if (!raw.startsWith("\uFEFF") && !raw.startsWith("\u00A0")) {
+                assertTrue(
+                    "Expected userinfo rejection for $raw: ${info.error}",
+                    info.error.orEmpty().contains("MCP_USERINFO_NOT_ALLOWED"),
+                )
+            }
+        }
+
         val variants = listOf(
             "https://only-user@mcp.example.com/mcp" to "https://[REDACTED]@mcp.example.com/mcp",
             "https://svc%40corp:p%40ss@[::1]:8443/mcp" to "https://[REDACTED]@[::1]:8443/mcp",
@@ -276,6 +319,45 @@ class SpatialMcpClientSecurityTest {
         assertFalse(inlineSnippet.contains("inlineSecret999"))
         assertFalse(inlineSnippet.contains("token=i"))
         assertTrue(inlineSnippet.startsWith("C".repeat(248) + " token=["))
+    }
+
+    @Test
+    fun readErrorSnippetDoesNotLeakTokenPrefixesAfterShrinkingReadBoundary() {
+        val skSecret = "sk-" + "abcdefghijklmnopqrstuvwxyz0123456789"
+        val skRaw = "token=" + "A".repeat(1000) + "&token=" + "B".repeat(248) + "&" + skSecret
+        val skSnippet = SpatialMcpClient.readErrorSnippet(skRaw.byteInputStream(), SpatialMcpClient.MAX_ERROR_BYTES)
+        assertTrue(skSnippet.toByteArray(Charsets.UTF_8).size <= SpatialMcpClient.MAX_ERROR_BYTES)
+        assertFalse(skSnippet.contains("sk-"))
+        assertFalse(skSnippet.contains("abcdef"))
+        assertTrue(skSnippet.contains("[REDACTED_KEY]"))
+        assertFalse(skSnippet.contains("\uFFFD"))
+
+        val bearerSecret = "secretToken987654"
+        val bearerRaw = "password=" + "P".repeat(1000) + "&password=" + "Q".repeat(248) + "&Bearer " + bearerSecret
+        val bearerSnippet = SpatialMcpClient.readErrorSnippet(bearerRaw.byteInputStream(), SpatialMcpClient.MAX_ERROR_BYTES)
+        assertTrue(bearerSnippet.toByteArray(Charsets.UTF_8).size <= SpatialMcpClient.MAX_ERROR_BYTES)
+        assertFalse(bearerSnippet.contains(bearerSecret))
+        assertFalse(bearerSnippet.contains("Bearer s"))
+        assertFalse(bearerSnippet.contains("secr"))
+        assertTrue(bearerSnippet.contains("Bearer [REDACTED]"))
+
+        // A chunked stream places the old maxBytes+1024 read boundary inside the token.
+        val boundarySk = "token=" + "A".repeat(1000) + "&token=" + "B".repeat(248) + "&" + "sk-" + "abcdefghijklmnop1234"
+        val boundarySnippet = SpatialMcpClient.readErrorSnippet(
+            ChunkedInputStream(boundarySk.toByteArray(Charsets.UTF_8), 64),
+            SpatialMcpClient.MAX_ERROR_BYTES,
+        )
+        assertTrue(boundarySnippet.toByteArray(Charsets.UTF_8).size <= SpatialMcpClient.MAX_ERROR_BYTES)
+        assertFalse(boundarySnippet.contains("sk-"))
+        assertFalse(boundarySnippet.contains("abcdef"))
+        assertTrue(boundarySnippet.contains("[REDACTED_KEY]"))
+
+        val capRaw = "token=" + "A".repeat(16_629) + "&" + "sk-" + "abcdefghijklmnopqrstuvwxyz"
+        val capSnippet = SpatialMcpClient.readErrorSnippet(capRaw.byteInputStream(), SpatialMcpClient.MAX_ERROR_BYTES)
+        assertTrue(capSnippet.toByteArray(Charsets.UTF_8).size <= SpatialMcpClient.MAX_ERROR_BYTES)
+        assertFalse(capSnippet.contains("sk-"))
+        assertFalse(capSnippet.contains("sk-a"))
+        assertTrue(capSnippet.startsWith("token=[REDACTED]"))
     }
 
     @Test

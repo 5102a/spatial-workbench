@@ -913,6 +913,81 @@ class PiAgentCoreTest {
     }
 
     @Test
+    fun m13SensitiveRedactorHandlesLeadingWhitespaceAndEmbeddedUrlUserInfo() {
+        val leadingCases = listOf(
+            " https://svc-user:svc-pass@mcp.example.com/rpc?token=leadTok1&v=1",
+            "\thttps://svc-user:svc-pass@mcp.example.com/rpc?token=leadTok2&v=1",
+            "\nhttps://svc-user:svc-pass@mcp.example.com/rpc?token=leadTok3&v=1",
+            "\r\nhttps://svc-user:svc-pass@mcp.example.com/rpc?token=leadTok4&v=1",
+            "\uFEFFhttps://svc-user:svc-pass@mcp.example.com/rpc?token=leadTok5&v=1",
+            "\u00A0https://svc-user:svc-pass@mcp.example.com/rpc?token=leadTok6&v=1",
+            " //svc-user:svc-pass@mcp.example.com/rpc?token=leadTok7&v=1",
+            "\t//svc-user:svc-pass@mcp.example.com/rpc?token=leadTok8&v=1",
+        )
+        for (raw in leadingCases) {
+            val redacted = SensitiveRedactor.redactUrl(raw)
+            assertTrue("Missing redaction marker for $raw: $redacted", redacted.contains("[REDACTED]"))
+            assertFalse("Leaked user in $redacted", redacted.contains("svc-user"))
+            assertFalse("Leaked pass in $redacted", redacted.contains("svc-pass"))
+            assertFalse("Leaked token in $redacted", redacted.contains("leadTok"))
+            val first = redacted.firstOrNull()
+            assertFalse(
+                "Leading whitespace/BOM survived redaction: $redacted",
+                first != null && (first.isWhitespace() || first == '\uFEFF' || Character.isSpaceChar(first)),
+            )
+        }
+        assertEquals(
+            "https://[REDACTED]@mcp.example.com/rpc?token=[REDACTED]&v=1",
+            SensitiveRedactor.redactUrl(" https://svc-user:svc-pass@mcp.example.com/rpc?token=leadTok9&v=1"),
+        )
+        assertEquals(
+            "//[REDACTED]@mcp.example.com/rpc",
+            SensitiveRedactor.redactUrl(" //svc-user:svc-pass@mcp.example.com/rpc"),
+        )
+        assertEquals(
+            "https://[REDACTED]@mcp.example.com/rpc  ",
+            SensitiveRedactor.redactUrl("https://svc-user:svc-pass@mcp.example.com/rpc  "),
+        )
+
+        val preview = SensitiveRedactor.redactArgsJson(
+            "web.fetch",
+            """{"url":" https://svc-user:svc-pass@mcp.example.com/rpc?token=previewTok"}""",
+        )
+        assertFalse(preview.contains("svc-user"))
+        assertFalse(preview.contains("svc-pass"))
+        assertFalse(preview.contains("previewTok"))
+        assertTrue(preview.contains("https://[REDACTED]@mcp.example.com/rpc?token=[REDACTED]"))
+
+        val embedded = listOf(
+            "err //svc-user:svc-pass@mcp.example.com/rpc end" to "//[REDACTED]@mcp.example.com/rpc",
+            "err ftp://svc-user:svc-pass@mcp.example.com/rpc end" to "ftp://[REDACTED]@mcp.example.com/rpc",
+            "err ws://svc-user:svc-pass@mcp.example.com/rpc end" to "ws://[REDACTED]@mcp.example.com/rpc",
+            "err wss://svc-user:svc-pass@mcp.example.com/rpc end" to "wss://[REDACTED]@mcp.example.com/rpc",
+            "err ssh://svc-user:svc-pass@mcp.example.com/repo end" to "ssh://[REDACTED]@mcp.example.com/repo",
+            "err redis://svc-user:svc-pass@cache.example.com:6379/0 end" to "redis://[REDACTED]@cache.example.com:6379/0",
+            "err\n//svc-user:svc-pass@mcp.example.com/rpc end" to "//[REDACTED]@mcp.example.com/rpc",
+        )
+        for ((raw, expectedUrl) in embedded) {
+            val redacted = SensitiveRedactor.redactText(raw)
+            assertTrue("Missing sanitized URL in $redacted", redacted.contains(expectedUrl))
+            assertFalse("Leaked user in $redacted", redacted.contains("svc-user"))
+            assertFalse("Leaked pass in $redacted", redacted.contains("svc-pass"))
+        }
+
+        val benign = listOf(
+            "contact a@b.com",
+            "asset src/main@2x.png",
+            "path foo/bar@baz",
+            "file path/to/@alice/readme.md",
+            "text // not a url",
+            "mailto:user@example.com",
+        )
+        for (raw in benign) {
+            assertEquals(raw, SensitiveRedactor.redactText(raw))
+        }
+    }
+
+    @Test
     fun m5SanitizeApprovalWireDataRecursesIntoArraysAndNormalizesKeys() {
         val runtime = PiAgentRuntime(
             initialConfig = PiAgentConfig(llmConfig = LlmEndpointConfig(apiKey = "")),

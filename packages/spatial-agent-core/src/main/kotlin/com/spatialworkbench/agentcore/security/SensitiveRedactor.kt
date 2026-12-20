@@ -141,7 +141,12 @@ object SensitiveRedactor {
     private val INLINE_SECRET_ASSIGN = Regex(
         "(?i)\\b(password|passwd|secret|api_key|api-key|apikey|access_token|refresh_token|auth_token|authorization|auth|token|id_token|bearer_token|csrftoken|session_key|sessionkey|jwt|signature|sig|relay_token|relaytoken|bearer|cookie|nonce|session_id|sessionid|binding_mac|bindingmac|approver_session_proof|approversessionproof|ui_session_token|uisessiontoken|private_key|privatekey|passphrase|client_secret|aws_secret_access_key|aws_secret_key|secret_key|x-api-key|xapikey)\\b\\s*([:=])\\s*[\"']?([^\\s\"',;&#}]+)[\"']?",
     )
-    private val ABSOLUTE_URL = Regex("https?://[^\\s\"'<>]+", RegexOption.IGNORE_CASE)
+    private val SCHEME_URL = Regex(
+        "(?i)(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\\s\"'<>]+",
+    )
+    private val PROTOCOL_RELATIVE_URL = Regex(
+        "(?<![A-Za-z0-9+.:/-])//[^\\s\"'<>]*@[^\\s\"'<>]+",
+    )
     private val SCHEME_AUTHORITY_PREFIX = Regex("^(?:[A-Za-z][A-Za-z0-9+.-]*:)?//")
 
     fun redactText(raw: String, maxChars: Int = DEFAULT_MAX_PREVIEW_CHARS): String {
@@ -151,16 +156,21 @@ object SensitiveRedactor {
 
     fun redactUrl(rawUrl: String): String {
         val cleaned = stripControlChars(rawUrl)
-        val queryIdx = cleaned.indexOf('?')
-        val hashIdx = cleaned.indexOf('#')
-        val baseEnd = listOf(queryIdx, hashIdx).filter { it >= 0 }.minOrNull() ?: cleaned.length
-        val base = stripUrlUserInfo(cleaned.substring(0, baseEnd))
+        // Leading whitespace/control characters/BOM must not hide the scheme or protocol-relative
+        // authority from the anchored userinfo parser. Drop that prefix from the sanitized URL
+        // while leaving any trailing whitespace in the base untouched.
+        val bodyStart = urlBodyStart(cleaned)
+        val body = cleaned.substring(bodyStart)
+        val queryIdx = body.indexOf('?')
+        val hashIdx = body.indexOf('#')
+        val baseEnd = listOf(queryIdx, hashIdx).filter { it >= 0 }.minOrNull() ?: body.length
+        val base = stripUrlUserInfo(body.substring(0, baseEnd))
         val query = if (queryIdx >= 0 && (hashIdx < 0 || queryIdx < hashIdx)) {
-            cleaned.substring(queryIdx + 1, if (hashIdx >= 0) hashIdx else cleaned.length)
+            body.substring(queryIdx + 1, if (hashIdx >= 0) hashIdx else body.length)
         } else {
             ""
         }
-        val fragment = if (hashIdx >= 0) cleaned.substring(hashIdx + 1) else ""
+        val fragment = if (hashIdx >= 0) body.substring(hashIdx + 1) else ""
         val sanitizedQuery = sanitizeQueryParams(query)
         val sanitizedFragment = sanitizeFragmentParams(fragment)
         val rebuilt = StringBuilder(base)
@@ -171,6 +181,19 @@ object SensitiveRedactor {
             rebuilt.append('#').append(sanitizedFragment)
         }
         return redactSecretsInText(rebuilt.toString())
+    }
+
+    private fun urlBodyStart(cleaned: String): Int {
+        var i = 0
+        while (i < cleaned.length) {
+            val ch = cleaned[i]
+            if (ch == '\uFEFF' || Character.isWhitespace(ch) || Character.isSpaceChar(ch) || Character.isISOControl(ch)) {
+                i++
+            } else {
+                break
+            }
+        }
+        return i
     }
 
     /**
@@ -407,8 +430,9 @@ object SensitiveRedactor {
 
     private fun redactTextValue(value: String): String {
         val cleaned = stripControlChars(value)
-        val withUrls = if (cleaned.contains("://")) {
-            ABSOLUTE_URL.replace(cleaned) { m -> redactUrl(m.value) }
+        val withUrls = if (cleaned.contains("://") || cleaned.contains("//")) {
+            val schemeRedacted = SCHEME_URL.replace(cleaned) { m -> redactUrl(m.value) }
+            PROTOCOL_RELATIVE_URL.replace(schemeRedacted) { m -> redactUrl(m.value) }
         } else {
             cleaned
         }

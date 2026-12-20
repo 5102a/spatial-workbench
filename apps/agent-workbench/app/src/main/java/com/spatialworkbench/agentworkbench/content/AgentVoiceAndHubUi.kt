@@ -853,7 +853,7 @@ fun XinglanOrbAvatar(
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    Color.White.copy(alpha = 0.92f),
+                    colors.fg.toComposeColor(alphaScale = 0.92f),
                     coreColor.copy(alpha = 0.88f),
                     glowSecondary.copy(alpha = 0.78f),
                 ),
@@ -880,8 +880,8 @@ fun XinglanOrbAvatar(
                 val bigEye = eyeR * 1.18f
                 drawCircle(color = eyeColor, radius = bigEye, center = Offset(cx - eyeOffsetX, eyeY - coreR * 0.06f))
                 drawCircle(color = eyeColor, radius = bigEye, center = Offset(cx + eyeOffsetX, eyeY - coreR * 0.06f))
-                drawCircle(color = Color.White.copy(alpha = 0.9f), radius = bigEye * 0.34f, center = Offset(cx - eyeOffsetX - bigEye * 0.25f, eyeY - coreR * 0.10f))
-                drawCircle(color = Color.White.copy(alpha = 0.9f), radius = bigEye * 0.34f, center = Offset(cx + eyeOffsetX - bigEye * 0.25f, eyeY - coreR * 0.10f))
+                drawCircle(color = colors.fg.toComposeColor(alphaScale = 0.9f), radius = bigEye * 0.34f, center = Offset(cx - eyeOffsetX - bigEye * 0.25f, eyeY - coreR * 0.10f))
+                drawCircle(color = colors.fg.toComposeColor(alphaScale = 0.9f), radius = bigEye * 0.34f, center = Offset(cx + eyeOffsetX - bigEye * 0.25f, eyeY - coreR * 0.10f))
             }
             XinglanVisualState.WORKING -> {
                 // Thoughtful eyes gently shifting left/right

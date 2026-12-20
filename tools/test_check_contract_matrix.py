@@ -2639,12 +2639,14 @@ class SpatialAgentCoordinator {}
         report = build_report(repo)
         statuses = {item["id"]: item["status"] for item in report.items}
         self.assertEqual(len(report.items), 17)
-        self.assertFalse(report.ok)
+        self.assertTrue(report.ok)
         # Path B explicitly bumped the ACP contract baseline to spatial-acp/1.1
         # with caller-scoped visible filtering per PR #38 (882ac39, source
-        # commit a91048e) and hitl_design.md:439-441,462. Three M1 frozen
-        # constants remain genuinely missing.
+        # commit a91048e) and hitl_design.md:439-441,462. PR #45 (5a889b4)
+        # aligned all three M1 frozen constants (0.3.0, aether-tunnel/1,
+        # 127.0.0.1:17860), bringing the matrix to 17/17 ok.
         expected_ok = {
+            "contract.a2a.baselineVersion",
             "contract.a2a.directAcp",
             "contract.a2a.jsonRpcMethods",
             "contract.a2a.jsonRpcVersion",
@@ -2654,17 +2656,15 @@ class SpatialAgentCoordinator {}
             "contract.agentHub.acpBridge",
             "contract.agentHub.sdkDeclarations",
             "contract.android.workflow",
+            "contract.gateway.loopback",
             "contract.gradle.aetherSdk",
             "contract.mcp.jsonRpcVersion",
             "contract.mcp.methods",
             "contract.mcp.protocolVersion",
             "contract.mcp.sessionHeader",
+            "contract.tunnel.alpn",
         }
-        expected_non_ok = {
-            "contract.a2a.baselineVersion": "missing",
-            "contract.tunnel.alpn": "missing",
-            "contract.gateway.loopback": "missing",
-        }
+        expected_non_ok = {}
         self.assertEqual(
             {item_id for item_id, status in statuses.items() if status == "ok"},
             expected_ok,
@@ -2676,6 +2676,24 @@ class SpatialAgentCoordinator {}
         self.assertEqual(
             sum(status == "ok" for status in statuses.values()),
             len(expected_ok),
+        )
+        frozen_values = {
+            item["id"]: item.get("value")
+            for item in report.items
+            if item["id"]
+            in {
+                "contract.a2a.baselineVersion",
+                "contract.tunnel.alpn",
+                "contract.gateway.loopback",
+            }
+        }
+        self.assertEqual(
+            frozen_values,
+            {
+                "contract.a2a.baselineVersion": A2A_BASELINE,
+                "contract.tunnel.alpn": TUNNEL_ALPN,
+                "contract.gateway.loopback": GATEWAY_ADDRESS,
+            },
         )
 
 

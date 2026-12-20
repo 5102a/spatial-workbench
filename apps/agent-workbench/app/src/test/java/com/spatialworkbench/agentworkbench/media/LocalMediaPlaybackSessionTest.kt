@@ -62,7 +62,7 @@ class LocalMediaPlaybackSessionTest {
         assertEquals(45_000L, backend.currentPositionMs)
         assertEquals(listOf(45_000L), backend.seekCalls)
 
-        val resumed = session.resume()
+        val resumed = session.resume { true }
         assertEquals(PlaybackStatus.PLAYING, resumed.status)
         assertTrue(resumed.playback.isPlaying)
         assertTrue(backend.isPlaying)
@@ -534,7 +534,7 @@ class LocalMediaPlaybackSessionTest {
         assertEquals(synced, announcements.last())
 
         // Direct session play toggle must not enter PREPARING either.
-        val toggled = session.togglePlayPause()
+        val toggled = session.togglePlayPause { true }
         assertEquals(PlaybackStatus.ERROR, toggled.status)
         assertEquals(LocalMediaSelectionError.URI_UNREADABLE, toggled.selection.error)
         assertFalse(toggled.playback.isPlaying)
@@ -569,8 +569,8 @@ class LocalMediaPlaybackSessionTest {
     @Test
     fun dismissThenPlayEntryPointsPrepareDemoInsteadOfStallingInUnbackedPreparing() {
         val entries = listOf<Pair<String, (CinemaMediaSession) -> CinemaMediaState>>(
-            "resume" to { session -> session.resume() },
-            "togglePlayPause" to { session -> session.togglePlayPause() },
+            "resume" to { session -> session.resume { true } },
+            "togglePlayPause" to { session -> session.togglePlayPause { true } },
         )
         for ((label, play) in entries) {
             val backend = FakePlaybackBackend()
@@ -690,6 +690,114 @@ class LocalMediaPlaybackSessionTest {
             assertEquals("$label rejected start", startBefore, backend.startCount)
             assertFalse("$label rejected backend", backend.isPlaying)
             assertEquals("$label rejected created players", 1, backend.createdPlayerCount)
+        }
+    }
+
+    @Test
+    fun productionPlaybackControlsValidateIdleLocalDocumentBeforePreparingOrPlaying() {
+        val entries = listOf<Pair<String, (CinemaPlaybackControls) -> CinemaMediaState>>(
+            "resume" to { controls -> controls.resume() },
+            "togglePlayPause" to { controls -> controls.togglePlayPause() },
+        )
+        for ((label, play) in entries) {
+            val deniedBackend = FakePlaybackBackend()
+            val deniedSession = CinemaMediaSession(deniedBackend, InMemoryPlaybackStore())
+            deniedSession.attachSurface("cinema_window", "surface")
+            deniedSession.selectLocalMedia(
+                LocalMediaPickResult.Authorized(
+                    "content://docs/private.mp4",
+                    "private.mp4",
+                    "video/mp4",
+                ),
+            )
+            deniedSession.onBackendPrepared(60_000L)
+            deniedSession.pause()
+            deniedSession.release()
+            val deniedReleased = deniedSession.current()
+            assertEquals("$label denied released status", PlaybackStatus.IDLE, deniedReleased.status)
+            assertEquals(
+                "$label denied released source",
+                MediaSourceKind.LOCAL_DOCUMENT,
+                deniedReleased.source.kind,
+            )
+            val deniedSetSourceBefore = deniedBackend.setSourceCalls.size
+            val deniedPrepareBefore = deniedBackend.prepareCalls
+            val deniedStartBefore = deniedBackend.startCount
+            var deniedUri: String? = null
+            val deniedControls = CinemaPlaybackControls(deniedSession) { uri ->
+                deniedUri = uri
+                false
+            }
+
+            val denied = play(deniedControls)
+
+            assertEquals("$label denied validated uri", "content://docs/private.mp4", deniedUri)
+            assertEquals("$label denied status", PlaybackStatus.IDLE, denied.status)
+            assertEquals(
+                "$label denied error",
+                LocalMediaSelectionError.URI_UNREADABLE,
+                denied.selection.error,
+            )
+            assertFalse("$label denied play flag", denied.playback.isPlaying)
+            assertEquals(
+                "$label denied setSource",
+                deniedSetSourceBefore,
+                deniedBackend.setSourceCalls.size,
+            )
+            assertEquals("$label denied prepare", deniedPrepareBefore, deniedBackend.prepareCalls)
+            assertEquals("$label denied start", deniedStartBefore, deniedBackend.startCount)
+            assertFalse("$label denied backend", deniedBackend.isPlaying)
+            assertEquals("$label denied created players", 1, deniedBackend.createdPlayerCount)
+
+            val allowedBackend = FakePlaybackBackend()
+            val allowedSession = CinemaMediaSession(allowedBackend, InMemoryPlaybackStore())
+            allowedSession.attachSurface("cinema_window", "surface")
+            allowedSession.selectLocalMedia(
+                LocalMediaPickResult.Authorized(
+                    "content://docs/private.mp4",
+                    "private.mp4",
+                    "video/mp4",
+                ),
+            )
+            allowedSession.onBackendPrepared(60_000L)
+            allowedSession.pause()
+            allowedSession.release()
+            val allowedReleased = allowedSession.current()
+            assertEquals("$label allowed released status", PlaybackStatus.IDLE, allowedReleased.status)
+            allowedSession.attachSurface("cinema_window", "surface")
+            val allowedSetSourceBefore = allowedBackend.setSourceCalls.size
+            val allowedPrepareBefore = allowedBackend.prepareCalls
+            var allowedUri: String? = null
+            val allowedControls = CinemaPlaybackControls(allowedSession) { uri ->
+                allowedUri = uri
+                true
+            }
+
+            val started = play(allowedControls)
+
+            assertEquals("$label allowed validated uri", "content://docs/private.mp4", allowedUri)
+            assertEquals("$label allowed status", PlaybackStatus.PREPARING, started.status)
+            assertNull("$label allowed error", started.selection.error)
+            assertTrue("$label allowed play flag", started.playback.isPlaying)
+            assertEquals(
+                "$label allowed setSource",
+                allowedSetSourceBefore + 1,
+                allowedBackend.setSourceCalls.size,
+            )
+            assertEquals(
+                "$label allowed source",
+                MediaSource.LocalDocument("content://docs/private.mp4", "private.mp4", "video/mp4"),
+                allowedBackend.setSourceCalls.last(),
+            )
+            assertEquals(
+                "$label allowed prepare",
+                allowedPrepareBefore + 1,
+                allowedBackend.prepareCalls,
+            )
+            assertFalse("$label allowed awaits prepared", allowedBackend.isPlaying)
+            val prepared = allowedSession.onBackendPrepared(60_000L)
+            assertEquals("$label allowed prepared status", PlaybackStatus.PLAYING, prepared.status)
+            assertTrue("$label allowed prepared backend", allowedBackend.isPlaying)
         }
     }
 

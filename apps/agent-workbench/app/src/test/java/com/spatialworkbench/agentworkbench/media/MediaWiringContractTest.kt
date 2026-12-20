@@ -69,6 +69,51 @@ class MediaWiringContractTest {
         assertFalse(engine.contains("fun saveSnapshot()"))
     }
 
+    @Test
+    fun playbackEngineWiresRealLocalUriAuthorizationIntoResumeAndTogglePlayPause() {
+        val engine = readSource("media/CinemaPlaybackEngine.kt").replace("\r\n", "\n")
+        assertTrue(
+            "engine must validate local URIs via LocalMediaPickerAndroid",
+            engine.contains("LocalMediaPickerAndroid.isLocalUriAuthorized(appContext, uri)"),
+        )
+        assertTrue(
+            "engine must bind the real validator to the playback controls",
+            engine.contains("CinemaPlaybackControls(session, validateLocal)"),
+        )
+        val toggleStart = engine.indexOf("fun togglePlayPause()")
+        val toggleEnd = engine.indexOf("}", toggleStart)
+        assertTrue("engine togglePlayPause must exist", toggleStart >= 0 && toggleEnd > toggleStart)
+        assertTrue(
+            "engine togglePlayPause must delegate with the local validator",
+            engine.substring(toggleStart, toggleEnd).contains("playbackControls.togglePlayPause()"),
+        )
+        val resumeStart = engine.indexOf("fun resume()")
+        val resumeEnd = engine.indexOf("}", resumeStart)
+        assertTrue("engine resume must exist", resumeStart >= 0 && resumeEnd > resumeStart)
+        assertTrue(
+            "engine resume must delegate with the local validator",
+            engine.substring(resumeStart, resumeEnd).contains("playbackControls.resume()"),
+        )
+
+        val session = readSource("media/CinemaMediaSession.kt").replace("\r\n", "\n")
+        assertTrue(
+            "session togglePlayPause must require an explicit validator",
+            session.contains("fun togglePlayPause(validateLocal: (String) -> Boolean): CinemaMediaState"),
+        )
+        assertTrue(
+            "session resume must require an explicit validator",
+            session.contains("fun resume(validateLocal: (String) -> Boolean): CinemaMediaState"),
+        )
+        assertFalse(
+            "session togglePlayPause must not default to allow-all",
+            session.contains("fun togglePlayPause(validateLocal: (String) -> Boolean ="),
+        )
+        assertFalse(
+            "session resume must not default to allow-all",
+            session.contains("fun resume(validateLocal: (String) -> Boolean ="),
+        )
+    }
+
     private fun readSource(relativePath: String): String {
         val relative = "src/main/java/com/spatialworkbench/agentworkbench/$relativePath"
         val candidates = listOf(

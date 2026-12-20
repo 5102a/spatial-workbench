@@ -29,6 +29,10 @@ class CinemaPlaybackEngine private constructor(context: Context) {
             SpatialWorkspaceStore.dispatch(WorkspaceAction.UpdateCinemaState { state.playback })
         },
     )
+    private val validateLocal: (String) -> Boolean = { uri ->
+        LocalMediaPickerAndroid.isLocalUriAuthorized(appContext, uri)
+    }
+    private val playbackControls = CinemaPlaybackControls(session, validateLocal)
 
     init {
         backend.setCallbacks(
@@ -40,9 +44,7 @@ class CinemaPlaybackEngine private constructor(context: Context) {
 
     fun ensurePrepared() {
         if (session.current().selection.error != null) return
-        session.syncFromWorkspace(SpatialWorkspaceStore.state.value.cinemaState) { uri ->
-            LocalMediaPickerAndroid.isLocalUriAuthorized(appContext, uri)
-        }
+        session.syncFromWorkspace(SpatialWorkspaceStore.state.value.cinemaState, validateLocal)
         session.ensurePrepared()
     }
 
@@ -63,7 +65,7 @@ class CinemaPlaybackEngine private constructor(context: Context) {
     }
 
     fun togglePlayPause() {
-        session.togglePlayPause()
+        playbackControls.togglePlayPause()
     }
 
     fun pause() {
@@ -71,7 +73,7 @@ class CinemaPlaybackEngine private constructor(context: Context) {
     }
 
     fun resume() {
-        session.resume()
+        playbackControls.resume()
     }
 
     fun seekTo(positionMs: Long) {
@@ -154,4 +156,18 @@ class CinemaPlaybackEngine private constructor(context: Context) {
             }
         }
     }
+}
+
+/**
+ * Production wiring between [CinemaPlaybackEngine] and [CinemaMediaSession] for the resume and
+ * toggle-play entry points. Kept separate from the Android-only engine construction so pure JVM
+ * tests can prove IDLE local-document starts go through the injected authorization validator.
+ */
+internal class CinemaPlaybackControls(
+    private val session: CinemaMediaSession,
+    private val validateLocal: (String) -> Boolean,
+) {
+    fun togglePlayPause(): CinemaMediaState = session.togglePlayPause(validateLocal)
+
+    fun resume(): CinemaMediaState = session.resume(validateLocal)
 }

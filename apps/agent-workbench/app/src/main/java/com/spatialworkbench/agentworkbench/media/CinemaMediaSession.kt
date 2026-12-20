@@ -160,7 +160,7 @@ class CinemaMediaSession(
         return state
     }
 
-    fun togglePlayPause(validateLocal: (String) -> Boolean = { true }): CinemaMediaState =
+    fun togglePlayPause(validateLocal: (String) -> Boolean): CinemaMediaState =
         if (state.playback.isPlaying) pause() else resume(validateLocal)
 
     fun pause(): CinemaMediaState {
@@ -180,7 +180,7 @@ class CinemaMediaSession(
         return state
     }
 
-    fun resume(validateLocal: (String) -> Boolean = { true }): CinemaMediaState {
+    fun resume(validateLocal: (String) -> Boolean): CinemaMediaState {
         if (state.selection.error != null || state.status == PlaybackStatus.ERROR) return state
         if (state.playback.isPlaying && backendPrepared) return state
         state = state.copy(playback = state.playback.copy(isPlaying = true))

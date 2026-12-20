@@ -134,7 +134,7 @@ object SpatialMcpClient {
                     )
                 }
                 if (code !in 200..299) {
-                    val errBody = readBounded(conn.errorStream, MAX_ERROR_BYTES).orEmpty()
+                    val errBody = readErrorSnippet(conn.errorStream, MAX_ERROR_BYTES)
                     return McpHttpResponse(statusCode = code, body = errBody, sessionId = nextSession)
                 }
                 val text = readBounded(conn.inputStream, MAX_RESPONSE_BYTES)
@@ -523,6 +523,8 @@ object SpatialMcpClient {
             val b1 = bytes[1].toInt() and 0xFF
             val b2 = bytes[2].toInt() and 0xFF
             val b3 = bytes[3].toInt() and 0xFF
+            val b4 = bytes[4].toInt() and 0xFF
+            val b5 = bytes[5].toInt() and 0xFF
             // IPv4-compatible ::/96 and IPv4-mapped ::ffff:0:0/96 encodings.
             val zeroPrefix = (0 until 12).all { bytes[it].toInt() == 0 }
             if (zeroPrefix && isBlockedIpv4(bytes, 12)) return true
@@ -533,6 +535,14 @@ object SpatialMcpClient {
             if (b0 == 0x20 && b1 == 0x02) return true
             // IPv6 documentation prefix 2001:db8::/32.
             if (b0 == 0x20 && b1 == 0x01 && b2 == 0x0D && b3 == 0xB8) return true
+            if (b0 == 0x20 && b1 == 0x01) {
+                // Teredo 2001::/32.
+                if (b2 == 0x00 && b3 == 0x00) return true
+                // Benchmarking 2001:2::/48.
+                if (b2 == 0x00 && b3 == 0x02 && b4 == 0x00 && b5 == 0x00) return true
+                // ORCHID 2001:20::/28.
+                if (b2 == 0x00 && (b3 and 0xF0) == 0x20) return true
+            }
         }
         return false
     }
@@ -603,6 +613,22 @@ object SpatialMcpClient {
             )
         }
         return response.body to response.sessionId
+    }
+
+    internal fun readErrorSnippet(stream: InputStream?, maxBytes: Int): String {
+        if (stream == null) return ""
+        stream.use { input ->
+            val out = ByteArrayOutputStream()
+            val buffer = ByteArray(4_096)
+            var remaining = maxBytes
+            while (remaining > 0) {
+                val read = input.read(buffer, 0, minOf(buffer.size, remaining))
+                if (read < 0) break
+                out.write(buffer, 0, read)
+                remaining -= read
+            }
+            return out.toString(StandardCharsets.UTF_8.name())
+        }
     }
 
     private fun readBounded(stream: InputStream?, maxBytes: Int): String? {

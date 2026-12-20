@@ -191,23 +191,8 @@ fun LocalMediaSelectionControls(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val message = when (error) {
-                    LocalMediaSelectionError.PERMISSION_DENIED ->
-                        if (isZh) "未获得本地视频读取授权，未读取任何内容。"
-                        else "Local video read permission denied; no content was read."
-                    LocalMediaSelectionError.URI_UNREADABLE ->
-                        if (isZh) "无法读取所选本地视频，请重试或关闭提示。"
-                        else "Selected local video is unreadable; retry or dismiss."
-                    LocalMediaSelectionError.UNSUPPORTED_FORMAT ->
-                        if (isZh) "不支持该文件格式，请选择视频文件。"
-                        else "Unsupported file format; choose a video file."
-                    LocalMediaSelectionError.INVALID_URI ->
-                        if (isZh) "无效的媒体地址，未读取任何内容。"
-                        else "Invalid media URI; nothing was loaded."
-                    LocalMediaSelectionError.PICKER_UNAVAILABLE ->
-                        if (isZh) "当前界面无法打开系统选片器，请重试。"
-                        else "System media picker is unavailable in this host; retry."
-                }
+                val copy = MediaFailureMessages.forError(error)
+                val message = "${copy.summary(isZh)} ${copy.recovery(isZh)}"
                 Text(
                     text = message,
                     color = v2Colors.danger.toComposeColor(),
@@ -230,6 +215,78 @@ fun LocalMediaSelectionControls(
                         onClick = onDismissError,
                     )
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Minimal viewing task reminder strip. It only renders display-only reminder metadata and a
+ * local dismiss action; it has no approve/publish/send/delete/dangerous-call entry point.
+ */
+@Composable
+fun CinemaReminderOverlay(
+    reminders: List<CinemaReminderEvent>,
+    isZh: Boolean,
+    onDismiss: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    maxVisible: Int = 3,
+) {
+    if (reminders.isEmpty()) return
+    val tokens = LocalSpatialThemeTokens.current
+    val v2Colors = LocalSpatialV2Tokens.current.colors
+    val visible = reminders.take(maxVisible.coerceAtLeast(1))
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        visible.forEach { reminder ->
+            val accent = when (reminder.kind) {
+                CinemaReminderKind.APPROVAL_REQUIRED -> v2Colors.warn.toComposeColor()
+                CinemaReminderKind.FAILURE_OR_BLOCKED -> v2Colors.danger.toComposeColor()
+                CinemaReminderKind.COMPLETED_OR_RESULT -> v2Colors.success.toComposeColor()
+                CinemaReminderKind.PROGRESS -> v2Colors.accentCyan.toComposeColor()
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "[${reminder.kind.marker}]",
+                    color = accent,
+                    style = SpatialTypography.meta,
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "${MediaReminderCopy.kindLabel(reminder.kind, isZh)} · ${reminder.title}",
+                        color = tokens.primaryText.toComposeColor(),
+                        style = SpatialTypography.meta,
+                    )
+                    if (reminder.detail.isNotBlank()) {
+                        Text(
+                            text = reminder.detail,
+                            color = tokens.secondaryText.toComposeColor(),
+                            style = SpatialTypography.meta,
+                        )
+                    }
+                    if (reminder.kind == CinemaReminderKind.APPROVAL_REQUIRED) {
+                        Text(
+                            text = MediaReminderCopy.manualOnlyNotice(isZh),
+                            color = v2Colors.warn.toComposeColor(),
+                            style = SpatialTypography.meta,
+                        )
+                    }
+                }
+                SpatialGlassButton(
+                    text = if (isZh) "收起" else "Dismiss",
+                    variant = GlassButtonVariant.SUBTLE,
+                    compact = true,
+                    onClick = { onDismiss(reminder.id) },
+                )
             }
         }
     }

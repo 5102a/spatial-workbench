@@ -19,16 +19,27 @@ class CinemaPlaybackEngine private constructor(context: Context) {
     private val appContext = context.applicationContext
     private val mutableMediaState = MutableStateFlow(CinemaMediaState())
     val mediaState: StateFlow<CinemaMediaState> = mutableMediaState.asStateFlow()
+    private val mutableReminders = MutableStateFlow<List<CinemaReminderEvent>>(emptyList())
+    val reminders: StateFlow<List<CinemaReminderEvent>> = mutableReminders.asStateFlow()
 
     private val backend = AndroidPlaybackBackend(appContext)
     private val session = CinemaMediaSession(
         backend = backend,
         positionStore = SharedPreferencesPlaybackStore(appContext),
+        onPlaybackError = {
+            reminderController.clearOnError()
+            mutableReminders.value = reminderController.snapshot.reminders
+        },
         onStateChanged = { state ->
             mutableMediaState.value = state
             SpatialWorkspaceStore.dispatch(WorkspaceAction.UpdateCinemaState { state.playback })
         },
     )
+    private val reminderController: CinemaReminderController by lazy {
+        CinemaReminderController(
+            onDuckingChanged = { active -> session.setReminderDucking(active) },
+        )
+    }
     private val validateLocal: (String) -> Boolean = { uri ->
         LocalMediaPickerAndroid.isLocalUriAuthorized(appContext, uri)
     }
@@ -104,6 +115,18 @@ class CinemaPlaybackEngine private constructor(context: Context) {
         session.setAttentionNeeded(needed)
     }
 
+    fun publishReminder(event: CinemaReminderEvent) {
+        mutableReminders.value = reminderController.publish(event).reminders
+    }
+
+    fun dismissReminder(id: String) {
+        mutableReminders.value = reminderController.dismiss(id).reminders
+    }
+
+    fun clearReminders() {
+        mutableReminders.value = reminderController.cancelAll().reminders
+    }
+
     fun attachSurface(ownerId: String, surface: Surface) {
         session.attachSurface(ownerId, surface)
     }
@@ -133,6 +156,8 @@ class CinemaPlaybackEngine private constructor(context: Context) {
     }
 
     private fun onHostDestroy() {
+        reminderController.clearOnExit()
+        mutableReminders.value = reminderController.snapshot.reminders
         session.pause()
         session.saveSnapshot()
         session.release()

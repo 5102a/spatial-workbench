@@ -11,6 +11,8 @@ import com.spatialworkbench.agentworkbench.workspace.CinemaPlaybackState
 class CinemaMediaSession(
     private val backend: PlaybackBackend,
     private val positionStore: PlaybackPositionStore? = null,
+    reminderDuckFactor: Float = CinemaReminderPolicy.DEFAULT_DUCK_FACTOR,
+    private val onPlaybackError: () -> Unit = {},
     private val onStateChanged: (CinemaMediaState) -> Unit = {},
 ) {
     private var state = CinemaMediaState()
@@ -18,6 +20,8 @@ class CinemaMediaSession(
     private var backendPrepared = false
     private var pendingSeekMs: Long? = null
     private var attentionNeeded = false
+    private var reminderAttentionNeeded = false
+    private val duckingFactor = CinemaReminderPolicy(duckFactor = reminderDuckFactor).effectiveDuckFactor
 
     fun current(): CinemaMediaState = state
 
@@ -50,7 +54,8 @@ class CinemaMediaSession(
                 state = state.copy(
                     selection = LocalMediaSelectionState(
                         error = outcome.error,
-                        detail = outcome.detail,
+                        detail = MediaDiagnosticRedactor.redactDiagnostic(outcome.detail)
+                            .ifBlank { MediaFailureMessages.forError(outcome.error).summaryEn },
                     ),
                 )
                 notifyState()
@@ -251,6 +256,18 @@ class CinemaMediaSession(
         notifyState()
     }
 
+    /**
+     * Reminder-driven ducking flag. Idempotent and independent from the health-driven
+     * [attentionNeeded] flag; it only adjusts backend volume and never changes playback intent
+     * or the selected media source.
+     */
+    fun setReminderDucking(active: Boolean) {
+        if (reminderAttentionNeeded == active) return
+        reminderAttentionNeeded = active
+        applyVolume()
+        notifyState()
+    }
+
     fun attachSurface(ownerId: String, surface: Any?): CinemaMediaState {
         surfaces.remove(ownerId)
         surfaces[ownerId] = surface
@@ -324,16 +341,36 @@ class CinemaMediaSession(
 
     fun onBackendError(message: String): CinemaMediaState {
         backendPrepared = false
+        val failure = MediaFailureClassifier.describe(state.source, message)
         state = state.copy(
             status = PlaybackStatus.ERROR,
-            errorMessage = message.ifBlank { "Media playback error" },
+            errorMessage = failure.safeDetail,
             selection = state.selection.copy(
-                error = LocalMediaSelectionError.URI_UNREADABLE,
-                detail = message.ifBlank { "Media playback error" },
+                error = failure.error,
+                detail = failure.safeDetail,
             ),
         )
+        onPlaybackError()
         notifyState()
         return state
+    }
+
+    /**
+     * Redacted diagnostic snapshot for logs/export. Never includes raw source locations or
+     * unredacted backend exception messages.
+     */
+    fun diagnosticSummary(): String {
+        val current = state
+        val safeDetail = MediaDiagnosticRedactor.redactDiagnostic(
+            current.errorMessage ?: current.selection.detail,
+        )
+        val parts = mutableListOf(
+            "sourceKind=${current.source.kind.name}",
+            "status=${current.status.name}",
+            "error=${current.selection.error?.name ?: "NONE"}",
+        )
+        if (safeDetail.isNotBlank()) parts += "detail=$safeDetail"
+        return parts.joinToString(" ")
     }
 
     fun samplePosition(): CinemaMediaState {
@@ -377,7 +414,7 @@ class CinemaMediaSession(
         if (source is MediaSource.LocalDocument && !validateLocal(source.uri)) {
             val detail = "Saved local video access is no longer authorized; reselect the file."
             val rejectedSelection = LocalMediaSelectionState(
-                error = LocalMediaSelectionError.URI_UNREADABLE,
+                error = LocalMediaSelectionError.PERMISSION_DENIED,
                 detail = detail,
             )
             val playback = CinemaPlaybackMapping.playbackFromSaved(saved, isPlaying = false)
@@ -443,7 +480,7 @@ class CinemaMediaSession(
             if (targetSource is MediaSource.LocalDocument && !validateLocal(targetSource.uri)) {
                 state = state.copy(
                     selection = LocalMediaSelectionState(
-                        error = LocalMediaSelectionError.URI_UNREADABLE,
+                        error = LocalMediaSelectionError.PERMISSION_DENIED,
                         detail = "Local video access is not authorized; no content was read.",
                     ),
                 )
@@ -516,6 +553,7 @@ class CinemaMediaSession(
     fun release() {
         surfaces.clear()
         backendPrepared = false
+        reminderAttentionNeeded = false
         runCatching { backend.release() }
         state = state.copy(
             status = PlaybackStatus.IDLE,
@@ -530,7 +568,7 @@ class CinemaMediaSession(
             state = state.copy(
                 playback = state.playback.copy(isPlaying = false),
                 selection = LocalMediaSelectionState(
-                    error = LocalMediaSelectionError.URI_UNREADABLE,
+                    error = LocalMediaSelectionError.PERMISSION_DENIED,
                     detail = "Local video access is not authorized; no content was read.",
                 ),
             )
@@ -557,15 +595,19 @@ class CinemaMediaSession(
             applyVolume()
             backend.prepare()
         }.onFailure { exc ->
-            val message = exc.message ?: "Failed to prepare media source"
+            val failure = MediaFailureClassifier.describe(
+                source,
+                exc.message ?: "Failed to prepare media source",
+            )
             state = state.copy(
                 status = PlaybackStatus.ERROR,
-                errorMessage = message,
+                errorMessage = failure.safeDetail,
                 selection = state.selection.copy(
-                    error = LocalMediaSelectionError.URI_UNREADABLE,
-                    detail = message,
+                    error = failure.error,
+                    detail = failure.safeDetail,
                 ),
             )
+            onPlaybackError()
         }
     }
 
@@ -586,7 +628,10 @@ class CinemaMediaSession(
     }
 
     private fun applyVolume() {
-        runCatching { backend.setVolume(state.playback.effectiveVolume(attentionNeeded)) }
+        val base = state.playback.volume.coerceIn(0f, 1f)
+        val ducked = state.playback.audioDuckingEnabled && (attentionNeeded || reminderAttentionNeeded)
+        val target = if (ducked) (base * duckingFactor).coerceIn(0f, 1f) else base
+        runCatching { backend.setVolume(target) }
     }
 
     private fun notifyState() {

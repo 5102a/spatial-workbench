@@ -84,6 +84,11 @@ enum class LocalMediaSelectionError {
     UNSUPPORTED_FORMAT,
     INVALID_URI,
     PICKER_UNAVAILABLE,
+    NETWORK_UNREACHABLE,
+    HTTP_ERROR,
+    TIMEOUT,
+    EMPTY_SOURCE,
+    UNKNOWN,
 }
 
 data class LocalMediaSelectionState(

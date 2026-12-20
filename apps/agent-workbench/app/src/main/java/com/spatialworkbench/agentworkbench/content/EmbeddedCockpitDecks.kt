@@ -77,6 +77,8 @@ import com.spatialworkbench.agentworkbench.media.CinemaModeSession
 import com.spatialworkbench.agentworkbench.media.CinemaModeUi
 import com.spatialworkbench.agentworkbench.media.CinemaPlaybackEngine
 import com.spatialworkbench.agentworkbench.media.CinemaPresentationMode
+import com.spatialworkbench.agentworkbench.media.CinemaReminderOverlay
+import com.spatialworkbench.agentworkbench.media.CinemaReminderPolicy
 import com.spatialworkbench.agentworkbench.media.CinemaVideoSurface
 import com.spatialworkbench.agentworkbench.media.LocalMediaSelectionControls
 import com.spatialworkbench.agentworkbench.media.rememberLocalMediaPicker
@@ -1089,12 +1091,17 @@ fun EmbeddedCinemaTheaterDeck(
     val isZh = strings.language == ResolvedLanguage.ZH_CN
     val engine = remember(context) { CinemaPlaybackEngine.ensureInitialized(context) }
     val mediaState by engine.mediaState.collectAsState()
+    val reminders by engine.reminders.collectAsState()
     val cinemaMode by CinemaModeSession.state.collectAsState()
     val pickLocalMedia = rememberLocalMediaPicker(engine, ownerId = "cinema_embedded")
     val summary = remember(state) { AppRuntimeSummary.from(state) }
     val attentionNeeded = summary.health == AppHealthState.ATTENTION_NEEDED ||
         summary.health == AppHealthState.INTERRUPTED
-    val effectiveVolume = cinema.effectiveVolume(attentionNeeded)
+    val effectiveVolume = if (reminders.isNotEmpty() && cinema.audioDuckingEnabled) {
+        (cinema.volume.coerceIn(0f, 1f) * CinemaReminderPolicy.DEFAULT_DUCK_FACTOR).coerceIn(0f, 1f)
+    } else {
+        cinema.effectiveVolume(attentionNeeded)
+    }
     val playbackError = mediaState.errorMessage
 
     LaunchedEffect(attentionNeeded) {
@@ -1193,6 +1200,12 @@ fun EmbeddedCinemaTheaterDeck(
                 pickLocalMedia()
             },
             onDismissError = { engine.dismissSelectionError() },
+        )
+
+        CinemaReminderOverlay(
+            reminders = reminders,
+            isZh = isZh,
+            onDismiss = { id -> engine.dismissReminder(id) },
         )
 
         val shape = RoundedCornerShape(tokens.cardCornerRadiusDp.dp)

@@ -292,7 +292,7 @@ class LocalMediaPlaybackSessionTest {
         assertEquals(0.6f, state.playback.volume, 0.0001f)
         assertFalse(state.playback.isPlaying)
         assertEquals(PlaybackStatus.ERROR, state.status)
-        assertEquals(LocalMediaSelectionError.URI_UNREADABLE, state.selection.error)
+        assertEquals(LocalMediaSelectionError.PERMISSION_DENIED, state.selection.error)
         assertTrue(state.selection.canRetry)
         assertTrue(state.selection.canExit)
         assertTrue(backend.setSourceCalls.isEmpty())
@@ -307,13 +307,13 @@ class LocalMediaPlaybackSessionTest {
         )
         val synced = session.syncFromWorkspace(restoredPlayback) { false }
         assertEquals(PlaybackStatus.ERROR, synced.status)
-        assertEquals(LocalMediaSelectionError.URI_UNREADABLE, synced.selection.error)
+        assertEquals(LocalMediaSelectionError.PERMISSION_DENIED, synced.selection.error)
         session.ensurePrepared()
         session.attachSurface("cinema_window", "surface")
         session.ensurePrepared()
         val after = session.current()
         assertEquals(PlaybackStatus.ERROR, after.status)
-        assertEquals(LocalMediaSelectionError.URI_UNREADABLE, after.selection.error)
+        assertEquals(LocalMediaSelectionError.PERMISSION_DENIED, after.selection.error)
         assertTrue(after.selection.canRetry)
         assertTrue(after.selection.canExit)
         assertEquals(MediaSourceKind.LOCAL_DOCUMENT, after.source.kind)
@@ -513,7 +513,7 @@ class LocalMediaPlaybackSessionTest {
 
         val rejected = session.restoreSaved { false }
         assertEquals(PlaybackStatus.ERROR, rejected.status)
-        assertEquals(LocalMediaSelectionError.URI_UNREADABLE, rejected.selection.error)
+        assertEquals(LocalMediaSelectionError.PERMISSION_DENIED, rejected.selection.error)
         assertFalse(rejected.playback.isPlaying)
         val setSourceCount = backend.setSourceCalls.size
         assertEquals(0, backend.prepareCalls)
@@ -524,7 +524,7 @@ class LocalMediaPlaybackSessionTest {
         // while sourceUrl is unchanged; the rejected state must ignore it.
         val synced = session.syncFromWorkspace(rejected.playback.copy(isPlaying = true)) { false }
         assertEquals(PlaybackStatus.ERROR, synced.status)
-        assertEquals(LocalMediaSelectionError.URI_UNREADABLE, synced.selection.error)
+        assertEquals(LocalMediaSelectionError.PERMISSION_DENIED, synced.selection.error)
         assertFalse(synced.playback.isPlaying)
         assertFalse(backend.isPlaying)
         assertEquals(setSourceCount, backend.setSourceCalls.size)
@@ -536,7 +536,7 @@ class LocalMediaPlaybackSessionTest {
         // Direct session play toggle must not enter PREPARING either.
         val toggled = session.togglePlayPause { true }
         assertEquals(PlaybackStatus.ERROR, toggled.status)
-        assertEquals(LocalMediaSelectionError.URI_UNREADABLE, toggled.selection.error)
+        assertEquals(LocalMediaSelectionError.PERMISSION_DENIED, toggled.selection.error)
         assertFalse(toggled.playback.isPlaying)
         assertEquals(0, backend.prepareCalls)
         assertEquals(0, backend.startCount)
@@ -681,7 +681,7 @@ class LocalMediaPlaybackSessionTest {
             assertEquals("$label rejected status", PlaybackStatus.IDLE, rejected.status)
             assertEquals(
                 "$label rejected error",
-                LocalMediaSelectionError.URI_UNREADABLE,
+                LocalMediaSelectionError.PERMISSION_DENIED,
                 rejected.selection.error,
             )
             assertFalse("$label rejected play flag", rejected.playback.isPlaying)
@@ -735,7 +735,7 @@ class LocalMediaPlaybackSessionTest {
             assertEquals("$label denied status", PlaybackStatus.IDLE, denied.status)
             assertEquals(
                 "$label denied error",
-                LocalMediaSelectionError.URI_UNREADABLE,
+                LocalMediaSelectionError.PERMISSION_DENIED,
                 denied.selection.error,
             )
             assertFalse("$label denied play flag", denied.playback.isPlaying)

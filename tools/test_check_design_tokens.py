@@ -365,6 +365,70 @@ class ColorGateTests(CheckerTestCase):
         self.assertEqual(payload["hardcodedColors"]["baselineCount"], 0)
         self.assertEqual(len(payload["hardcodedColors"]["staleWhitelistEntries"]), 1)
 
+    def test_stale_whitelist_entry_fails_while_exact_match_passes(self):
+        root = self.make_temp_root(copy_default_whitelist=False)
+        fixture = root / FIXTURE_FILE
+        self.write_text(fixture, "val c = Color(0xFF112233)\n")
+        self.write_json(
+            root / WHITELIST_RELATIVE,
+            self.single_whitelist_entry({"Color(0xFF112233)": 1}),
+        )
+        code, payload = self.invoke("--root", root, "--json")
+        self.assertEqual(code, 0, payload["failures"])
+        self.assertEqual(payload["hardcodedColors"]["staleWhitelistEntries"], [])
+        self.assertEqual(payload["hardcodedColors"]["violations"], [])
+        self.write_json(
+            root / WHITELIST_RELATIVE,
+            self.single_whitelist_entry({"Color(0xFF112233)": 2}),
+        )
+        code, payload = self.invoke("--root", root, "--json")
+        self.assertEqual(code, 1)
+        expected_path = f"whitelist:{FIXTURE_FILE}:Color(0xFF112233)"
+        self.assert_has_failure(payload, "stale_whitelist_entry", path=expected_path)
+        self.assertEqual(
+            payload["hardcodedColors"]["staleWhitelistEntries"],
+            [{
+                "file": FIXTURE_FILE,
+                "literal": "Color(0xFF112233)",
+                "allowed": 2,
+                "actual": 1,
+            }],
+        )
+        stale = [
+            item for item in payload["hardcodedColors"]["violations"]
+            if item["code"] == "stale_whitelist_entry"
+        ]
+        self.assertEqual(len(stale), 1)
+        self.assertEqual(
+            (stale[0]["path"], stale[0]["file"], stale[0]["literal"],
+             stale[0]["expected"], stale[0]["actual"], stale[0]["allowed"]),
+            (expected_path, FIXTURE_FILE, "Color(0xFF112233)", 2, 1, 2),
+        )
+
+    def test_missing_or_ghost_whitelist_target_fails_as_stale(self):
+        root = self.make_temp_root(copy_default_whitelist=False)
+        fixture = root / FIXTURE_FILE
+        self.write_text(fixture, "val safe = 1\n")
+        self.write_json(
+            root / WHITELIST_RELATIVE,
+            self.single_whitelist_entry({"Color(0xFF112233)": 1}),
+        )
+        code, payload = self.invoke("--root", root, "--json")
+        self.assertEqual(code, 1)
+        self.assert_has_failure(
+            payload, "stale_whitelist_entry", path=f"whitelist:{FIXTURE_FILE}:Color(0xFF112233)"
+        )
+        ghost_file = "apps/demo/src/main/Ghost.kt"
+        document = self.single_whitelist_entry({"Color(0xFF112233)": 1})
+        document["entries"][0]["file"] = ghost_file
+        self.write_json(root / WHITELIST_RELATIVE, document)
+        code, payload = self.invoke("--root", root, "--json")
+        self.assertEqual(code, 1)
+        self.assert_has_failure(
+            payload, "stale_whitelist_entry", path=f"whitelist:{ghost_file}:Color(0xFF112233)"
+        )
+        self.assertFalse((root / ghost_file).exists())
+
     def test_new_or_excess_hardcoded_color_fails_whitelist(self):
         root = self.make_temp_root(copy_default_whitelist=False)
         fixture = root / FIXTURE_FILE
@@ -453,6 +517,11 @@ class ColorGateTests(CheckerTestCase):
         violation = payload["hardcodedColors"]["violations"]
         self.assertEqual(len(violation), 1)
         self.assertEqual(violation[0]["waiver"], "baseState")
+        self.write_text(fixture, "val c = Color(0xFF112233)\n")
+        code, payload = self.invoke("--root", root, "--base-state", base_path, "--json")
+        self.assertEqual(code, 0, payload["failures"])
+        self.assertEqual(len(payload["hardcodedColors"]["staleBaseEntries"]), 1)
+        self.assertEqual(payload["hardcodedColors"]["violations"], [])
         self.write_text(base_path, "{broken")
         code, payload = self.invoke("--root", root, "--base-state", base_path, "--json")
         self.assertEqual(code, 1)

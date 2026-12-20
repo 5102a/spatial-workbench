@@ -1806,6 +1806,14 @@ def evaluate_whitelist(occurrences, whitelist, today):
                     "allowed": allowed,
                     "actual": actual,
                 })
+                violations.append(failure(
+                    "stale_whitelist_entry", "whitelist",
+                    f"whitelist:{file_value}:{literal}",
+                    allowed, actual,
+                    f"stale whitelist entry for {literal} in {file_value}: "
+                    f"allows {allowed}, found {actual}; lower or remove it",
+                    file=file_value, literal=literal, allowed=allowed, waiver="stale",
+                ))
     for (file_value, literal), group in sorted(grouped.items()):
         entry = entries.get(file_value)
         if file_value in expired_files:

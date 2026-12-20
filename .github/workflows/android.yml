@@ -233,6 +233,58 @@ jobs:
             fi
           fi
 
+      - name: Download pinned Aether SDK 0.8.4 from aether-desk static dir
+        id: download_aether_sdk
+        env:
+          AETHER_SDK_COMMIT: "d08e1fda633a8ad3d09674634bfd5a9e56290613"
+          AETHER_SDK_BASE_URL: "https://raw.githubusercontent.com/5102a/aether-desk/d08e1fda633a8ad3d09674634bfd5a9e56290613/sdk/android/maven/com/aetherdesk/aether-client-sdk/0.8.4"
+          # Upstream SHA256SUMS.txt records CRLF hash 28567220... for .pom; raw Git blob at d08e1fd is LF.
+          EXPECTED_POM_SHA256: "636f44cf0f1c6fe67c6948f28b3e2393d198fba44bf195867c8f8d1ea3d658f3"
+          EXPECTED_AAR_SHA256: "b1ea910625662f50da6220f95f5456b9e446b0f370678c5e1f5232f2183dfce9"
+          EXPECTED_AAR_BYTES: "9019170"
+          EXPECTED_MODULE_SHA256: "dee70132c1565ae9fd1fa8647a15424311b3b1b3b1e684dc392a6efd2102fc5e"
+        run: |
+          set -euo pipefail
+          sdk_dir="$HOME/.m2/repository/com/aetherdesk/aether-client-sdk/0.8.4"
+          stage_dir="$RUNNER_TEMP/aether-sdk-0.8.4"
+          rm -rf "$stage_dir"
+          mkdir -p "$stage_dir" "$sdk_dir"
+          rm -f "$sdk_dir/aether-client-sdk-0.8.4.pom" "$sdk_dir/aether-client-sdk-0.8.4.aar" "$sdk_dir/aether-client-sdk-0.8.4.module"
+
+          download_and_verify() {
+            local filename="$1"
+            local expected_sha="$2"
+            local expected_bytes="${3:-}"
+            local target="$stage_dir/$filename"
+            curl -fsS --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 120 -o "$target" "$AETHER_SDK_BASE_URL/$filename"
+            if [[ ! -s "$target" ]]; then
+              echo "::error::H1_SDK_PIN_MISMATCH empty or missing file: $filename"
+              exit 1
+            fi
+            if [[ -n "$expected_bytes" ]]; then
+              local actual_bytes
+              actual_bytes="$(stat -c '%s' "$target")"
+              if [[ "$actual_bytes" != "$expected_bytes" ]]; then
+                echo "::error::H1_SDK_PIN_MISMATCH byte size mismatch for $filename: actual=$actual_bytes expected=$expected_bytes"
+                exit 1
+              fi
+            fi
+            local actual_sha
+            actual_sha="$(sha256sum "$target" | awk '{print $1}')"
+            if [[ "$actual_sha" != "$expected_sha" ]]; then
+              echo "::error::H1_SDK_PIN_MISMATCH sha256 mismatch for $filename: actual=$actual_sha expected=$expected_sha"
+              exit 1
+            fi
+          }
+
+          download_and_verify "aether-client-sdk-0.8.4.pom" "$EXPECTED_POM_SHA256"
+          download_and_verify "aether-client-sdk-0.8.4.aar" "$EXPECTED_AAR_SHA256" "$EXPECTED_AAR_BYTES"
+          download_and_verify "aether-client-sdk-0.8.4.module" "$EXPECTED_MODULE_SHA256"
+
+          mv -f "$stage_dir/aether-client-sdk-0.8.4.pom" "$sdk_dir/aether-client-sdk-0.8.4.pom"
+          mv -f "$stage_dir/aether-client-sdk-0.8.4.aar" "$sdk_dir/aether-client-sdk-0.8.4.aar"
+          mv -f "$stage_dir/aether-client-sdk-0.8.4.module" "$sdk_dir/aether-client-sdk-0.8.4.module"
+
       - name: Preflight mavenLocal Aether SDK dependency
         id: preflight
         run: |

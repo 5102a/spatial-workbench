@@ -393,6 +393,24 @@ class WorkflowStaticTest(unittest.TestCase):
                     f"{path.name} must run tools/test_check_ci_workflows.py",
                 )
 
+    def test_docs_workflow_runs_design_token_gate_steps(self):
+        document = parse_yaml(DOCS_WORKFLOW.read_text(encoding="utf-8"))
+        steps = document["jobs"]["docs"]["steps"]
+        runs = [step.get("run", "") for step in steps]
+        gate_runs = [run for run in runs if "tools/check_design_tokens.py" in run]
+        self.assertEqual(len(gate_runs), 1)
+        self.assertIn("python3 -I -B", gate_runs[0])
+        self.assertIn("--json", gate_runs[0])
+        test_runs = [run for run in runs if "tools/test_check_design_tokens.py" in run]
+        self.assertEqual(len(test_runs), 1)
+        self.assertIn("python3 -B", test_runs[0])
+        for step in steps:
+            if "design_tokens" in str(step.get("run", "")):
+                self.assertNotIn("continue-on-error", step)
+                self.assertNotIn("if", step)
+                self.assertNotIn("||", step.get("run", ""))
+
+
     def test_jobs_do_not_use_unpinned_reusable_workflows_or_continue_on_error(self):
         sha_pin = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
         for path in (DOCS_WORKFLOW, ANDROID_WORKFLOW):

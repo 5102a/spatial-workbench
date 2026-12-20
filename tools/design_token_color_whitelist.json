@@ -1,0 +1,189 @@
+{
+  "schemaVersion": 1,
+  "description": "KR1.1 WP-08 migration debt whitelist for hardcoded UI colors in apps/. Entries must carry owner, expiry date and ticket; expired entries fail close. Remove literals as WP-02A/WP-03/WP-04/WP-06/WP-07A migrate to SpatialDesignTokensV2.",
+  "entries": [
+    {
+      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/AgentVoiceAndHubUi.kt",
+      "owner": "WP-06-agent-hub-hitl",
+      "expiresOn": "2027-03-31",
+      "ticket": "KR1.1-WP-08",
+      "reason": "WP-06 Agent Hub and HITL migration debt; replace with WP-01 semantic tokens.",
+      "literals": {
+        "Color(0xFF0E172A)": 1,
+        "Color(0xFF23D19E)": 6,
+        "Color(0xFF34D399)": 2,
+        "Color(0xFF38BDF8)": 1,
+        "Color(0xFF38D9C0)": 3,
+        "Color(0xFF60A5FA)": 2,
+        "Color(0xFF7C8CFF)": 1,
+        "Color(0xFFA78BFA)": 1,
+        "Color(0xFFEB4752)": 3,
+        "Color(0xFFF5A629)": 7,
+        "Color(0xFFFF7A90)": 2,
+        "Color(0xFFFFB86C)": 1
+      }
+    },
+    {
+      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/CinemaPlayerWindow.kt",
+      "owner": "workbench-ui-maintainers",
+      "expiresOn": "2027-03-31",
+      "ticket": "KR1.1-WP-08",
+      "reason": "Cinema player window colors awaiting migration to WP-01 tokens.",
+      "literals": {
+        "Color(0xFF07090F)": 1,
+        "Color(0xFFFCA5A5)": 1
+      }
+    },
+    {
+      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/CockpitWingPanels.kt",
+      "owner": "WP-03-control-center-home",
+      "expiresOn": "2027-03-31",
+      "ticket": "KR1.1-WP-08",
+      "reason": "WP-03 Control Center migration debt; replace with WP-01 semantic tokens.",
+      "literals": {
+        "Color(0xFF23D19E)": 3,
+        "Color(0xFF38BDF8)": 2,
+        "Color(0xFF60A5FA)": 1,
+        "Color(0xFF7FA6D6)": 1,
+        "Color(0xFFEB4752)": 1,
+        "Color(0xFFF5A629)": 2
+      }
+    },
+    {
+      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/DevToolsWindow.kt",
+      "owner": "WP-07A-diagnostics",
+      "expiresOn": "2027-03-31",
+      "ticket": "KR1.1-WP-08",
+      "reason": "WP-07A Diagnostics migration debt; replace with WP-01 semantic tokens.",
+      "literals": {
+        "Color(0xFF101520)": 1,
+        "Color(0xFF7FD1AE)": 1,
+        "Color(0xFF94A3B8)": 1,
+        "Color(0xFFFCA5A5)": 1
+      }
+    },
+    {
+      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/EmbeddedCockpitDecks.kt",
+      "owner": "WP-04-stream-cockpit",
+      "expiresOn": "2027-03-31",
+      "ticket": "KR1.1-WP-08",
+      "reason": "WP-04 Stream and embedded cockpit migration debt; replace with WP-01 semantic tokens.",
+      "literals": {
+        "Color(0xEC04070E)": 1,
+        "Color(0xF004060C)": 1,
+        "Color(0xFF060912)": 1,
+        "Color(0xFF23D19E)": 4,
+        "Color(0xFF38BDF8)": 1,
+        "Color(0xFF38F2FF)": 1,
+        "Color(0xFF60A5FA)": 1,
+        "Color(0xFF7FA6D6)": 1,
+        "Color(0xFFEB4752)": 4,
+        "Color(0xFFF5A629)": 6,
+        "Color(0xFFFCA5A5)": 1
+      }
+    },
+    {
+      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/HomePage.kt",
+      "owner": "WP-03-control-center-home",
+      "expiresOn": "2027-03-31",
+      "ticket": "KR1.1-WP-08",
+      "reason": "WP-03 Control Center Home migration debt; replace with WP-01 semantic tokens.",
+      "literals": {
+        "Color(0xFF23D19E)": 7,
+        "Color(0xFF38BDF8)": 4,
+        "Color(0xFF60A5FA)": 1,
+        "Color(0xFF7FA6D6)": 2,
+        "Color(0xFFEB4752)": 1,
+        "Color(0xFFF5A629)": 6
+      }
+    },
+    {
+      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/StreamSurfaceWindow.kt",
+      "owner": "WP-04-stream-cockpit",
+      "expiresOn": "2027-03-31",
+      "ticket": "KR1.1-WP-08",
+      "reason": "WP-04 StreamSurfaceWindow migration debt; replace with WP-01 semantic tokens.",
+      "literals": {
+        "Color(0x3823D19E)": 1,
+        "Color(0xEA050811)": 1,
+        "Color(0xFF060912)": 1,
+        "Color(0xFF23D19E)": 3,
+        "Color(0xFF7FA6D6)": 1,
+        "Color(0xFFEB4752)": 3,
+        "Color(0xFFF5A629)": 5,
+        "Color(0xFFFCA5A5)": 2
+      }
+    },
+    {
+      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/VisualDashboardWindow.kt",
+      "owner": "WP-06-agent-hub-hitl",
+      "expiresOn": "2027-03-31",
+      "ticket": "KR1.1-WP-08",
+      "reason": "WP-06 VisualDashboardWindow migration debt; replace Compose colors and CSS hex literals with WP-01 tokens.",
+      "literals": {
+        "#065f46": 1,
+        "#0b1120": 1,
+        "#1e293b": 1,
+        "#334155": 1,
+        "#38bdf8": 1,
+        "#6ee7b7": 1,
+        "#cbd5e1": 1,
+        "#e2e8f0": 1,
+        "Color(0xFF0F172A)": 1,
+        "Color(0xFF10B981)": 2,
+        "Color(0xFF1F2937)": 1,
+        "Color(0xFF23D19E)": 1,
+        "Color(0xFF38BDF8)": 2,
+        "Color(0xFF3B82F6)": 1,
+        "Color(0xFF5B8FD1)": 1,
+        "Color(0xFF64748B)": 1,
+        "Color(0xFFA855F7)": 1,
+        "Color(0xFFEF4444)": 1,
+        "Color(0xFFF59E0B)": 1,
+        "Color(0xFFF5A629)": 1
+      }
+    },
+    {
+      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/spatialkit/SpatialUiKit.kt",
+      "owner": "WP-02A-primitives",
+      "expiresOn": "2027-03-31",
+      "ticket": "KR1.1-WP-08",
+      "reason": "WP-02A SpatialUiKit primitive fallback colors awaiting token migration.",
+      "literals": {
+        "Color(0x52000000)": 1,
+        "Color(0x66000000)": 1,
+        "Color(0xFF041418)": 1,
+        "Color(0xFF23D19E)": 1,
+        "Color(0xFF38F2FF)": 2,
+        "Color(0xFFF5A629)": 1,
+        "Color(0xFFF8FAFC)": 1
+      }
+    },
+    {
+      "file": "apps/agent-workbench/app/src/main/res/drawable/sci_fi_box.xml",
+      "owner": "WP-02A-primitives",
+      "expiresOn": "2027-03-31",
+      "ticket": "KR1.1-WP-08",
+      "reason": "WP-02A drawable stroke color awaiting migration to WP-01 token resource.",
+      "literals": {
+        "#989898": 5
+      }
+    },
+    {
+      "file": "apps/agent-workbench/app/src/main/res/values/colors.xml",
+      "owner": "WP-02A-primitives",
+      "expiresOn": "2027-03-31",
+      "ticket": "KR1.1-WP-08",
+      "reason": "WP-02A Android color resources awaiting replacement by WP-01 token resources.",
+      "literals": {
+        "#FF000000": 1,
+        "#FF018786": 1,
+        "#FF03DAC5": 1,
+        "#FF3700B3": 1,
+        "#FF6200EE": 1,
+        "#FFBB86FC": 1,
+        "#FFFFFFFF": 1
+      }
+    }
+  ]
+}

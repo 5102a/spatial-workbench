@@ -35,36 +35,6 @@
       }
     },
     {
-      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/CockpitWingPanels.kt",
-      "owner": "WP-03-control-center-home",
-      "expiresOn": "2027-03-31",
-      "ticket": "KR1.1-WP-08",
-      "reason": "WP-03 Control Center migration debt; replace with WP-01 semantic tokens.",
-      "literals": {
-        "Color(0xFF23D19E)": 3,
-        "Color(0xFF38BDF8)": 2,
-        "Color(0xFF60A5FA)": 1,
-        "Color(0xFF7FA6D6)": 1,
-        "Color(0xFFEB4752)": 1,
-        "Color(0xFFF5A629)": 2
-      }
-    },
-    {
-      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/HomePage.kt",
-      "owner": "WP-03-control-center-home",
-      "expiresOn": "2027-03-31",
-      "ticket": "KR1.1-WP-08",
-      "reason": "WP-03 Control Center Home migration debt; replace with WP-01 semantic tokens.",
-      "literals": {
-        "Color(0xFF23D19E)": 7,
-        "Color(0xFF38BDF8)": 4,
-        "Color(0xFF60A5FA)": 1,
-        "Color(0xFF7FA6D6)": 2,
-        "Color(0xFFEB4752)": 1,
-        "Color(0xFFF5A629)": 6
-      }
-    },
-    {
       "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/VisualDashboardWindow.kt",
       "owner": "WP-06-agent-hub-hitl",
       "expiresOn": "2027-03-31",

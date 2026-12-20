@@ -2268,6 +2268,7 @@ private fun VisualCommandDashboardDeck(
                             },
                         )
                     }
+                    ReviewWorkspacePanel()
                 }
             }
 

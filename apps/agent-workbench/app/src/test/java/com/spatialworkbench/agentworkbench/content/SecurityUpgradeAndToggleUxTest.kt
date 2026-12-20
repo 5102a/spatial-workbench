@@ -1,6 +1,8 @@
 package com.spatialworkbench.agentworkbench.content
 
+import com.spatialworkbench.agentworkbench.platform.AGENT_SECURITY_SCHEMA_VERSION
 import com.spatialworkbench.agentworkbench.platform.AgentRuntimeSettings
+import com.spatialworkbench.agentworkbench.platform.resolveSecurityPrefsForLoad
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -12,7 +14,7 @@ import org.junit.Test
  */
 class SecurityUpgradeAndToggleUxTest {
     @Test
-    fun upgradeNoticeGatePresentsOnceAndConsumesPendingFlag() {
+    fun upgradeNoticeGatePresentsWithoutConsumingUntilAcknowledged() {
         var pending = true
         var consumeCalls = 0
         val gate = SecurityUpgradeNoticeGate(
@@ -23,10 +25,38 @@ class SecurityUpgradeAndToggleUxTest {
             },
         )
 
-        assertTrue("Pending notice must be presented on load", gate.shouldPresentOnLoad())
+        assertTrue("Pending notice must be presented on load", gate.resolveVisible(savedVisible = false))
+        assertTrue("Unconfirmed notice must keep the pending flag", pending)
+        assertEquals("Presenting must not consume before user confirmation", 0, consumeCalls)
+        assertFalse("Same gate must not present twice", gate.resolveVisible(savedVisible = false))
+
+        // Configuration recreation restores visible state with a fresh gate instance.
+        val recreatedGate = SecurityUpgradeNoticeGate(
+            isPending = { pending },
+            consume = {
+                consumeCalls++
+                pending = false
+            },
+        )
+        assertTrue(
+            "Recreated gate must keep a restored visible notice",
+            recreatedGate.resolveVisible(savedVisible = true),
+        )
+        assertEquals("Recomposition/recreation must not consume pending flag", 0, consumeCalls)
+        assertTrue(pending)
+
+        // Leaving the section before confirmation keeps the pending flag for the next visit.
+        assertTrue(gate.resolveVisible(savedVisible = true))
+        assertEquals(0, consumeCalls)
+        assertTrue(pending)
+
+        // Explicit user confirmation is the only path that consumes the flag exactly once.
+        assertTrue(recreatedGate.acknowledge())
         assertEquals(1, consumeCalls)
-        assertFalse("Consuming the notice must clear pending", pending)
-        assertFalse("Notice must never be presented twice", gate.shouldPresentOnLoad())
+        assertFalse("Acknowledging must clear pending", pending)
+        assertFalse("Acknowledged gate must not present again", recreatedGate.resolveVisible(savedVisible = false))
+        assertFalse("Acknowledged gate must not re-show restored state", recreatedGate.resolveVisible(savedVisible = true))
+        assertFalse("Acknowledge must be idempotent", recreatedGate.acknowledge())
         assertEquals(1, consumeCalls)
     }
 
@@ -37,8 +67,9 @@ class SecurityUpgradeAndToggleUxTest {
             isPending = { false },
             consume = { consumeCalls++ },
         )
+        assertFalse(gate.resolveVisible(savedVisible = false))
         assertFalse(gate.shouldPresentOnLoad())
-        assertFalse(gate.shouldPresentOnLoad())
+        assertFalse("No pending notice means acknowledge must not consume", gate.acknowledge())
         assertEquals(0, consumeCalls)
     }
 
@@ -123,5 +154,81 @@ class SecurityUpgradeAndToggleUxTest {
         )
         assertNull(noPendingState.pending)
         assertNull(noEffect)
+    }
+
+    @Test
+    fun securityToggleDispatchWiresConfirmedEnableAndImmediateDisableIntoPersistedSettings() {
+        var settings = AgentRuntimeSettings()
+        var updateCalls = 0
+        val updateSettings: ((AgentRuntimeSettings) -> AgentRuntimeSettings) -> Unit = { transform ->
+            updateCalls++
+            settings = transform(settings)
+        }
+        var uiState = SecurityToggleUiState()
+
+        // Single tap while off only opens confirmation and never writes settings.
+        val (pending, showEffect) = dispatchSecurityToggleEffect(
+            state = uiState,
+            event = SecurityToggleEvent.ToggleRequested(SecurityToggleKind.A2A_HOST, currentlyEnabled = false),
+            updateSettings = updateSettings,
+        )
+        uiState = pending
+        assertEquals(SecurityToggleKind.A2A_HOST, uiState.pending)
+        assertEquals(SecurityToggleEffect.ShowConfirmation(SecurityToggleKind.A2A_HOST), showEffect)
+        assertEquals(0, updateCalls)
+        assertFalse(settings.a2aHostEnabled)
+
+        // Explicit confirmation persists through updateSettings (AgentRuntimePrefsStore path).
+        val (afterConfirm, enableEffect) = dispatchSecurityToggleEffect(
+            state = uiState,
+            event = SecurityToggleEvent.ConfirmEnable,
+            updateSettings = updateSettings,
+        )
+        uiState = afterConfirm
+        assertEquals(SecurityToggleEffect.EnableNow(SecurityToggleKind.A2A_HOST), enableEffect)
+        assertEquals(1, updateCalls)
+        assertTrue(settings.a2aHostEnabled)
+        assertFalse(settings.allowRemoteControl)
+
+        val reloadedEnabled = resolveSecurityPrefsForLoad(
+            storedA2aHostEnabled = settings.a2aHostEnabled,
+            storedAllowRemoteControl = settings.allowRemoteControl,
+            storedSchemaVersion = AGENT_SECURITY_SCHEMA_VERSION,
+            hasExistingPreferences = true,
+        )
+        assertTrue(reloadedEnabled.a2aHostEnabled)
+        assertFalse(reloadedEnabled.allowRemoteControl)
+        assertFalse(reloadedEnabled.needsMigration)
+        assertFalse(reloadedEnabled.upgradeNoticePending)
+
+        // Disabling an enabled toggle writes immediately without confirmation.
+        val (afterDisable, disableEffect) = dispatchSecurityToggleEffect(
+            state = uiState,
+            event = SecurityToggleEvent.ToggleRequested(SecurityToggleKind.A2A_HOST, currentlyEnabled = true),
+            updateSettings = updateSettings,
+        )
+        uiState = afterDisable
+        assertEquals(SecurityToggleUiState(), uiState)
+        assertEquals(SecurityToggleEffect.DisableNow(SecurityToggleKind.A2A_HOST), disableEffect)
+        assertEquals(2, updateCalls)
+        assertFalse(settings.a2aHostEnabled)
+
+        val reloadedDisabled = resolveSecurityPrefsForLoad(
+            storedA2aHostEnabled = settings.a2aHostEnabled,
+            storedAllowRemoteControl = settings.allowRemoteControl,
+            storedSchemaVersion = AGENT_SECURITY_SCHEMA_VERSION,
+            hasExistingPreferences = true,
+        )
+        assertFalse(reloadedDisabled.a2aHostEnabled)
+
+        // Cancelling confirmation never calls updateSettings.
+        val (cancelled, cancelEffect) = dispatchSecurityToggleEffect(
+            state = SecurityToggleUiState(pending = SecurityToggleKind.ALLOW_REMOTE_CONTROL),
+            event = SecurityToggleEvent.Cancel,
+            updateSettings = updateSettings,
+        )
+        assertEquals(SecurityToggleUiState(), cancelled)
+        assertEquals(SecurityToggleEffect.DismissConfirmation, cancelEffect)
+        assertEquals(2, updateCalls)
     }
 }

@@ -33,7 +33,9 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -107,7 +109,11 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialTypography
 import com.spatialworkbench.agentworkbench.spatialkit.spatialInteractiveHover
 import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 /** Color role resolved against the active WP-01 v2 semantic palette (never a raw literal). */
 enum class AgentHubColorRole {
@@ -1209,21 +1215,18 @@ fun AgentAndA2aSettingsSection(
             consume = { AgentRuntimePrefsStore.consumeSecurityUpgradeNotice(context) },
         )
     }
-    var showSecurityUpgradeNotice by remember { mutableStateOf(false) }
+    var showSecurityUpgradeNotice by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(upgradeGate) {
-        if (upgradeGate.shouldPresentOnLoad()) {
-            showSecurityUpgradeNotice = true
-        }
+        showSecurityUpgradeNotice = upgradeGate.resolveVisible(showSecurityUpgradeNotice)
     }
     var securityToggleUi by remember { mutableStateOf(SecurityToggleUiState()) }
     fun dispatchSecurityToggle(event: SecurityToggleEvent) {
-        val (next, effect) = SecurityToggleSpec.reduce(securityToggleUi, event)
+        val (next, _) = dispatchSecurityToggleEffect(
+            state = securityToggleUi,
+            event = event,
+            updateSettings = { transform -> SpatialAgentCoordinator.updateSettings(transform) },
+        )
         securityToggleUi = next
-        if (effect is SecurityToggleEffect.DisableNow || effect is SecurityToggleEffect.EnableNow) {
-            SpatialAgentCoordinator.updateSettings { current ->
-                SecurityToggleSpec.apply(current, effect)
-            }
-        }
     }
 
     var baseUrlDraft by remember(settings.llmConfig.baseUrl) { mutableStateOf(settings.llmConfig.baseUrl) }
@@ -1259,7 +1262,10 @@ fun AgentAndA2aSettingsSection(
                 SpatialGhostIconButton(
                     text = if (isZh) "我知道了" else "Got it",
                     compact = true,
-                    onClick = { showSecurityUpgradeNotice = false },
+                    onClick = {
+                        upgradeGate.acknowledge()
+                        showSecurityUpgradeNotice = false
+                    },
                 )
             }
         }
@@ -2002,34 +2008,60 @@ fun AgentAndA2aSettingsSection(
 }
 
 private const val APPROVAL_HOST_POLL_MS = 100L
+private const val APPROVAL_HOST_IDLE_POLL_MS = 1_000L
 private const val APPROVAL_NOTICE_DURATION_MS = 4_000L
 
 /**
- * Polls the real [ApprovalBroker]-backed [SpatialApprovalController] and exposes the trusted
- * approval sheet state to the top-most HomePage augment layer. Approval and denial callbacks
- * are physical UI button paths only; voice utterances never reach this controller.
+ * Drives the real [ApprovalBroker]-backed [SpatialApprovalController] off the main thread
+ * ([Dispatchers.IO]) and exposes the trusted approval sheet state to the top-most HomePage
+ * augment layer. Polling is event/activity driven instead of unconditional 10 Hz:
+ * pending entries poll fast for the 800 ms guard and countdown, an active local turn or A2A host
+ * uses a slow discovery poll, and a fully idle HUD makes zero broker calls until state changes.
+ * Approval and denial callbacks are physical UI button paths only; voice utterances never reach
+ * this controller.
  */
 @Composable
 internal fun rememberSpatialApprovalHost(language: ResolvedLanguage): SpatialApprovalHostState {
     val latestLanguage by rememberUpdatedState(language)
     var sheetState by remember { mutableStateOf(ApprovalSheetUiState.EMPTY) }
     var noticeKind by remember { mutableStateOf<ApprovalSheetNoticeKind?>(null) }
+    var decisionInFlight by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val runtime = remember {
+        SpatialApprovalHostRuntime(
+            controllerProvider = { SpatialAgentCoordinator.approvalSheetController() },
+            ioDispatcher = Dispatchers.IO,
+        )
+    }
+    val wakeSignals = remember {
+        SpatialAgentCoordinator.state.drop(1).map { Unit }
+    }
+    val isAgentActive: () -> Boolean = {
+        val agentState = SpatialAgentCoordinator.state.value
+        agentState.isRunning || agentState.a2aHostRunning
+    }
 
     fun publishNotice(kind: ApprovalSheetNoticeKind) {
         noticeKind = kind
-        SpatialAgentCoordinator.announceApprovalOutcome(kind, latestLanguage)
+        if (kind != ApprovalSheetNoticeKind.REJECTED) {
+            SpatialAgentCoordinator.announceApprovalOutcome(kind, latestLanguage)
+        }
     }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            val controller = SpatialAgentCoordinator.approvalSheetController()
-            val tick = controller.tick()
-            sheetState = tick.state
-            if (tick.expired.isNotEmpty()) {
-                publishNotice(ApprovalSheetNoticeKind.EXPIRED)
-            }
-            delay(APPROVAL_HOST_POLL_MS)
-        }
+    LaunchedEffect(runtime) {
+        runApprovalHostLoop(
+            runtime = runtime,
+            wakeSignals = wakeSignals,
+            isAgentActive = isAgentActive,
+            pollIntervalMs = APPROVAL_HOST_POLL_MS,
+            idlePollIntervalMs = APPROVAL_HOST_IDLE_POLL_MS,
+            onTick = { tick ->
+                sheetState = tick.state
+                if (tick.expired.isNotEmpty()) {
+                    publishNotice(ApprovalSheetNoticeKind.EXPIRED)
+                }
+            },
+        )
     }
 
     LaunchedEffect(noticeKind) {
@@ -2041,25 +2073,31 @@ internal fun rememberSpatialApprovalHost(language: ResolvedLanguage): SpatialApp
     }
 
     val onApprove: () -> Unit = {
-        val controller = SpatialAgentCoordinator.approvalSheetController()
-        val result = controller.approve(source = ApprovalInputSource.PHYSICAL_UI_BUTTON)
-        val tick = controller.tick()
-        sheetState = tick.state
-        if (result is ApprovalSheetDecisionResult.Expired || tick.expired.isNotEmpty()) {
-            publishNotice(ApprovalSheetNoticeKind.EXPIRED)
+        if (!decisionInFlight) {
+            decisionInFlight = true
+            scope.launch {
+                try {
+                    val outcome = runtime.approve()
+                    sheetState = outcome.tick.state
+                    approvalDecisionNoticeKind(outcome.result, outcome.tick)?.let(::publishNotice)
+                } finally {
+                    decisionInFlight = false
+                }
+            }
         }
     }
     val onDeny: () -> Unit = {
-        val controller = SpatialAgentCoordinator.approvalSheetController()
-        val result = controller.deny(source = ApprovalInputSource.PHYSICAL_UI_BUTTON)
-        val tick = controller.tick()
-        sheetState = tick.state
-        when {
-            result is ApprovalSheetDecisionResult.Expired || tick.expired.isNotEmpty() ->
-                publishNotice(ApprovalSheetNoticeKind.EXPIRED)
-            result is ApprovalSheetDecisionResult.Submitted &&
-                result.decision == ApprovalDecisionValue.DENY ->
-                publishNotice(ApprovalSheetNoticeKind.DENIED)
+        if (!decisionInFlight) {
+            decisionInFlight = true
+            scope.launch {
+                try {
+                    val outcome = runtime.deny()
+                    sheetState = outcome.tick.state
+                    approvalDecisionNoticeKind(outcome.result, outcome.tick)?.let(::publishNotice)
+                } finally {
+                    decisionInFlight = false
+                }
+            }
         }
     }
 
@@ -2072,22 +2110,60 @@ internal fun rememberSpatialApprovalHost(language: ResolvedLanguage): SpatialApp
 }
 
 /**
- * Shows the one-time fail-closed security upgrade notice at most once per process after a
- * migrated install. Consuming the pending flag is bound to presenting the notice.
+ * Shows the one-time fail-closed security upgrade notice at most once per migrated install.
+ * Presenting the notice only marks it visible; [consume] is deferred until [acknowledge] (user
+ * confirmation), so an unconfirmed notice stays pending for the next visit. [resolveVisible]
+ * preserves an already-visible notice across recomposition / configuration recreation.
  */
 class SecurityUpgradeNoticeGate(
     private val isPending: () -> Boolean,
     private val consume: () -> Unit,
 ) {
     private var presented = false
+    private var acknowledged = false
 
     fun shouldPresentOnLoad(): Boolean {
-        if (presented) return false
+        if (presented || acknowledged) return false
         if (!isPending()) return false
+        presented = true
+        return true
+    }
+
+    fun resolveVisible(savedVisible: Boolean): Boolean {
+        if (acknowledged) return false
+        if (savedVisible) {
+            presented = true
+            return true
+        }
+        return shouldPresentOnLoad()
+    }
+
+    fun acknowledge(): Boolean {
+        if (acknowledged) return false
+        if (!presented && !isPending()) return false
+        acknowledged = true
         presented = true
         consume()
         return true
     }
+}
+
+/**
+ * Reduces a security-toggle event and wires decision effects into [updateSettings]. The pure
+ * helper keeps the Compose wiring testable on the JVM without an Android runtime.
+ */
+internal fun dispatchSecurityToggleEffect(
+    state: SecurityToggleUiState,
+    event: SecurityToggleEvent,
+    updateSettings: ((AgentRuntimeSettings) -> AgentRuntimeSettings) -> Unit,
+): Pair<SecurityToggleUiState, SecurityToggleEffect?> {
+    val (next, effect) = SecurityToggleSpec.reduce(state, event)
+    if (effect is SecurityToggleEffect.DisableNow || effect is SecurityToggleEffect.EnableNow) {
+        updateSettings { current ->
+            SecurityToggleSpec.apply(current, effect)
+        }
+    }
+    return next to effect
 }
 
 enum class SecurityToggleKind {

@@ -5,6 +5,7 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -13,9 +14,9 @@ import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -23,23 +24,22 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -55,16 +55,18 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.hover.LinearEasing as SpatialHoverLinearEasing
 import com.pico.spatial.ui.foundation.hover.SpatialHoverEffectGroup
@@ -75,15 +77,40 @@ import com.pico.spatial.ui.foundation.material.backgroundMaterial
 import com.pico.spatial.ui.foundation.tooltip
 import com.pico.spatial.ui.graphics.SpatialHoverStyle
 import com.pico.spatial.ui.platform.Material
-import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
-import com.spatialworkbench.agentworkbench.i18n.WorkbenchStrings
 
 fun SpatialColorRgba.toComposeColor(alphaScale: Float = 1f): Color =
     Color(red = r, green = g, blue = b, alpha = (a * alphaScale).coerceIn(0f, 1f))
 
+fun SpatialColorTokenV2.toComposeColor(alphaScale: Float = 1f): Color =
+    Color(
+        red = red / 255f,
+        green = green / 255f,
+        blue = blue / 255f,
+        alpha = (alpha * alphaScale).coerceIn(0f, 1f),
+    )
+
+internal fun mixColors(
+    base: Color,
+    accent: Color,
+    accentFraction: Float,
+    alpha: Float = base.alpha,
+): Color {
+    val fraction = accentFraction.coerceIn(0f, 1f)
+    return Color(
+        red = base.red * (1f - fraction) + accent.red * fraction,
+        green = base.green * (1f - fraction) + accent.green * fraction,
+        blue = base.blue * (1f - fraction) + accent.blue * fraction,
+        alpha = alpha.coerceIn(0f, 1f),
+    )
+}
+
+private fun SpatialColorTokensV2.transparent(): Color = surface.toComposeColor(alphaScale = 0f)
+
 val LocalSpatialThemeTokens = compositionLocalOf {
     SpatialDesignSystemRegistry.tokensFor(SpatialUiThemeId.ALPINE_GLASS)
 }
+
+val LocalSpatialV2Tokens = compositionLocalOf { SpatialDesignTokensV2.defaultTokens }
 
 val LocalEyeGazeCursorEnabled = compositionLocalOf { true }
 
@@ -129,6 +156,222 @@ fun openPicoInteractionModeDialog(context: android.content.Context): Boolean {
 }
 
 /**
+ * V2 token facade consumed by the primitives in this file. Values come from
+ * [SpatialDesignTokensV2] using the PICO optical target (12.5sp minimum readable font size).
+ */
+object SpatialPrimitiveTokens {
+    val opticalTarget: SpatialOpticalTargetV2 = SpatialOpticalTargetV2.ANDROID_PICO
+
+    fun control(size: SpatialControlSizeV2): SpatialControlTokensV2 =
+        SpatialDesignTokensV2.controlsAndroidPico.first { it.size == size }
+
+    fun controlFor(compact: Boolean): SpatialControlTokensV2 =
+        control(if (compact) SpatialControlSizeV2.SM else SpatialControlSizeV2.MD)
+
+    fun typography(role: SpatialTypographyRoleV2): SpatialTextStyleTokenV2 =
+        SpatialDesignTokensV2.typographyFor(opticalTarget).forRole(role)
+
+    fun textStyle(
+        token: SpatialTextStyleTokenV2,
+        fontFamily: FontFamily = FontFamily.Default,
+    ): TextStyle {
+        val weight = when (token.weight) {
+            SpatialFontWeightV2.REGULAR -> FontWeight.Normal
+            SpatialFontWeightV2.MEDIUM -> FontWeight.Medium
+            SpatialFontWeightV2.SEMIBOLD -> FontWeight.SemiBold
+        }
+        return TextStyle(
+            fontFamily = if (token.usesMonospace) FontFamily.Monospace else fontFamily,
+            fontSize = token.fontSizeSp.sp,
+            lineHeight = (token.fontSizeSp * token.lineHeightMultiplier).sp,
+            fontWeight = weight,
+            letterSpacing = (token.fontSizeSp * token.letterSpacingEm).sp,
+            fontFeatureSettings = if (token.tabularNums) "tnum" else null,
+        )
+    }
+
+    fun controlTextStyle(control: SpatialControlTokensV2): TextStyle {
+        val base = typography(SpatialTypographyRoleV2.CONTROL)
+        return textStyle(base.copy(fontSizeSp = control.fontSizeSp))
+    }
+
+    /**
+     * v2-token panel (chrome shell) recipe. WP-02A replaced the raw `22.dp` default and the legacy
+     * v1 `compactDensity` gate with this recipe: [SpatialDensityV2] is the only density input and
+     * every value comes from [SpatialDesignTokensV2].
+     */
+    fun panelRecipe(density: SpatialDensityV2): SpatialPanelRecipeV2 {
+        val spacing = SpatialDesignTokensV2.spacing
+        val radii = SpatialDesignTokensV2.radii
+        return when (density) {
+            SpatialDensityV2.REGULAR -> SpatialPanelRecipeV2(
+                paddingXDp = spacing.cardPadLgDp,
+                paddingYDp = spacing.cardPadSmDp,
+                contentSpacingDp = spacing.cardPadSmDp,
+                cornerRadiusDp = radii.cardLgDp,
+            )
+
+            SpatialDensityV2.COMPACT -> SpatialPanelRecipeV2(
+                paddingXDp = spacing.cardPadSmDp,
+                paddingYDp = spacing.bentoGridGapMobileDp,
+                contentSpacingDp = spacing.bentoGridGapMobileDp,
+                cornerRadiusDp = radii.cardLgDp,
+            )
+        }
+    }
+
+    /** v2-token card (bento card) recipe; replaces the raw `16.dp` default and the v1 gate. */
+    fun cardRecipe(density: SpatialDensityV2): SpatialCardRecipeV2 {
+        val spacing = SpatialDesignTokensV2.spacing
+        val radii = SpatialDesignTokensV2.radii
+        return when (density) {
+            SpatialDensityV2.REGULAR -> SpatialCardRecipeV2(
+                contentPaddingDp = spacing.cardPadSmDp,
+                contentSpacingDp = spacing.siblingControlsDp,
+                cornerRadiusDp = radii.cardMdDp,
+            )
+
+            SpatialDensityV2.COMPACT -> SpatialCardRecipeV2(
+                contentPaddingDp = spacing.cardPadSmDp,
+                contentSpacingDp = spacing.inlineIconTextDp,
+                cornerRadiusDp = radii.cardMdDp,
+            )
+        }
+    }
+}
+
+/**
+ * Explicit v2 density input for the panel/card recipes.
+ *
+ * v2 ships no density token, so WP-02A stops reading the legacy v1 `compactDensity` and
+ * `useAccentTopBar` flags and takes an explicit parameter instead. Page-level density and
+ * accent-bar decisions belong to WP-03.
+ */
+enum class SpatialDensityV2 { REGULAR, COMPACT }
+
+/** v2-token panel recipe: chrome shell padding, content gap and corner radius. */
+data class SpatialPanelRecipeV2(
+    val paddingXDp: Int,
+    val paddingYDp: Int,
+    val contentSpacingDp: Int,
+    val cornerRadiusDp: Int,
+)
+
+/** v2-token card recipe: content padding, content gap and corner radius. */
+data class SpatialCardRecipeV2(
+    val contentPaddingDp: Int,
+    val contentSpacingDp: Int,
+    val cornerRadiusDp: Int,
+)
+
+/**
+ * WP-00 decision 1: the six legacy themes are migration-period compatibility aliases of the v2 dual
+ * mode, not six independent palettes.
+ *
+ * This table is the single app-side statement of that mapping and must stay equal to
+ * [SpatialDesignSystemRegistry.resolveV2Theme] (asserted by `SpatialUiKitTokenTest`). Rendering six
+ * alias tiles is a temporary presentation: whether the selector keeps six tiles or becomes a
+ * dual-mode control is WP-03's decision.
+ */
+object SpatialThemeAliasesV2 {
+    val LEGACY_TO_V2: Map<SpatialUiThemeId, SpatialDesignThemeV2> = mapOf(
+        SpatialUiThemeId.ALPINE_GLASS to SpatialDesignThemeV2.SPATIAL_DARK,
+        SpatialUiThemeId.MIDNIGHT_COCKPIT to SpatialDesignThemeV2.SPATIAL_DARK,
+        SpatialUiThemeId.CYBER_HUD to SpatialDesignThemeV2.SPATIAL_DARK,
+        SpatialUiThemeId.MR_ADAPTIVE to SpatialDesignThemeV2.SPATIAL_DARK,
+        SpatialUiThemeId.WARM_ATELIER to SpatialDesignThemeV2.PORCELAIN_LIGHT,
+        SpatialUiThemeId.ZEN_PAPER to SpatialDesignThemeV2.PORCELAIN_LIGHT,
+    )
+
+    val dualModes: List<SpatialDesignThemeV2> = listOf(
+        SpatialDesignThemeV2.SPATIAL_DARK,
+        SpatialDesignThemeV2.PORCELAIN_LIGHT,
+    )
+
+    fun v2ThemeFor(themeId: SpatialUiThemeId): SpatialDesignThemeV2 = LEGACY_TO_V2.getValue(themeId)
+
+    fun v2TokensFor(themeId: SpatialUiThemeId): SpatialThemeTokensV2 =
+        SpatialDesignTokensV2.themeFor(v2ThemeFor(themeId))
+
+    fun aliasesFor(theme: SpatialDesignThemeV2): List<SpatialUiThemeId> =
+        LEGACY_TO_V2.filterValues { it == theme }.keys.toList()
+}
+
+/** Pure interaction state resolver shared by buttons, segments, tabs and toggle rows. */
+data class SpatialControlState(
+    val enabled: Boolean = true,
+    val loading: Boolean = false,
+    val selected: Boolean = false,
+    val focused: Boolean = false,
+    val hovered: Boolean = false,
+    val pressed: Boolean = false,
+) {
+    val interactiveEnabled: Boolean
+        get() = enabled && !loading
+
+    val disabledAlpha: Float
+        get() = if (enabled) 1f else 0.45f
+
+    val focusRingVisible: Boolean
+        get() = interactiveEnabled && focused
+
+    val pressedScale: Float
+        get() = when {
+            !interactiveEnabled -> 1f
+            pressed -> 0.97f
+            hovered -> 1.02f
+            else -> 1f
+        }
+}
+
+/** Pure tab semantics resolver: Role.Tab + selected state + visible indicator + focus ring. */
+data class SpatialTabState(
+    val selected: Boolean,
+    val enabled: Boolean = true,
+    val focused: Boolean = false,
+) {
+    val role: Role
+        get() = Role.Tab
+
+    val semanticsSelected: Boolean
+        get() = selected
+
+    val indicatorVisible: Boolean
+        get() = selected
+
+    val focusRingVisible: Boolean
+        get() = enabled && focused
+}
+
+object SpatialPrimitiveSemantics {
+    fun control(
+        enabled: Boolean,
+        loading: Boolean,
+        selected: Boolean,
+        focused: Boolean,
+        hovered: Boolean,
+        pressed: Boolean,
+    ): SpatialControlState = SpatialControlState(
+        enabled = enabled,
+        loading = loading,
+        selected = selected,
+        focused = focused,
+        hovered = hovered,
+        pressed = pressed,
+    )
+
+    fun tab(
+        selected: Boolean,
+        enabled: Boolean = true,
+        focused: Boolean = false,
+    ): SpatialTabState = SpatialTabState(
+        selected = selected,
+        enabled = enabled,
+        focused = focused,
+    )
+}
+
+/**
  * Real-time 90Hz PICO OS 6 out-of-process Eye-Gaze Focus Cursor overlay.
  *
  * PICO OS 6's privacy sandbox intentionally withholds raw eye-gaze `(x, y)` hover motion events
@@ -146,10 +389,15 @@ fun SpatialEyeGazeCursorGrid(
     modifier: Modifier = Modifier,
 ) {
     if (!enabled) return
-    val accent = LocalSpatialThemeTokens.current.accent.toComposeColor()
-    // 16ms linear instant-snap tween replaces PICO's slow ~250ms default fade so the eye-gaze reticle
-    // tracks rapid saccades at full 90Hz compositor speed with zero sluggish trailing.
-    // `clearAndSetSemantics` + single-node `drawBehind` keeps accessibility & Compose layout overhead near zero.
+    val colors = LocalSpatialV2Tokens.current.colors
+    val accent = colors.accent.toComposeColor()
+    val ringColor = colors.accentCyan.toComposeColor()
+    val dotColor = colors.fg.toComposeColor()
+    val scrimColor = colors.bg.toComposeColor(alphaScale = 0.32f)
+    // PICO compositor eye-gaze exception: fixed 16ms linear snap tween replaces the slow ~250ms
+    // default fade so the reticle tracks rapid saccades at 90Hz. This latency is intentionally
+    // exempt from reduced-motion zeroing (see SpatialMotion.picoCompositorEyeGazeLatencyMs).
+    // `clearAndSetSemantics` + single-node `drawBehind` keeps accessibility & layout overhead low.
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -169,7 +417,7 @@ fun SpatialEyeGazeCursorGrid(
                             .spatialHoverEffect { ctx ->
                                 animation(
                                     spatialHoverTween(
-                                        durationMillis = 16,
+                                        durationMillis = SpatialMotion.picoCompositorEyeGazeLatencyMs,
                                         delayMillis = 0,
                                         bezier = SpatialHoverLinearEasing,
                                     ),
@@ -181,14 +429,14 @@ fun SpatialEyeGazeCursorGrid(
                                 val c = center
                                 val ringR = 9.dp.toPx()
                                 val dotR = 2.6.dp.toPx()
-                                drawCircle(color = Color(0x52000000), radius = ringR + 1.5.dp.toPx(), center = c)
+                                drawCircle(color = scrimColor, radius = ringR + 1.5.dp.toPx(), center = c)
                                 drawCircle(
-                                    color = Color(0xFF38F2FF),
+                                    color = ringColor,
                                     radius = ringR,
                                     center = c,
                                     style = Stroke(width = 2.dp.toPx()),
                                 )
-                                drawCircle(color = Color.White, radius = dotR, center = c)
+                                drawCircle(color = dotColor, radius = dotR, center = c)
                                 drawCircle(
                                     color = accent,
                                     radius = dotR + 0.6.dp.toPx(),
@@ -216,11 +464,14 @@ fun SpatialHandLaserOverlay(
     rightClickActive: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val colors = LocalSpatialV2Tokens.current.colors
     val beamColor = when {
-        rightClickActive -> Color(0xFFF5A629)
-        pressed -> Color(0xFF23D19E)
-        else -> Color(0xFF38F2FF)
+        rightClickActive -> colors.warn.toComposeColor()
+        pressed -> colors.success.toComposeColor()
+        else -> colors.accentCyan.toComposeColor()
     }
+    val scrimColor = colors.bg.toComposeColor(alphaScale = 0.40f)
+    val dotColor = colors.fg.toComposeColor()
     Canvas(modifier = modifier.fillMaxSize()) {
         val tx = (normX.coerceIn(0f, 1f)) * size.width
         val ty = (normY.coerceIn(0f, 1f)) * size.height
@@ -246,9 +497,9 @@ fun SpatialHandLaserOverlay(
         )
         // Precision crosshair ring + center pinpoint dot
         val ringR = if (pressed) 16f else 12f
-        drawCircle(color = Color(0x66000000), radius = ringR + 2f, center = target)
+        drawCircle(color = scrimColor, radius = ringR + 2f, center = target)
         drawCircle(color = beamColor, radius = ringR, center = target, style = Stroke(width = 2.6f))
-        drawCircle(color = Color.White, radius = if (pressed) 4.5f else 3.2f, center = target)
+        drawCircle(color = dotColor, radius = if (pressed) 4.5f else 3.2f, center = target)
     }
 }
 
@@ -260,18 +511,24 @@ enum class GlassButtonVariant {
 }
 
 /**
- * Provides unified PICO OS 6 Spatial Surface Design Tokens across all containers
- * (Planar windows, Stage wings, status banners, and floating Augment capsule bars).
+ * Provides unified v2 design tokens, legacy surface tokens for existing pages, eye-gaze cursor
+ * state and reduced-motion preference across all containers.
  */
 @Composable
 fun SpatialThemeProvider(
     themeId: SpatialUiThemeId,
     eyeGazeCursorEnabled: Boolean = true,
+    reducedMotion: Boolean? = null,
     content: @Composable () -> Unit,
 ) {
     val tokens = remember(themeId) { SpatialDesignSystemRegistry.tokensFor(themeId) }
+    val v2Tokens = remember(themeId) { SpatialDesignSystemRegistry.resolveV2Tokens(themeId) }
+    val systemReducedMotion = rememberSystemReducedMotionPreference()
+    val effectiveReducedMotion = reducedMotion ?: systemReducedMotion
     CompositionLocalProvider(
         LocalSpatialThemeTokens provides tokens,
+        LocalSpatialV2Tokens provides v2Tokens,
+        LocalSpatialReducedMotion provides effectiveReducedMotion,
         LocalEyeGazeCursorEnabled provides eyeGazeCursorEnabled,
     ) {
         content()
@@ -279,102 +536,84 @@ fun SpatialThemeProvider(
 }
 
 /**
- * Optics-calibrated spatial typography scale designed for Micro-OLED + Pancake lenses at 1.4-2.0m.
- * Avoids thin small glyphs that shimmer or wash out under glare by using Medium/SemiBold weights,
- * comfortable font sizes (>=13sp), and slightly open tracking.
+ * V2 spatial typography scale calibrated for Micro-OLED + Pancake optics. Sizes, line heights,
+ * weights (only 400/500/600) and tracking come from [SpatialDesignTokensV2.typographyAndroidPico].
+ * Legacy field names stay available so existing page code compiles unchanged.
  */
 object SpatialTypography {
-    val windowTitle = TextStyle(
-        fontSize = 22.sp,
-        lineHeight = 28.sp,
-        fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.2.sp,
+    private fun style(role: SpatialTypographyRoleV2): TextStyle =
+        SpatialPrimitiveTokens.textStyle(SpatialPrimitiveTokens.typography(role))
+
+    val windowTitle = style(SpatialTypographyRoleV2.PAGE_TITLE)
+    val sectionTitle = style(SpatialTypographyRoleV2.SECTION_TITLE)
+    val cardTitle = style(SpatialTypographyRoleV2.CARD_TITLE)
+    val body = style(SpatialTypographyRoleV2.BODY)
+    val button = SpatialPrimitiveTokens.controlTextStyle(
+        SpatialPrimitiveTokens.control(SpatialControlSizeV2.MD),
     )
-    val sectionTitle = TextStyle(
-        fontSize = 18.sp,
-        lineHeight = 24.sp,
-        fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.15.sp,
+    val buttonCompact = SpatialPrimitiveTokens.controlTextStyle(
+        SpatialPrimitiveTokens.control(SpatialControlSizeV2.SM),
     )
-    val cardTitle = TextStyle(
-        fontSize = 16.sp,
-        lineHeight = 22.sp,
-        fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.15.sp,
+    val meta = style(SpatialTypographyRoleV2.CAPTION)
+    val badge = SpatialPrimitiveTokens.controlTextStyle(
+        SpatialPrimitiveTokens.control(SpatialControlSizeV2.XS),
     )
-    val body = TextStyle(
-        fontSize = 15.sp,
-        lineHeight = 21.sp,
-        fontWeight = FontWeight.Medium,
-        letterSpacing = 0.1.sp,
-    )
-    val button = TextStyle(
-        fontSize = 15.sp,
-        lineHeight = 20.sp,
-        fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.15.sp,
-    )
-    val buttonCompact = TextStyle(
-        fontSize = 14.sp,
-        lineHeight = 18.sp,
-        fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.15.sp,
-    )
-    val meta = TextStyle(
-        fontSize = 13.5.sp,
-        lineHeight = 18.sp,
-        fontWeight = FontWeight.Medium,
-        letterSpacing = 0.15.sp,
-    )
-    val badge = TextStyle(
-        fontSize = 13.sp,
-        lineHeight = 16.sp,
-        fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.2.sp,
-    )
+    val telemetryMono = style(SpatialTypographyRoleV2.TELEMETRY_MONO)
 }
+
+private val SpatialPillShape = RoundedCornerShape(percent = 50)
 
 /**
  * Flagship PICO OS 6 anti-glare smoked-glass container shell combining hardware `Material.Thick`
  * frosted blur with a deep, even smoked tint (no milky white washout) and restrained hairline rim
  * so typography stays razor-sharp against bright 8K alpine snow or MR passthrough rooms.
+ *
+ * Density is an explicit v2 input: [density] selects a [SpatialPrimitiveTokens.panelRecipe] built
+ * only from [SpatialDesignTokensV2]. The legacy v1 `compactDensity` / `useAccentTopBar` flags no
+ * longer gate this primitive (WP-02A); [accentTopBar] is an explicit opt-in and page-level density
+ * and accent-bar decisions belong to WP-03. An explicit [paddingDp] still wins, so existing callers
+ * keep their values; the default padding is now token-derived (18dp horizontal / 14dp vertical).
  */
 @Composable
 fun SpatialPanelScaffold(
     modifier: Modifier = Modifier,
-    paddingDp: Dp = 22.dp,
+    paddingDp: Dp? = null,
     bottomAugmentBar: (@Composable () -> Unit)? = null,
+    density: SpatialDensityV2 = SpatialDensityV2.REGULAR,
+    accentTopBar: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
-    val effectiveCorner = if (tokens.compactDensity) 18.dp else tokens.windowCornerRadiusDp.dp
-    val shape = RoundedCornerShape(effectiveCorner)
-    val effectivePad = if (tokens.compactDensity) (paddingDp - 4.dp).coerceAtLeast(12.dp) else paddingDp
-    val spacing = if (tokens.compactDensity) 10.dp else 14.dp
+    val v2 = LocalSpatialV2Tokens.current
+    val colors = v2.colors
+    val recipe = SpatialPrimitiveTokens.panelRecipe(density)
+    val shape = RoundedCornerShape(recipe.cornerRadiusDp.dp)
+    val paddingModifier = paddingDp?.let { Modifier.padding(it) }
+        ?: Modifier.padding(horizontal = recipe.paddingXDp.dp, vertical = recipe.paddingYDp.dp)
+    val spacing = recipe.contentSpacingDp.dp
     val panelBrush = Brush.verticalGradient(
         colors = listOf(
-            tokens.panelFill.toComposeColor(alphaScale = 0.94f),
-            tokens.panelFill.toComposeColor(alphaScale = 0.98f),
+            colors.surface.toComposeColor(alphaScale = 0.94f),
+            colors.surface.toComposeColor(alphaScale = 0.98f),
         ),
     )
-    val borderColor = tokens.borderColor.toComposeColor(alphaScale = 0.92f)
+    val borderColor = colors.border.toComposeColor(alphaScale = 0.92f)
     Column(
         modifier = modifier
             .fillMaxSize()
             .clip(shape)
             .backgroundMaterial(true, Material.Thick)
             .background(panelBrush)
-            .border(tokens.panelBorderWidthDp.dp, borderColor, shape)
-            .padding(effectivePad),
+            .border(1.dp, borderColor, shape)
+            .then(paddingModifier),
         verticalArrangement = Arrangement.spacedBy(spacing),
     ) {
-        if (tokens.useAccentTopBar) {
+        if (accentTopBar) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(2.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(tokens.accent.toComposeColor(alphaScale = 0.72f)),
+                    .clip(SpatialPillShape)
+                    .background(colors.accent.toComposeColor(alphaScale = 0.72f)),
             )
         }
         Column(
@@ -422,43 +661,63 @@ fun Modifier.spatialInteractiveHover(
 /**
  * High-legibility smoked-glass interior card with subtle accent rim and zero milky glare wash,
  * plus high-visibility PICO OS 6 eye-gaze focus ring + click interaction when [onClick] is supplied.
+ *
+ * Density is an explicit v2 input: [density] selects a [SpatialPrimitiveTokens.cardRecipe] built
+ * only from [SpatialDesignTokensV2]. The legacy v1 `compactDensity` flag no longer gates this
+ * primitive (WP-02A); an explicit [contentPaddingDp] still wins, so existing callers keep their
+ * values, while the default padding is now token-derived (`cardPadSmDp`).
  */
 @Composable
 fun SpatialGlassCard(
     modifier: Modifier = Modifier,
     accentOverride: Color? = null,
     cornerRadiusDp: Dp? = null,
-    contentPaddingDp: Dp = 16.dp,
+    contentPaddingDp: Dp? = null,
     onClick: (() -> Unit)? = null,
+    density: SpatialDensityV2 = SpatialDensityV2.REGULAR,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
-    val resolvedCorner = cornerRadiusDp ?: tokens.cardCornerRadiusDp.dp
-    val resolvedPad = if (tokens.compactDensity) (contentPaddingDp - 3.dp).coerceAtLeast(10.dp) else contentPaddingDp
+    val v2 = LocalSpatialV2Tokens.current
+    val colors = v2.colors
+    val recipe = SpatialPrimitiveTokens.cardRecipe(density)
+    val resolvedCorner = cornerRadiusDp ?: recipe.cornerRadiusDp.dp
+    val resolvedPad = contentPaddingDp ?: recipe.contentPaddingDp.dp
+    val contentSpacing = recipe.contentSpacingDp.dp
     val shape = RoundedCornerShape(resolvedCorner)
     val interactionSource = remember { MutableInteractionSource() }
     val isHovered by interactionSource.collectIsHoveredAsState()
     val isPressed by interactionSource.collectIsPressedAsState()
+    val isFocused by interactionSource.collectIsFocusedAsState()
     val interactive = onClick != null
     val eyeCursorEnabled = LocalEyeGazeCursorEnabled.current
     val hoverGroup = remember { SpatialHoverEffectGroup.obtain() }
-    val focusAccent = accentOverride ?: tokens.accent.toComposeColor()
+    val focusAccent = accentOverride ?: colors.accent.toComposeColor()
+    val controlState = SpatialPrimitiveSemantics.control(
+        enabled = true,
+        loading = false,
+        selected = false,
+        focused = isFocused,
+        hovered = isHovered,
+        pressed = isPressed,
+    )
 
-    val baseCard = tokens.cardFill.toComposeColor(alphaScale = 0.96f)
+    val baseCard = colors.surface.toComposeColor(alphaScale = 0.96f)
+    val elevated = colors.surfaceWarm.toComposeColor(alphaScale = 0.96f)
     val fillColor = when {
-        isPressed -> tokens.elevatedFill.toComposeColor(alphaScale = 0.98f)
-        isHovered -> tokens.elevatedFill.toComposeColor(alphaScale = 0.94f)
+        isPressed -> elevated.copy(alpha = 0.98f)
+        isHovered -> elevated.copy(alpha = 0.94f)
         else -> baseCard
     }
     val rimColor = when {
         accentOverride != null -> accentOverride.copy(alpha = if (isHovered || isPressed) 0.90f else 0.56f)
-        isHovered || isPressed -> tokens.accent.toComposeColor(alphaScale = 0.80f)
-        else -> tokens.borderColor.toComposeColor(alphaScale = 0.56f)
+        controlState.focusRingVisible -> focusAccent.copy(alpha = 0.95f)
+        isHovered || isPressed -> colors.accent.toComposeColor(alphaScale = 0.80f)
+        else -> colors.border.toComposeColor(alphaScale = 0.56f)
     }
-    val borderWidth = if (accentOverride != null || isHovered || isPressed) {
-        (tokens.cardBorderWidthDp + 0.35f).dp
-    } else {
-        (tokens.cardBorderWidthDp * 0.85f).coerceAtLeast(0.75f).dp
+    val borderWidth = when {
+        controlState.focusRingVisible -> 2.dp
+        accentOverride != null || isHovered || isPressed -> 1.35.dp
+        else -> 0.85.dp
     }
     if (interactive) {
         Box(
@@ -497,11 +756,18 @@ fun SpatialGlassCard(
                         .border(2.2.dp, focusAccent.copy(alpha = 0.95f), shape),
                 )
             }
+            if (controlState.focusRingVisible) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .border(2.dp, focusAccent.copy(alpha = 0.95f), shape),
+                )
+            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(resolvedPad),
-                verticalArrangement = Arrangement.spacedBy(if (tokens.compactDensity) 6.dp else 8.dp),
+                verticalArrangement = Arrangement.spacedBy(contentSpacing),
                 content = content,
             )
         }
@@ -512,34 +778,37 @@ fun SpatialGlassCard(
                 .background(fillColor)
                 .border(borderWidth, rimColor, shape)
                 .padding(resolvedPad),
-            verticalArrangement = Arrangement.spacedBy(if (tokens.compactDensity) 6.dp else 8.dp),
+            verticalArrangement = Arrangement.spacedBy(contentSpacing),
             content = content,
         )
     }
 }
 
-/**
- * High-contrast anti-glare spatial pill button combining deep smoked-glass fill, SemiBold spatial
- * typography, native PICO OS 6 eye-tracking focus (`SpatialHoverStyle.Default` + 3% gaze lift),
- * pointer hover/press feedback, and Button accessibility semantics for `pico-cli interact`.
- */
+private const val SPINNER_PERIOD_MS = 820
+
 @Composable
 fun SpatialSpinner(
     modifier: Modifier = Modifier,
     sizeDp: Dp = 15.dp,
-    color: Color = LocalSpatialThemeTokens.current.accent.toComposeColor(),
+    color: Color = LocalSpatialV2Tokens.current.colors.accent.toComposeColor(),
     strokeWidthDp: Dp = 2.2.dp,
 ) {
-    val transition = rememberInfiniteTransition(label = "spatial_spinner")
-    val angle by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 820, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "spinner_angle",
-    )
+    val reducedMotion = LocalSpatialReducedMotion.current
+    val angle = if (reducedMotion) {
+        0f
+    } else {
+        val transition = rememberInfiniteTransition(label = "spatial_spinner")
+        val animated by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = SPINNER_PERIOD_MS, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "spinner_angle",
+        )
+        animated
+    }
     Canvas(modifier = modifier.size(sizeDp)) {
         val stroke = Stroke(width = strokeWidthDp.toPx(), cap = StrokeCap.Round)
         drawArc(
@@ -564,27 +833,38 @@ fun SpatialLoadingPill(
     label: String,
     modifier: Modifier = Modifier,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
-    val shape = RoundedCornerShape(999.dp)
+    val v2 = LocalSpatialV2Tokens.current
+    val colors = v2.colors
     Row(
         modifier = modifier
-            .clip(shape)
-            .background(tokens.elevatedFill.toComposeColor(alphaScale = 0.96f))
-            .border(1.2.dp, tokens.accent.toComposeColor(alphaScale = 0.72f), shape)
-            .padding(horizontal = 14.dp, vertical = 7.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+            .clip(SpatialPillShape)
+            .background(colors.surfaceWarm.toComposeColor(alphaScale = 0.96f))
+            .border(1.2.dp, colors.accent.toComposeColor(alphaScale = 0.72f), SpatialPillShape)
+            .padding(
+                horizontal = SpatialDesignTokensV2.spacing.cardPadSmDp.dp,
+                vertical = SpatialDesignTokensV2.spacing.inlineIconTextDp.dp,
+            ),
+        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SpatialSpinner(sizeDp = 14.dp, color = tokens.accent.toComposeColor())
+        SpatialSpinner(
+            sizeDp = SpatialIconSize.SM.dp.dp,
+            color = colors.accent.toComposeColor(),
+        )
         Text(
             text = label,
-            color = tokens.primaryText.toComposeColor(),
+            color = colors.fg.toComposeColor(),
             style = SpatialTypography.buttonCompact,
             maxLines = 1,
         )
     }
 }
 
+/**
+ * High-contrast anti-glare spatial pill button combining smoked-glass fill, v2 control typography,
+ * native PICO OS 6 eye-tracking focus, pointer hover/press/focus feedback, reduced-motion aware
+ * transitions and Button accessibility semantics for `pico-cli interact`.
+ */
 @Composable
 fun SpatialGlassButton(
     text: String,
@@ -595,74 +875,92 @@ fun SpatialGlassButton(
     enabled: Boolean = true,
     loading: Boolean = false,
     tooltipText: String? = null,
+    size: SpatialControlSizeV2? = null,
+    iconName: String? = null,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
-    val accent = tokens.accent.toComposeColor()
-    val elevated = tokens.elevatedFill.toComposeColor(alphaScale = 0.96f)
-    val baseCard = tokens.cardFill.toComposeColor(alphaScale = 0.92f)
-    val shape = RoundedCornerShape(tokens.buttonCornerRadiusDp.dp)
+    val v2 = LocalSpatialV2Tokens.current
+    val colors = v2.colors
+    val reducedMotion = LocalSpatialReducedMotion.current
+    val control = size?.let { SpatialPrimitiveTokens.control(it) } ?: SpatialPrimitiveTokens.controlFor(compact)
+    val shape = RoundedCornerShape(control.cornerRadiusDp.dp)
     val interactionSource = remember { MutableInteractionSource() }
     val isHovered by interactionSource.collectIsHoveredAsState()
     val isPressed by interactionSource.collectIsPressedAsState()
+    val isFocused by interactionSource.collectIsFocusedAsState()
+    val controlState = SpatialPrimitiveSemantics.control(
+        enabled = enabled,
+        loading = loading,
+        selected = variant == GlassButtonVariant.SELECTED,
+        focused = isFocused,
+        hovered = isHovered,
+        pressed = isPressed,
+    )
+    val effectiveEnabled = controlState.interactiveEnabled
+    val accent = colors.accent.toComposeColor()
+    val elevated = colors.surfaceWarm.toComposeColor(alphaScale = 0.96f)
+    val baseCard = colors.surface.toComposeColor(alphaScale = 0.92f)
 
-    val fillColor = when (variant) {
+    val targetFill = when (variant) {
         GlassButtonVariant.PRIMARY -> accent.copy(alpha = if (isPressed) 0.96f else if (isHovered) 0.90f else 0.86f)
-        GlassButtonVariant.SELECTED -> Color(
-            red = (elevated.red * 0.64f + accent.red * 0.36f).coerceIn(0f, 1f),
-            green = (elevated.green * 0.64f + accent.green * 0.36f).coerceIn(0f, 1f),
-            blue = (elevated.blue * 0.64f + accent.blue * 0.36f).coerceIn(0f, 1f),
-            alpha = 0.96f,
-        )
-        GlassButtonVariant.SECONDARY -> if (isHovered || isPressed) {
-            elevated.copy(alpha = 0.98f)
-        } else {
-            elevated.copy(alpha = 0.88f)
-        }
-        GlassButtonVariant.SUBTLE -> if (isHovered || isPressed) {
-            elevated.copy(alpha = 0.94f)
-        } else {
-            baseCard.copy(alpha = 0.84f)
-        }
+        GlassButtonVariant.SELECTED -> mixColors(elevated, accent, 0.36f, alpha = 0.96f)
+        GlassButtonVariant.SECONDARY -> if (isHovered || isPressed) elevated.copy(alpha = 0.98f) else elevated.copy(alpha = 0.88f)
+        GlassButtonVariant.SUBTLE -> if (isHovered || isPressed) elevated.copy(alpha = 0.94f) else baseCard.copy(alpha = 0.84f)
     }
-
-    val borderColor = when {
-        isPressed -> tokens.primaryText.toComposeColor(alphaScale = 0.72f)
+    val targetBorder = when {
+        isPressed -> colors.fg.toComposeColor(alphaScale = 0.72f)
         isHovered -> accent.copy(alpha = 0.84f)
         variant == GlassButtonVariant.PRIMARY -> accent.copy(alpha = 0.95f)
         variant == GlassButtonVariant.SELECTED -> accent.copy(alpha = 0.82f)
-        variant == GlassButtonVariant.SECONDARY -> tokens.borderColor.toComposeColor(alphaScale = 1.25f)
-        else -> tokens.borderColor.toComposeColor(alphaScale = 0.85f)
+        variant == GlassButtonVariant.SECONDARY -> colors.border.toComposeColor(alphaScale = 1.25f)
+        else -> colors.border.toComposeColor(alphaScale = 0.85f)
     }
-
     val textColor = when (variant) {
-        GlassButtonVariant.PRIMARY -> if (tokens.themeId == SpatialUiThemeId.CYBER_HUD) Color(0xFF041418) else Color(0xFFF8FAFC)
-        GlassButtonVariant.SELECTED -> tokens.primaryText.toComposeColor()
-        GlassButtonVariant.SECONDARY -> tokens.primaryText.toComposeColor()
-        GlassButtonVariant.SUBTLE -> if (isHovered) tokens.primaryText.toComposeColor() else tokens.secondaryText.toComposeColor()
+        GlassButtonVariant.PRIMARY -> colors.bg.toComposeColor()
+        GlassButtonVariant.SELECTED -> colors.fg.toComposeColor()
+        GlassButtonVariant.SECONDARY -> colors.fg.toComposeColor()
+        GlassButtonVariant.SUBTLE -> if (isHovered) colors.fg.toComposeColor() else colors.fg2.toComposeColor()
     }
-
-    val pressScale = if (isPressed) 0.97f else if (isHovered) 1.02f else 1f
+    val fillColor by animateColorAsState(
+        targetValue = targetFill,
+        animationSpec = SpatialMotion.tweenSpec(SpatialMotionTierV2.FAST, reducedMotion),
+        label = "glass_button_fill",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = targetBorder,
+        animationSpec = SpatialMotion.tweenSpec(SpatialMotionTierV2.FAST, reducedMotion),
+        label = "glass_button_border",
+    )
+    val pressScale by animateFloatAsState(
+        targetValue = controlState.pressedScale,
+        animationSpec = SpatialMotion.springSnappy(reducedMotion),
+        label = "glass_button_scale",
+    )
     val tooltipModifier = if (!tooltipText.isNullOrBlank()) {
         Modifier.tooltip(tooltipText, "")
     } else {
         Modifier
     }
 
-    val effectiveEnabled = enabled && !loading
     val eyeCursorEnabled = LocalEyeGazeCursorEnabled.current
     val hoverGroup = remember { SpatialHoverEffectGroup.obtain() }
     val gazeRingColor = if (variant == GlassButtonVariant.PRIMARY) {
-        Color.White.copy(alpha = 0.95f)
+        colors.bg.toComposeColor(alphaScale = 0.95f)
     } else {
         accent.copy(alpha = 0.98f)
+    }
+    val borderWidth = when {
+        controlState.focusRingVisible -> 2.dp
+        isHovered || isPressed || loading || variant == GlassButtonVariant.SELECTED -> 1.4.dp
+        else -> 1.dp
     }
     Box(
         modifier = modifier
             .graphicsLayer {
                 scaleX = pressScale
                 scaleY = pressScale
-                alpha = if (enabled) 1f else 0.45f
+                alpha = controlState.disabledAlpha
             }
+            .heightIn(min = control.heightDp.dp)
             .then(tooltipModifier)
             .spatialHoverEffectGroup(hoverGroup.behavior(SpatialHoverEffectGroup.Behavior.TriggerAndResponder))
             .spatialInteractiveHover(
@@ -673,11 +971,14 @@ fun SpatialGlassButton(
                 gazeScale = 1.07f,
             )
             .background(fillColor)
-            .border(if (isHovered || isPressed || loading || variant == GlassButtonVariant.SELECTED) 1.4.dp else 1.dp, borderColor, shape)
+            .border(borderWidth, borderColor, shape)
             .hoverable(interactionSource = interactionSource, enabled = effectiveEnabled)
             .semantics(mergeDescendants = true) {
                 role = Role.Button
                 contentDescription = text
+                if (!effectiveEnabled) {
+                    disabled()
+                }
             }
             .clickable(
                 interactionSource = interactionSource,
@@ -701,24 +1002,37 @@ fun SpatialGlassButton(
                     .border(2.4.dp, gazeRingColor, shape),
             )
         }
+        if (controlState.focusRingVisible) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .border(2.dp, accent.copy(alpha = 0.95f), shape),
+            )
+        }
         Row(
             modifier = Modifier.padding(
-                horizontal = if (compact) 14.dp else 18.dp,
-                vertical = if (compact) 8.dp else 10.dp,
+                horizontal = control.horizontalPaddingDp.dp,
+                vertical = SpatialDesignTokensV2.spacing.scaleDp.first().dp,
             ),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (loading) {
                 SpatialSpinner(
-                    sizeDp = if (compact) 13.dp else 15.dp,
+                    sizeDp = control.iconSizePx.dp,
                     color = textColor,
+                )
+            } else if (iconName != null) {
+                SpatialIcon(
+                    name = iconName,
+                    size = SpatialIconSize.forControlSize(control.size),
+                    tint = textColor,
                 )
             }
             Text(
                 text = text,
                 color = textColor,
-                style = if (compact) SpatialTypography.buttonCompact else SpatialTypography.button,
+                style = SpatialPrimitiveTokens.controlTextStyle(control),
                 maxLines = 1,
             )
         }
@@ -738,25 +1052,29 @@ fun SpatialSegmentedControl(
     modifier: Modifier = Modifier,
     compact: Boolean = false,
     fillWidth: Boolean = false,
+    size: SpatialControlSizeV2? = null,
 ) {
     if (options.isEmpty()) return
-    val tokens = LocalSpatialThemeTokens.current
-    val accent = tokens.accent.toComposeColor()
+    val v2 = LocalSpatialV2Tokens.current
+    val colors = v2.colors
+    val reducedMotion = LocalSpatialReducedMotion.current
+    val control = size?.let { SpatialPrimitiveTokens.control(it) } ?: SpatialPrimitiveTokens.controlFor(compact)
+    val accent = colors.accent.toComposeColor()
     val eyeCursorEnabled = LocalEyeGazeCursorEnabled.current
-    val trackCorner = if (tokens.buttonCornerRadiusDp < 100) (tokens.buttonCornerRadiusDp + 4).dp else 999.dp
-    val segCorner = if (tokens.buttonCornerRadiusDp < 100) tokens.buttonCornerRadiusDp.dp else 999.dp
+    val trackCorner = if (control.cornerRadiusDp < 100) (control.cornerRadiusDp + 4).dp else control.cornerRadiusDp.dp
+    val segCorner = control.cornerRadiusDp.dp
     val trackShape = RoundedCornerShape(trackCorner)
     val segShape = RoundedCornerShape(segCorner)
-    val trackBg = Color(
-        red = (tokens.panelFill.r * 0.72f).coerceIn(0f, 1f),
-        green = (tokens.panelFill.g * 0.72f).coerceIn(0f, 1f),
-        blue = (tokens.panelFill.b * 0.72f).coerceIn(0f, 1f),
+    val trackBg = mixColors(
+        base = colors.surface.toComposeColor(),
+        accent = colors.bg.toComposeColor(),
+        accentFraction = 0.28f,
         alpha = 0.78f,
     )
-    val activeFill = Color(
-        red = (tokens.elevatedFill.r * 0.74f + accent.red * 0.26f).coerceIn(0f, 1f),
-        green = (tokens.elevatedFill.g * 0.74f + accent.green * 0.26f).coerceIn(0f, 1f),
-        blue = (tokens.elevatedFill.b * 0.74f + accent.blue * 0.26f).coerceIn(0f, 1f),
+    val activeFill = mixColors(
+        base = colors.surfaceWarm.toComposeColor(),
+        accent = accent,
+        accentFraction = 0.26f,
         alpha = 0.96f,
     )
 
@@ -764,7 +1082,7 @@ fun SpatialSegmentedControl(
         modifier = modifier
             .clip(trackShape)
             .background(trackBg)
-            .border(0.85.dp, tokens.borderColor.toComposeColor(alphaScale = 0.52f), trackShape)
+            .border(0.85.dp, colors.border.toComposeColor(alphaScale = 0.52f), trackShape)
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -773,29 +1091,46 @@ fun SpatialSegmentedControl(
             val selected = idx == selectedIndex
             val interactionSource = remember(idx) { MutableInteractionSource() }
             val isHovered by interactionSource.collectIsHoveredAsState()
+            val isFocused by interactionSource.collectIsFocusedAsState()
             val hoverGroup = remember(idx) { SpatialHoverEffectGroup.obtain() }
+            val controlState = SpatialPrimitiveSemantics.control(
+                enabled = true,
+                loading = false,
+                selected = selected,
+                focused = isFocused,
+                hovered = isHovered,
+                pressed = false,
+            )
             val segBg by animateColorAsState(
                 targetValue = when {
                     selected -> activeFill
-                    isHovered -> tokens.elevatedFill.toComposeColor(alphaScale = 0.52f)
-                    else -> Color.Transparent
+                    isHovered -> colors.surfaceWarm.toComposeColor(alphaScale = 0.52f)
+                    else -> colors.transparent()
                 },
+                animationSpec = SpatialMotion.tweenSpec(SpatialMotionTierV2.FAST, reducedMotion),
                 label = "seg_bg_$idx",
             )
             val segBorder by animateColorAsState(
-                targetValue = if (selected) accent.copy(alpha = 0.58f) else Color.Transparent,
+                targetValue = when {
+                    controlState.focusRingVisible -> accent
+                    selected -> accent.copy(alpha = 0.58f)
+                    else -> colors.transparent()
+                },
+                animationSpec = SpatialMotion.tweenSpec(SpatialMotionTierV2.FAST, reducedMotion),
                 label = "seg_border_$idx",
             )
             val textColor by animateColorAsState(
                 targetValue = if (selected || isHovered) {
-                    tokens.primaryText.toComposeColor()
+                    colors.fg.toComposeColor()
                 } else {
-                    tokens.secondaryText.toComposeColor(alphaScale = 0.92f)
+                    colors.fg2.toComposeColor(alphaScale = 0.92f)
                 },
+                animationSpec = SpatialMotion.tweenSpec(SpatialMotionTierV2.FAST, reducedMotion),
                 label = "seg_text_$idx",
             )
             Box(
                 modifier = (if (fillWidth) Modifier.weight(1f) else Modifier)
+                    .heightIn(min = control.heightDp.dp)
                     .spatialHoverEffectGroup(hoverGroup.behavior(SpatialHoverEffectGroup.Behavior.TriggerAndResponder))
                     .spatialInteractiveHover(
                         shape = segShape,
@@ -805,10 +1140,15 @@ fun SpatialSegmentedControl(
                         gazeScale = 1.04f,
                     )
                     .background(segBg, segShape)
-                    .border(if (selected) 1.dp else 0.dp, segBorder, segShape)
+                    .border(
+                        width = if (controlState.focusRingVisible) 2.dp else if (selected) 1.dp else 0.dp,
+                        color = segBorder,
+                        shape = segShape,
+                    )
                     .hoverable(interactionSource)
                     .semantics(mergeDescendants = true) {
                         role = Role.Button
+                        this.selected = selected
                         contentDescription = label
                     }
                     .clickable(
@@ -834,12 +1174,116 @@ fun SpatialSegmentedControl(
                 Text(
                     text = label,
                     color = textColor,
-                    style = if (compact) SpatialTypography.meta else SpatialTypography.buttonCompact,
+                    style = SpatialPrimitiveTokens.controlTextStyle(control),
                     maxLines = 1,
                     modifier = Modifier.padding(
-                        horizontal = if (compact) 10.dp else 14.dp,
-                        vertical = if (compact) 6.dp else 7.dp,
+                        horizontal = control.horizontalPaddingDp.dp,
+                        vertical = SpatialDesignTokensV2.spacing.scaleDp.first().dp,
                     ),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Tab bar with accessible selection semantics: every tab is `Role.Tab` with `selected` state and
+ * a visible bottom indicator on the active tab. Uses the v2 control size matrix and motion tokens.
+ *
+ * Verification boundary: the pure resolvers ([SpatialPrimitiveSemantics.tab]) and the source
+ * wiring are unit-tested, but the Compose runtime semantics tree (`Role.Tab` propagation, selected
+ * state readback, indicator visibility at runtime) is NOT verified here — this module has no
+ * `compose-ui-test` / Robolectric dependency. Runtime verification belongs to the WP-08 UI harness.
+ */
+@Composable
+fun SpatialTabs(
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    size: SpatialControlSizeV2 = SpatialControlSizeV2.MD,
+    fillWidth: Boolean = false,
+) {
+    if (options.isEmpty()) return
+    val v2 = LocalSpatialV2Tokens.current
+    val colors = v2.colors
+    val reducedMotion = LocalSpatialReducedMotion.current
+    val control = SpatialPrimitiveTokens.control(size)
+    val accent = colors.accent.toComposeColor()
+    val focusShape = RoundedCornerShape(control.cornerRadiusDp.dp)
+    Row(
+        modifier = modifier
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
+            .selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        options.forEachIndexed { idx, label ->
+            val selected = idx == selectedIndex
+            val interactionSource = remember(idx) { MutableInteractionSource() }
+            val isHovered by interactionSource.collectIsHoveredAsState()
+            val isFocused by interactionSource.collectIsFocusedAsState()
+            val tabState = SpatialPrimitiveSemantics.tab(
+                selected = selected,
+                enabled = true,
+                focused = isFocused,
+            )
+            val contentColor by animateColorAsState(
+                targetValue = when {
+                    selected -> colors.fg.toComposeColor()
+                    isHovered -> colors.fg2.toComposeColor()
+                    else -> colors.fg2.toComposeColor(alphaScale = 0.88f)
+                },
+                animationSpec = SpatialMotion.tweenSpec(SpatialMotionTierV2.FAST, reducedMotion),
+                label = "tab_text_$idx",
+            )
+            val indicatorColor by animateColorAsState(
+                targetValue = if (tabState.indicatorVisible) accent else accent.copy(alpha = 0f),
+                animationSpec = SpatialMotion.tweenSpec(SpatialMotionTierV2.BASE, reducedMotion),
+                label = "tab_indicator_$idx",
+            )
+            Box(
+                modifier = (if (fillWidth) Modifier.weight(1f) else Modifier)
+                    .heightIn(min = control.heightDp.dp)
+                    .hoverable(interactionSource)
+                    .selectable(
+                        selected = tabState.semanticsSelected,
+                        interactionSource = interactionSource,
+                        indication = LocalIndication.current,
+                        enabled = tabState.enabled,
+                        role = tabState.role,
+                        onClick = { onSelect(idx) },
+                    )
+                    .semantics(mergeDescendants = true) {
+                        role = tabState.role
+                        this.selected = tabState.semanticsSelected
+                        contentDescription = label
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (tabState.focusRingVisible) {
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .border(2.dp, accent, focusShape),
+                    )
+                }
+                Text(
+                    text = label,
+                    color = contentColor,
+                    style = SpatialPrimitiveTokens.controlTextStyle(control),
+                    maxLines = 1,
+                    modifier = Modifier.padding(
+                        horizontal = control.horizontalPaddingDp.dp,
+                        vertical = SpatialDesignTokensV2.spacing.scaleDp.first().dp,
+                    ),
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .background(indicatorColor),
                 )
             }
         }
@@ -860,39 +1304,58 @@ fun SpatialGhostIconButton(
     compact: Boolean = false,
     tooltipText: String? = null,
     contentDesc: String = text,
+    enabled: Boolean = true,
+    size: SpatialControlSizeV2? = null,
+    iconName: String? = null,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
-    val accent = tokens.accent.toComposeColor()
+    val v2 = LocalSpatialV2Tokens.current
+    val colors = v2.colors
+    val reducedMotion = LocalSpatialReducedMotion.current
+    val control = size?.let { SpatialPrimitiveTokens.control(it) } ?: SpatialPrimitiveTokens.controlFor(compact)
+    val accent = colors.accent.toComposeColor()
     val eyeCursorEnabled = LocalEyeGazeCursorEnabled.current
-    val shape = RoundedCornerShape(tokens.buttonCornerRadiusDp.dp)
+    val shape = RoundedCornerShape(control.cornerRadiusDp.dp)
     val interactionSource = remember { MutableInteractionSource() }
     val isHovered by interactionSource.collectIsHoveredAsState()
     val isPressed by interactionSource.collectIsPressedAsState()
+    val isFocused by interactionSource.collectIsFocusedAsState()
+    val controlState = SpatialPrimitiveSemantics.control(
+        enabled = enabled,
+        loading = false,
+        selected = active,
+        focused = isFocused,
+        hovered = isHovered,
+        pressed = isPressed,
+    )
     val hoverGroup = remember { SpatialHoverEffectGroup.obtain() }
 
     val fillColor by animateColorAsState(
         targetValue = when {
             isPressed -> accent.copy(alpha = 0.28f)
             active -> accent.copy(alpha = 0.18f)
-            isHovered -> Color.White.copy(alpha = 0.11f)
-            else -> Color.Transparent
+            isHovered -> colors.fg.toComposeColor(alphaScale = 0.11f)
+            else -> colors.transparent()
         },
+        animationSpec = SpatialMotion.tweenSpec(SpatialMotionTierV2.FAST, reducedMotion),
         label = "ghost_fill",
     )
     val borderColor by animateColorAsState(
         targetValue = when {
+            controlState.focusRingVisible -> accent.copy(alpha = 0.95f)
             active -> accent.copy(alpha = 0.52f)
-            isHovered -> tokens.borderColor.toComposeColor(alphaScale = 0.75f)
-            else -> Color.Transparent
+            isHovered -> colors.border.toComposeColor(alphaScale = 0.75f)
+            else -> colors.transparent()
         },
+        animationSpec = SpatialMotion.tweenSpec(SpatialMotionTierV2.FAST, reducedMotion),
         label = "ghost_border",
     )
     val textColor by animateColorAsState(
         targetValue = when {
-            active -> tokens.primaryText.toComposeColor()
-            isHovered -> tokens.primaryText.toComposeColor()
-            else -> tokens.secondaryText.toComposeColor(alphaScale = 0.96f)
+            active -> colors.fg.toComposeColor()
+            isHovered -> colors.fg.toComposeColor()
+            else -> colors.fg2.toComposeColor(alphaScale = 0.96f)
         },
+        animationSpec = SpatialMotion.tweenSpec(SpatialMotionTierV2.FAST, reducedMotion),
         label = "ghost_text",
     )
     val tooltipModifier = if (!tooltipText.isNullOrBlank()) {
@@ -903,31 +1366,42 @@ fun SpatialGhostIconButton(
 
     Box(
         modifier = modifier
+            .graphicsLayer { alpha = controlState.disabledAlpha }
+            .heightIn(min = control.heightDp.dp)
             .then(tooltipModifier)
             .spatialHoverEffectGroup(hoverGroup.behavior(SpatialHoverEffectGroup.Behavior.TriggerAndResponder))
             .spatialInteractiveHover(
                 shape = shape,
-                enabled = true,
+                enabled = controlState.interactiveEnabled,
                 hoverStyle = SpatialHoverStyle.Highlight,
                 liftOnGaze = true,
                 gazeScale = 1.06f,
             )
             .background(fillColor, shape)
-            .border(if (active || isHovered) 1.dp else 0.dp, borderColor, shape)
-            .hoverable(interactionSource)
+            .border(
+                width = if (controlState.focusRingVisible) 2.dp else if (active || isHovered) 1.dp else 0.dp,
+                color = borderColor,
+                shape = shape,
+            )
+            .hoverable(interactionSource, enabled = controlState.interactiveEnabled)
             .semantics(mergeDescendants = true) {
                 role = Role.Button
                 contentDescription = contentDesc
+                selected = active
+                if (!controlState.interactiveEnabled) {
+                    disabled()
+                }
             }
             .clickable(
                 interactionSource = interactionSource,
                 indication = LocalIndication.current,
+                enabled = controlState.interactiveEnabled,
                 role = Role.Button,
                 onClick = onClick,
             ),
         contentAlignment = Alignment.Center,
     ) {
-        if (eyeCursorEnabled) {
+        if (eyeCursorEnabled && controlState.interactiveEnabled) {
             Box(
                 modifier = Modifier
                     .matchParentSize()
@@ -939,26 +1413,40 @@ fun SpatialGhostIconButton(
                     .border(1.8.dp, accent.copy(alpha = 0.92f), shape),
             )
         }
+        if (controlState.focusRingVisible) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .border(2.dp, accent.copy(alpha = 0.95f), shape),
+            )
+        }
         Row(
             modifier = Modifier.padding(
-                horizontal = if (compact) 10.dp else 12.dp,
-                vertical = if (compact) 6.dp else 7.dp,
+                horizontal = control.horizontalPaddingDp.dp,
+                vertical = SpatialDesignTokensV2.spacing.scaleDp.first().dp,
             ),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (active && text.length > 2) {
                 Box(
                     modifier = Modifier
-                        .size(6.dp)
+                        .size(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp)
                         .clip(CircleShape)
                         .background(accent),
+                )
+            }
+            if (iconName != null) {
+                SpatialIcon(
+                    name = iconName,
+                    size = SpatialIconSize.forControlSize(control.size),
+                    tint = textColor,
                 )
             }
             Text(
                 text = text,
                 color = textColor,
-                style = if (compact) SpatialTypography.meta else SpatialTypography.buttonCompact,
+                style = SpatialPrimitiveTokens.controlTextStyle(control),
                 maxLines = 1,
             )
         }
@@ -976,50 +1464,89 @@ fun SpatialToggleRow(
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
     subtitle: String? = null,
+    enabled: Boolean = true,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
-    val accent = tokens.accent.toComposeColor()
+    val v2 = LocalSpatialV2Tokens.current
+    val colors = v2.colors
+    val reducedMotion = LocalSpatialReducedMotion.current
+    val control = SpatialPrimitiveTokens.control(SpatialControlSizeV2.MD)
+    val accent = colors.accent.toComposeColor()
     val eyeCursorEnabled = LocalEyeGazeCursorEnabled.current
-    val rowShape = RoundedCornerShape(14.dp)
+    val rowShape = RoundedCornerShape(SpatialDesignTokensV2.radii.cardMdDp.dp)
     val interactionSource = remember { MutableInteractionSource() }
     val isHovered by interactionSource.collectIsHoveredAsState()
+    val isFocused by interactionSource.collectIsFocusedAsState()
+    val controlState = SpatialPrimitiveSemantics.control(
+        enabled = enabled,
+        loading = false,
+        selected = checked,
+        focused = isFocused,
+        hovered = isHovered,
+        pressed = false,
+    )
     val hoverGroup = remember { SpatialHoverEffectGroup.obtain() }
 
     val trackColor by animateColorAsState(
-        targetValue = if (checked) accent.copy(alpha = 0.88f) else Color.White.copy(alpha = 0.16f),
+        targetValue = if (checked) {
+            accent.copy(alpha = 0.88f)
+        } else {
+            colors.fg.toComposeColor(alphaScale = 0.16f)
+        },
+        animationSpec = SpatialMotion.tweenSpec(SpatialMotionTierV2.FAST, reducedMotion),
         label = "toggle_track",
     )
     val thumbOffset by animateDpAsState(
         targetValue = if (checked) 20.dp else 2.dp,
+        animationSpec = SpatialMotion.tweenSpec(SpatialMotionTierV2.FAST, reducedMotion),
         label = "toggle_thumb",
+    )
+    val rowBackground by animateColorAsState(
+        targetValue = if (isHovered) {
+            colors.fg.toComposeColor(alphaScale = 0.08f)
+        } else {
+            colors.transparent()
+        },
+        animationSpec = SpatialMotion.tweenSpec(SpatialMotionTierV2.FAST, reducedMotion),
+        label = "toggle_row_bg",
     )
 
     Box(
         modifier = modifier
+            .graphicsLayer { alpha = controlState.disabledAlpha }
             .fillMaxWidth()
+            .heightIn(min = control.heightDp.dp)
             .spatialHoverEffectGroup(hoverGroup.behavior(SpatialHoverEffectGroup.Behavior.TriggerAndResponder))
             .spatialInteractiveHover(
                 shape = rowShape,
-                enabled = true,
+                enabled = controlState.interactiveEnabled,
                 hoverStyle = SpatialHoverStyle.Highlight,
                 liftOnGaze = true,
                 gazeScale = 1.02f,
             )
-            .background(if (isHovered) Color.White.copy(alpha = 0.08f) else Color.Transparent, rowShape)
-            .hoverable(interactionSource)
+            .background(rowBackground, rowShape)
+            .border(
+                width = if (controlState.focusRingVisible) 2.dp else 0.dp,
+                color = if (controlState.focusRingVisible) accent else colors.transparent(),
+                shape = rowShape,
+            )
+            .hoverable(interactionSource, enabled = controlState.interactiveEnabled)
             .semantics(mergeDescendants = true) {
                 role = Role.Switch
                 toggleableState = ToggleableState(checked)
                 contentDescription = title
+                if (!controlState.interactiveEnabled) {
+                    disabled()
+                }
             }
             .clickable(
                 interactionSource = interactionSource,
                 indication = LocalIndication.current,
+                enabled = controlState.interactiveEnabled,
                 role = Role.Switch,
                 onClick = onToggle,
             ),
     ) {
-        if (eyeCursorEnabled) {
+        if (eyeCursorEnabled && controlState.interactiveEnabled) {
             Box(
                 modifier = Modifier
                     .matchParentSize()
@@ -1034,26 +1561,29 @@ fun SpatialToggleRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 9.dp),
+                .padding(
+                    horizontal = SpatialDesignTokensV2.spacing.bentoGridGapMobileDp.dp,
+                    vertical = SpatialDesignTokensV2.spacing.siblingControlsDp.dp,
+                ),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .padding(end = 10.dp),
+                    .padding(end = SpatialDesignTokensV2.spacing.bentoGridGapMobileDp.dp),
                 verticalArrangement = Arrangement.spacedBy(1.dp),
             ) {
                 Text(
                     text = title,
-                    color = tokens.primaryText.toComposeColor(),
-                    style = SpatialTypography.buttonCompact,
+                    color = colors.fg.toComposeColor(),
+                    style = SpatialPrimitiveTokens.controlTextStyle(control),
                     maxLines = 1,
                 )
                 if (!subtitle.isNullOrBlank()) {
                     Text(
                         text = subtitle,
-                        color = tokens.secondaryText.toComposeColor(),
+                        color = colors.fg2.toComposeColor(),
                         style = SpatialTypography.badge,
                         maxLines = 1,
                     )
@@ -1066,7 +1596,7 @@ fun SpatialToggleRow(
                     .background(trackColor)
                     .border(
                         width = 0.8.dp,
-                        color = if (checked) accent else Color.White.copy(alpha = 0.22f),
+                        color = if (checked) accent else colors.fg.toComposeColor(alphaScale = 0.22f),
                         shape = CircleShape,
                     ),
                 contentAlignment = Alignment.CenterStart,
@@ -1076,7 +1606,7 @@ fun SpatialToggleRow(
                         .offset(x = thumbOffset)
                         .size(18.dp)
                         .clip(CircleShape)
-                        .background(Color.White),
+                        .background(colors.surface.toComposeColor()),
                 )
             }
         }
@@ -1091,17 +1621,18 @@ fun SpatialSectionHeader(
     title: String,
     modifier: Modifier = Modifier,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
+    val v2 = LocalSpatialV2Tokens.current
+    val colors = v2.colors
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(top = 4.dp, bottom = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(top = SpatialDesignTokensV2.spacing.scaleDp.first().dp, bottom = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = title,
-            color = tokens.secondaryText.toComposeColor(alphaScale = 0.86f),
+            color = colors.fg2.toComposeColor(alphaScale = 0.86f),
             style = SpatialTypography.badge,
             maxLines = 1,
         )
@@ -1109,13 +1640,17 @@ fun SpatialSectionHeader(
             modifier = Modifier
                 .weight(1f)
                 .height(0.75.dp)
-                .background(tokens.borderColor.toComposeColor(alphaScale = 0.42f)),
+                .background(colors.border.toComposeColor(alphaScale = 0.42f)),
         )
     }
 }
 
 /**
  * Visual color-swatch theme selector tile (zero heavy box border at rest; crisp accent halo when selected).
+ *
+ * The preview colors come from [SpatialThemeAliasesV2], i.e. the legacy id is treated as an alias of
+ * a v2 dual mode (WP-00 decision 1). Aliases of the same mode therefore render identical previews by
+ * design; whether the selector keeps six alias tiles or becomes a dual-mode control is WP-03's call.
  */
 @Composable
 fun SpatialThemeSwatchItem(
@@ -1125,15 +1660,25 @@ fun SpatialThemeSwatchItem(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
-    val preview = remember(themeId) { SpatialDesignSystemRegistry.tokensFor(themeId) }
-    val previewAccent = preview.accent.toComposeColor()
-    val previewFill = preview.panelFill.toComposeColor(alphaScale = 1f)
+    val v2 = LocalSpatialV2Tokens.current
+    val colors = v2.colors
+    val preview = remember(themeId) { SpatialThemeAliasesV2.v2TokensFor(themeId) }
+    val previewAccent = preview.colors.accent.toComposeColor()
+    val previewFill = preview.colors.bg.toComposeColor()
     val eyeCursorEnabled = LocalEyeGazeCursorEnabled.current
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(SpatialDesignTokensV2.radii.cardMdDp.dp)
     val interactionSource = remember { MutableInteractionSource() }
     val isHovered by interactionSource.collectIsHoveredAsState()
+    val isFocused by interactionSource.collectIsFocusedAsState()
     val hoverGroup = remember { SpatialHoverEffectGroup.obtain() }
+    val controlState = SpatialPrimitiveSemantics.control(
+        enabled = true,
+        loading = false,
+        selected = selected,
+        focused = isFocused,
+        hovered = isHovered,
+        pressed = false,
+    )
 
     Box(
         modifier = modifier
@@ -1148,19 +1693,24 @@ fun SpatialThemeSwatchItem(
             .background(
                 color = when {
                     selected -> previewAccent.copy(alpha = 0.16f)
-                    isHovered -> Color.White.copy(alpha = 0.08f)
-                    else -> Color.White.copy(alpha = 0.03f)
+                    isHovered -> colors.fg.toComposeColor(alphaScale = 0.08f)
+                    else -> colors.fg.toComposeColor(alphaScale = 0.03f)
                 },
                 shape = shape,
             )
             .border(
-                width = if (selected) 1.4.dp else 0.75.dp,
-                color = if (selected) previewAccent.copy(alpha = 0.85f) else tokens.borderColor.toComposeColor(alphaScale = 0.36f),
+                width = if (controlState.focusRingVisible) 2.dp else if (selected) 1.4.dp else 0.75.dp,
+                color = when {
+                    controlState.focusRingVisible -> previewAccent
+                    selected -> previewAccent.copy(alpha = 0.85f)
+                    else -> colors.border.toComposeColor(alphaScale = 0.36f)
+                },
                 shape = shape,
             )
             .hoverable(interactionSource)
             .semantics(mergeDescendants = true) {
                 role = Role.Button
+                this.selected = selected
                 contentDescription = label
             }
             .clickable(
@@ -1185,20 +1735,23 @@ fun SpatialThemeSwatchItem(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(
+                    horizontal = SpatialDesignTokensV2.spacing.bentoGridGapMobileDp.dp,
+                    vertical = SpatialDesignTokensV2.spacing.siblingControlsDp.dp,
+                ),
+            horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
                 modifier = Modifier
-                    .size(16.dp)
+                    .size(SpatialDesignTokensV2.spacing.scaleDp[3].dp)
                     .clip(CircleShape)
                     .background(previewFill)
                     .border(2.2.dp, previewAccent, CircleShape),
             )
             Text(
                 text = label,
-                color = if (selected) tokens.primaryText.toComposeColor() else tokens.secondaryText.toComposeColor(),
+                color = if (selected) colors.fg.toComposeColor() else colors.fg2.toComposeColor(),
                 style = SpatialTypography.meta,
                 maxLines = 1,
             )
@@ -1232,21 +1785,24 @@ fun SpatialStatusTag(
     text: String,
     accent: Color,
 ) {
-    val tokens = LocalSpatialThemeTokens.current
-    val shape = RoundedCornerShape(999.dp)
+    val v2 = LocalSpatialV2Tokens.current
+    val colors = v2.colors
     Row(
         modifier = Modifier
-            .clip(shape)
-            .background(tokens.panelFill.toComposeColor(alphaScale = 0.94f))
-            .border(1.1.dp, accent.copy(alpha = 0.65f), shape)
-            .padding(horizontal = 11.dp, vertical = 5.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+            .clip(SpatialPillShape)
+            .background(colors.surface.toComposeColor(alphaScale = 0.94f))
+            .border(1.1.dp, accent.copy(alpha = 0.65f), SpatialPillShape)
+            .padding(
+                horizontal = SpatialDesignTokensV2.spacing.bentoGridGapMobileDp.dp,
+                vertical = SpatialDesignTokensV2.spacing.scaleDp.first().dp,
+            ),
+        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SpatialStatusDot(color = accent, sizeDp = 6.dp)
+        SpatialStatusDot(color = accent, sizeDp = SpatialDesignTokensV2.spacing.inlineIconTextDp.dp)
         Text(
             text = text,
-            color = tokens.primaryText.toComposeColor(),
+            color = colors.fg.toComposeColor(),
             style = SpatialTypography.badge,
             maxLines = 1,
         )
@@ -1259,20 +1815,20 @@ fun SpatialProgressBar(
     accent: Color,
     modifier: Modifier = Modifier,
 ) {
+    val colors = LocalSpatialV2Tokens.current.colors
     val clamped = progress.coerceIn(0.04f, 1f)
-    val shape = RoundedCornerShape(999.dp)
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(6.dp)
-            .clip(shape)
-            .background(Color.White.copy(alpha = 0.14f)),
+            .clip(SpatialPillShape)
+            .background(colors.fg.toComposeColor(alphaScale = 0.14f)),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth(clamped)
                 .fillMaxHeight()
-                .clip(shape)
+                .clip(SpatialPillShape)
                 .background(accent.copy(alpha = 0.88f)),
         )
     }

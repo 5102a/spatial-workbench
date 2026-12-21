@@ -38,6 +38,26 @@
         "#FFBB86FC": 1,
         "#FFFFFFFF": 1
       }
+    },
+    {
+      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/content/AgentVoiceAndHubUi.kt",
+      "owner": "workbench-ui-maintainers",
+      "expiresOn": "2027-03-31",
+      "ticket": "KR1.1-WP-08",
+      "reason": "Agent voice and hub UI gradients use named Color.Transparent awaiting migration to WP-01 tokens.",
+      "literals": {
+        "Color.Transparent": 3
+      }
+    },
+    {
+      "file": "apps/agent-workbench/app/src/main/java/com/spatialworkbench/agentworkbench/spatialkit/SpatialIcon.kt",
+      "owner": "WP-02A-primitives",
+      "expiresOn": "2027-03-31",
+      "ticket": "KR1.1-WP-08",
+      "reason": "SpatialIcon vector mask uses named Color.Black awaiting migration to WP-01 tokens.",
+      "literals": {
+        "Color.Black": 1
+      }
     }
   ]
 }

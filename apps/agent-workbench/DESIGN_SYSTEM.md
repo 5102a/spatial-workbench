@@ -33,8 +33,8 @@
 - **上游锁定**：5 份 vendored 快照位于 `packages/spatial-core/src/test/resources/design-system-upstream/`（`design-tokens.json`、`tokens.css`、`icons.rs`、`tokens-index.ts`、`contracts-config.ts`），来源为 `aether-desk` 提交 `6627c9e80a33c16e87f80db86dc187a289414219`。`SpatialDesignTokensV2` 与检查器同时保存 LF 归一化 Git blob 的 SHA-256 锚点。
 - **一致性范围**：WP-08 检查器逐项比对 **132 个字段**（schemaVersion 1、colors 30、alwaysDarkSurfaces 5、typography 32、weights 3、spacing 7、radii 9、controlScale 24、motion 13、iconLibrary 7、roleDomains 1）；任何缺失、无法解析或数值漂移均失败退出。
 - **门禁命令**：`python -I -B tools/check_design_tokens.py --json`（只读、离线、fail-closed；退出码 `0` PASSED、`1` FAILED、`2` 用法错误）。CI 在 `.github/workflows/docs.yml` 的 `docs` job 中运行该检查与 `tools/test_check_design_tokens.py`。
-- **硬编码色扫描与白名单**：检查器扫描 `apps/` 下 UI 源码（忽略注释、`src/test/`、`src/androidTest/` 与构建产物）中的 `Color(0x...)`、`#RRGGBB`/`#RRGGBBAA` 与 `rgb()/rgba()`。既有迁移欠账登记在 `tools/design_token_color_whitelist.json`（每条含 `owner`、`expiresOn`、`ticket` 与精确字面量计数）；新增、超额、过期或陈旧条目都会使门禁失败。
-- **当前 main 实测基线（2026-12-20）**：`verdict PASSED`，`ok true`，`tokenParity.checkedFields 132`，`upstreamLock.ok true`；硬编码色 **14 处 / 54 个扫描文件 / 3 个欠账文件**（`color_int` 2、`hex_literal` 12、`rgba_literal` 0；waived 14、stale 0、violations 0）。3 个欠账文件为 `CinemaPlayerWindow.kt`（2 处 `Color(0x...)`，owner `workbench-ui-maintainers`）、`res/drawable/sci_fi_box.xml`（5 处 `#989898`，owner `WP-02A-primitives`）与 `res/values/colors.xml`（7 处颜色资源，owner `WP-02A-primitives`），白名单到期日均为 `2027-03-31`、ticket `KR1.1-WP-08`。数值随迁移递减，始终以 `--json` 实时输出为准。
+- **硬编码色扫描与白名单**：检查器扫描 `apps/` 下 UI 源码（忽略注释、`src/test/`、`src/androidTest/` 与构建产物）中的 `Color(0x...)`、`#RRGGBB`/`#RRGGBBAA` 与 `rgb()/rgba()` 字面量（类别 `color_int`、`hex_literal`、`rgba_literal`），并在掩码注释、字面量与 import 行后扫描 Kotlin 源码中的命名 `Color.<Name>` 访问（如 `Color.White`；链式 `Color.Companion.<Name>` 规范化为 `Color.<Name>`，裸 `Color.Companion` 不命中；类别 `named_color`）。既有迁移欠账仅由 `tools/design_token_color_whitelist.json` 豁免，条目须含 `owner`、`expiresOn`（含当日 UTC 有效）、`ticket` 与精确字面量计数；新增、超额、过期或陈旧条目都会使门禁失败。也可用 `--base-state FILE` 改用基线 JSON 比对（此时不加载白名单，陈旧基线条目仅作信息报告），并以 `--json` 实时输出为准。
+- **当前 main 实测基线（2026-12-21）**：`verdict PASSED`，`ok true`，`tokenParity.checkedFields 132`，`upstreamLock.ok true`；硬编码色 **18 处 / 77 个扫描文件 / 5 个欠账文件**（`color_int` 2、`hex_literal` 12、`rgba_literal` 0、`named_color` 4；waived 18、stale 0、violations 0）。5 个欠账文件为 `CinemaPlayerWindow.kt`（2 处 `Color(0x...)`，owner `workbench-ui-maintainers`）、`res/drawable/sci_fi_box.xml`（5 处 `#989898`，owner `WP-02A-primitives`）、`res/values/colors.xml`（7 处颜色资源，owner `WP-02A-primitives`）、`AgentVoiceAndHubUi.kt`（3 处 `Color.Transparent`，owner `workbench-ui-maintainers`）与 `SpatialIcon.kt`（1 处 `Color.Black`，owner `WP-02A-primitives`），白名单到期日均为 `2027-03-31`、ticket `KR1.1-WP-08`。数值随迁移递减，始终以 `--json` 实时输出为准。
 
 ### 2.2 主题与 Always-Dark 边界
 
@@ -137,7 +137,7 @@
   - WP-05 Safety Orb 宿主 overlay/输入隔离未实施。
   - A2A Hub 发现/RPC 运行态未验证；本地 `:app:lintDebug` 因离线依赖缓存缺口未在 WP 轮次运行（CI 在线运行）。
   - WP-06 独立复核记录的已知残余：Rejected/Disabled 错误横幅无可用动作且不能手动关闭；新增测试较多依赖源码字符串断言，Compose 面板接线缺行为测试（`XinglanOrbAvatar` 的命名色 `Color.White` 已改为 `colors.fg` 语义令牌）。
-- **迁移欠账**：`CinemaPlayerWindow.kt`、`res/drawable/sci_fi_box.xml`、`res/values/colors.xml` 的 14 处硬编码色已登记白名单（到期 `2027-03-31`），随后续迁移递减。
+- **迁移欠账**：`CinemaPlayerWindow.kt`、`res/drawable/sci_fi_box.xml`、`res/values/colors.xml`、`AgentVoiceAndHubUi.kt`、`SpatialIcon.kt` 的 18 处硬编码色（含 3 处 `Color.Transparent` 与 1 处 `Color.Black` 命名色）已登记白名单（到期 `2027-03-31`），随后续迁移递减。
 
 ---
 

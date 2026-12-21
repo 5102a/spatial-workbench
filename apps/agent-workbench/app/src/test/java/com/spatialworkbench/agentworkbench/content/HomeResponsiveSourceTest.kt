@@ -104,6 +104,55 @@ class HomeResponsiveSourceTest {
     }
 
     @Test
+    fun compactKpiCardsAllowTwoLineWrappingWhileExpandedAndMediumStaySingleLine() {
+        val source = readHomePage()
+        val body = functionBody(source, "fun VisualCommandDashboardDeck(")
+        assertTrue(
+            "KPI wrapping flag must derive only from SpatialWidthClassV2.COMPACT",
+            body.contains("val compactKpi = widthClass == SpatialWidthClassV2.COMPACT"),
+        )
+        assertEquals(
+            "Only the COMPACT wrapping flag may branch on COMPACT; 2x2 layout must stay EXPANDED-based",
+            1,
+            countOf(body, "SpatialWidthClassV2.COMPACT"),
+        )
+        assertTrue(
+            "KPI layout must keep branching on SpatialWidthClassV2.EXPANDED",
+            body.contains("if (widthClass == SpatialWidthClassV2.EXPANDED)"),
+        )
+        val expectedMaxLines = linkedMapOf(
+            "KpiAgentsCard" to 2,
+            "KpiApprovalsCard" to 2,
+            "KpiStreamCard" to 3,
+            "KpiHybridCard" to 3,
+        )
+        for ((card, expectedCount) in expectedMaxLines) {
+            assertEquals(
+                "$card must be invoked once per layout branch",
+                2,
+                countOf(body, "$card("),
+            )
+            val cardBody = functionBody(source, "fun $card(")
+            assertTrue("$card must accept the compact wrapping flag", cardBody.contains("compact: Boolean"))
+            assertEquals(
+                "$card must allow two lines only when compact and stay single-line otherwise",
+                expectedCount,
+                countOf(cardBody, "maxLines = if (compact) 2 else 1"),
+            )
+            assertFalse(
+                "$card must not keep fixed single-line maxLines = 1",
+                Regex("""\bmaxLines\s*=\s*1\b""").containsMatchIn(cardBody),
+            )
+            assertTrue("$card must keep ellipsis overflow", cardBody.contains("overflow = TextOverflow.Ellipsis"))
+        }
+        assertEquals(
+            "All four KPI cards in both layout branches must receive compact = compactKpi",
+            8,
+            countOf(body, "compact = compactKpi,"),
+        )
+    }
+
+    @Test
     fun homePageAvoidsCardOverridesFixedHudWidthAndDebugMarkers() {
         val source = readHomePage()
         assertFalse("HomePage must not use LocalSpatialThemeTokens", source.contains("LocalSpatialThemeTokens"))

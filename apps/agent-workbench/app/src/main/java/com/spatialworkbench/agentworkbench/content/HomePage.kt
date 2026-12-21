@@ -2461,6 +2461,7 @@ private fun KpiAgentsCard(
     runningAgents: Int,
     totalAgents: Int,
     isZh: Boolean,
+    compact: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalSpatialV2Tokens.current.colors
@@ -2469,7 +2470,7 @@ private fun KpiAgentsCard(
             text = if (isZh) "智能体编排中枢" else "AI Fleet",
             color = colors.fg2.toComposeColor(),
             style = SpatialTypography.meta,
-            maxLines = 1,
+            maxLines = if (compact) 2 else 1,
             overflow = TextOverflow.Ellipsis,
         )
         Row(
@@ -2481,7 +2482,7 @@ private fun KpiAgentsCard(
                 text = "$runningAgents/$totalAgents ${if (isZh) "运行中" else "Active"}",
                 color = colors.fg.toComposeColor(),
                 style = SpatialTypography.sectionTitle,
-                maxLines = 1,
+                maxLines = if (compact) 2 else 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
@@ -2500,6 +2501,7 @@ private fun KpiApprovalsCard(
     pendingAgent: AgentSession?,
     isZh: Boolean,
     onApprovePending: (() -> Unit)?,
+    compact: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalSpatialV2Tokens.current.colors
@@ -2512,7 +2514,7 @@ private fun KpiApprovalsCard(
             text = if (isZh) "待审批决策" else "Pending Approvals",
             color = colors.fg2.toComposeColor(),
             style = SpatialTypography.meta,
-            maxLines = 1,
+            maxLines = if (compact) 2 else 1,
             overflow = TextOverflow.Ellipsis,
         )
         Row(
@@ -2528,7 +2530,7 @@ private fun KpiApprovalsCard(
                 },
                 color = colors.fg.toComposeColor(),
                 style = SpatialTypography.sectionTitle,
-                maxLines = 1,
+                maxLines = if (compact) 2 else 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
@@ -2549,6 +2551,7 @@ private fun KpiStreamCard(
     connected: Boolean,
     isZh: Boolean,
     onClick: () -> Unit,
+    compact: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalSpatialV2Tokens.current.colors
@@ -2560,7 +2563,7 @@ private fun KpiStreamCard(
             text = if (isZh) "16:9 桌面串流" else "16:9 PC Stream",
             color = colors.fg2.toComposeColor(),
             style = SpatialTypography.meta,
-            maxLines = 1,
+            maxLines = if (compact) 2 else 1,
             overflow = TextOverflow.Ellipsis,
         )
         Row(
@@ -2572,7 +2575,7 @@ private fun KpiStreamCard(
                 text = hostName.ifBlank { "Windows PC" },
                 color = colors.fg.toComposeColor(),
                 style = SpatialTypography.sectionTitle,
-                maxLines = 1,
+                maxLines = if (compact) 2 else 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
@@ -2585,7 +2588,7 @@ private fun KpiStreamCard(
             text = if (connected) (if (isZh) "4K 实时在线 · 点此切全屏" else "4K Live · Tap Full") else (if (isZh) "点击进入 16:9 串流" else "Tap for 16:9 PC"),
             color = colors.accent.toComposeColor(),
             style = SpatialTypography.meta,
-            maxLines = 1,
+            maxLines = if (compact) 2 else 1,
             overflow = TextOverflow.Ellipsis,
         )
     }
@@ -2596,6 +2599,7 @@ private fun KpiHybridCard(
     envKpiLabel: String,
     isZh: Boolean,
     onClick: () -> Unit,
+    compact: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalSpatialV2Tokens.current.colors
@@ -2607,21 +2611,21 @@ private fun KpiHybridCard(
             text = if (isZh) "双联与空间态势" else "Hybrid & Space",
             color = colors.fg2.toComposeColor(),
             style = SpatialTypography.meta,
-            maxLines = 1,
+            maxLines = if (compact) 2 else 1,
             overflow = TextOverflow.Ellipsis,
         )
         Text(
             text = envKpiLabel,
             color = colors.fg.toComposeColor(),
             style = SpatialTypography.cardTitle,
-            maxLines = 1,
+            maxLines = if (compact) 2 else 1,
             overflow = TextOverflow.Ellipsis,
         )
         Text(
             text = if (isZh) "点此进入 AI + 串流双联叠加" else "Tap for AI + PC Hybrid",
             color = colors.accent.toComposeColor(),
             style = SpatialTypography.meta,
-            maxLines = 1,
+            maxLines = if (compact) 2 else 1,
             overflow = TextOverflow.Ellipsis,
         )
     }
@@ -2664,6 +2668,7 @@ private fun VisualCommandDashboardDeck(
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val widthClass = SpatialResponsiveWidthV2.fromWidthDp(maxWidth.value)
             val kpiGap = SpatialDesignTokensV2.spacing.bentoGridGapMobileDp.dp
+            val compactKpi = widthClass == SpatialWidthClassV2.COMPACT
             if (widthClass == SpatialWidthClassV2.EXPANDED) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -2673,6 +2678,7 @@ private fun VisualCommandDashboardDeck(
                         runningAgents = summary.runningAgents,
                         totalAgents = state.agents.size,
                         isZh = isZh,
+                        compact = compactKpi,
                         modifier = Modifier.weight(1f),
                     )
                     KpiApprovalsCard(
@@ -2687,6 +2693,7 @@ private fun VisualCommandDashboardDeck(
                         } else {
                             null
                         },
+                        compact = compactKpi,
                         modifier = Modifier.weight(1f),
                     )
                     KpiStreamCard(
@@ -2694,12 +2701,14 @@ private fun VisualCommandDashboardDeck(
                         connected = aetherHost.connected,
                         isZh = isZh,
                         onClick = onEnterStreamDeck,
+                        compact = compactKpi,
                         modifier = Modifier.weight(1f),
                     )
                     KpiHybridCard(
                         envKpiLabel = envKpiLabel,
                         isZh = isZh,
                         onClick = onEnterHybridDeck,
+                        compact = compactKpi,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -2713,6 +2722,7 @@ private fun VisualCommandDashboardDeck(
                             runningAgents = summary.runningAgents,
                             totalAgents = state.agents.size,
                             isZh = isZh,
+                            compact = compactKpi,
                             modifier = Modifier.weight(1f),
                         )
                         KpiApprovalsCard(
@@ -2727,6 +2737,7 @@ private fun VisualCommandDashboardDeck(
                             } else {
                                 null
                             },
+                            compact = compactKpi,
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -2739,12 +2750,14 @@ private fun VisualCommandDashboardDeck(
                             connected = aetherHost.connected,
                             isZh = isZh,
                             onClick = onEnterStreamDeck,
+                            compact = compactKpi,
                             modifier = Modifier.weight(1f),
                         )
                         KpiHybridCard(
                             envKpiLabel = envKpiLabel,
                             isZh = isZh,
                             onClick = onEnterHybridDeck,
+                            compact = compactKpi,
                             modifier = Modifier.weight(1f),
                         )
                     }

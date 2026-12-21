@@ -1,5 +1,7 @@
 package com.spatialworkbench.agentworkbench.review
 
+import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
+
 /**
  * Pure JVM UI state and controller for the REVIEW-01..04 review panel.
  *
@@ -16,38 +18,27 @@ object ReviewUiBoundary {
     const val NOT_IMPLEMENTED_UPSTREAM: String = "NOT_IMPLEMENTED_UPSTREAM"
     const val NOT_AVAILABLE_UPSTREAM: String = "NOT_AVAILABLE_UPSTREAM"
 
-    fun unavailableActions(): List<ReviewUnavailableAction> = listOf(
-        ReviewUnavailableAction(
-            id = "publish",
-            label = "发布作品",
-            reason = "$NOT_AVAILABLE_UPSTREAM：本地审阅切片不会发布",
-        ),
-        ReviewUnavailableAction(
-            id = "send_external",
-            label = "外发作品",
-            reason = "$NOT_AVAILABLE_UPSTREAM：本地审阅切片不会外发",
-        ),
-        ReviewUnavailableAction(
-            id = "delete_original",
-            label = "删除原件",
-            reason = "$NOT_AVAILABLE_UPSTREAM：本地审阅切片不会删除原件",
-        ),
-        ReviewUnavailableAction(
-            id = "overwrite_original",
-            label = "覆盖原件",
-            reason = "$NOT_AVAILABLE_UPSTREAM：本地审阅切片不会覆盖原件",
-        ),
-        ReviewUnavailableAction(
-            id = "remote_dispatch",
-            label = "远端交回执行",
-            reason = "$NOT_IMPLEMENTED_UPSTREAM：远端任务下发尚未接入",
-        ),
-        ReviewUnavailableAction(
-            id = "remote_receipt",
-            label = "远端回执",
-            reason = "$NOT_AVAILABLE_UPSTREAM：远端回执尚未接入",
-        ),
+    private val ACTION_IDS: List<String> = listOf(
+        "publish",
+        "send_external",
+        "delete_original",
+        "overwrite_original",
+        "remote_dispatch",
+        "remote_receipt",
     )
+
+    fun unavailableActions(
+        language: ResolvedLanguage = ResolvedLanguage.ZH_CN,
+    ): List<ReviewUnavailableAction> {
+        val copy = ReviewWorkspaceCopySpec.copyFor(language)
+        return ACTION_IDS.map { id ->
+            ReviewUnavailableAction(
+                id = id,
+                label = copy.boundaryLabels.getValue(id),
+                reason = copy.boundaryReasons.getValue(id),
+            )
+        }
+    }
 }
 
 data class ReviewUnavailableAction(
@@ -122,18 +113,21 @@ class ReviewWorkspaceUiController(
     private val remoteDispatch: ReviewRemoteDispatchPort = UpstreamUnavailableReviewDispatchPort,
     private val sideEffects: ReviewSideEffectPort = NoOpReviewSideEffects,
     private val store: ReviewStateFileStore? = null,
+    language: ResolvedLanguage = ResolvedLanguage.ZH_CN,
 ) {
     constructor(
         clock: () -> Long = { 0L },
         remoteDispatch: ReviewRemoteDispatchPort = UpstreamUnavailableReviewDispatchPort,
         sideEffects: ReviewSideEffectPort = NoOpReviewSideEffects,
         store: ReviewStateFileStore? = null,
+        language: ResolvedLanguage = ResolvedLanguage.ZH_CN,
     ) : this(
         workspace = ReviewWorkspace(clock = clock, remoteDispatch = remoteDispatch, sideEffects = sideEffects),
         clock = clock,
         remoteDispatch = remoteDispatch,
         sideEffects = sideEffects,
         store = store,
+        language = language,
     )
 
     private var draftText: String = ""
@@ -148,10 +142,28 @@ class ReviewWorkspaceUiController(
     private var decisionConfirmation: Boolean = false
     private var decisionNote: String = ""
     private var comparisonRequestId: String? = null
-    private var notice: ReviewUiNotice? = null
+    private var noticeRender: ((ReviewWorkspaceCopy) -> String)? = null
+    private var noticeIsError: Boolean = false
+    private var language: ResolvedLanguage = language
 
     var uiState: ReviewUiState = buildState()
         private set
+
+    private val copy: ReviewWorkspaceCopy
+        get() = ReviewWorkspaceCopySpec.copyFor(language)
+
+    /** Re-renders localized notices and unavailable actions without resetting review state. */
+    fun setLanguage(language: ResolvedLanguage) {
+        if (this.language != language) {
+            this.language = language
+            refresh()
+        }
+    }
+
+    private fun setNotice(isError: Boolean, render: (ReviewWorkspaceCopy) -> String) {
+        noticeRender = render
+        noticeIsError = isError
+    }
 
     // ---- REVIEW-01: catalog / version switching ----
 
@@ -160,15 +172,14 @@ class ReviewWorkspaceUiController(
         return when (result) {
             is ReviewOpenResult.Opened -> {
                 resetVersionScopedEphemeral()
-                notice = ReviewUiNotice(
-                    "已打开 ${result.version.disambiguatedLabel}（已看：${result.wasAlreadyViewed}）",
-                    isError = false,
-                )
+                setNotice(isError = false) { copy ->
+                    copy.openedNotice(result.version.disambiguatedLabel, result.wasAlreadyViewed)
+                }
                 refresh()
                 true
             }
             is ReviewOpenResult.Rejected -> {
-                notice = ReviewUiNotice("${result.error.wireId}: ${result.detail}", isError = true)
+                setNotice(isError = true) { copy -> copy.wireError(result.error.wireId, result.detail) }
                 refresh()
                 false
             }
@@ -209,7 +220,7 @@ class ReviewWorkspaceUiController(
         val versionId = workspace.state.selectedVersionId
         if (versionId == null) {
             pendingCorrection = null
-            notice = ReviewUiNotice("未选择版本，无法提交意见", isError = true)
+            setNotice(isError = true) { copy -> copy.issueNoVersionNotice() }
             refresh()
             return false
         }
@@ -228,10 +239,9 @@ class ReviewWorkspaceUiController(
         }
         return when (result) {
             is IssueSubmitResult.Accepted -> {
-                notice = ReviewUiNotice(
-                    "已保存意见 ${result.issue.issueId}（绑定 ${result.issue.versionId}，修订 ${result.issue.revision}）",
-                    isError = false,
-                )
+                setNotice(isError = false) { copy ->
+                    copy.issueSavedNotice(result.issue.issueId, result.issue.versionId, result.issue.revision)
+                }
                 draftText = ""
                 useRegion = false
                 pendingCorrection = null
@@ -245,7 +255,7 @@ class ReviewWorkspaceUiController(
                 } else {
                     null
                 }
-                notice = ReviewUiNotice("${result.error.wireId}: ${result.detail}", isError = true)
+                setNotice(isError = true) { copy -> copy.wireError(result.error.wireId, result.detail) }
                 refresh()
                 false
             }
@@ -275,10 +285,10 @@ class ReviewWorkspaceUiController(
             null -> Unit
         }
         pendingCorrection = null
-        notice = if (applied) {
-            ReviewUiNotice("已应用更正建议，请重新提交以完成绑定", isError = false)
+        if (applied) {
+            setNotice(isError = false) { copy -> copy.correctionAppliedNotice() }
         } else {
-            ReviewUiNotice("没有可应用的更正建议", isError = true)
+            setNotice(isError = true) { copy -> copy.noPendingCorrectionNotice() }
         }
         refresh()
         return applied
@@ -287,16 +297,17 @@ class ReviewWorkspaceUiController(
     fun startEditIssue(issueId: String): Boolean {
         val issue = workspace.issue(issueId)
         if (issue == null) {
-            notice = ReviewUiNotice("${IssueInputError.ISSUE_NOT_FOUND.wireId}: 未找到意见 $issueId", isError = true)
+            setNotice(isError = true) { copy ->
+                copy.issueNotFoundNotice(IssueInputError.ISSUE_NOT_FOUND.wireId, issueId)
+            }
             refresh()
             return false
         }
         val selected = workspace.state.selectedVersionId
         if (issue.versionId != selected) {
-            notice = ReviewUiNotice(
-                "当前所选版本为 ${selected ?: "无"}，不能编辑属于 ${issue.versionId} 的意见 $issueId",
-                isError = true,
-            )
+            setNotice(isError = true) { copy ->
+                copy.editWrongVersionNotice(selected, issue.versionId, issueId)
+            }
             refresh()
             return false
         }
@@ -318,7 +329,7 @@ class ReviewWorkspaceUiController(
             cursorPaused = true
         }
         pendingCorrection = null
-        notice = ReviewUiNotice("正在编辑意见 $issueId（仅可更正当前版本定位/文案）", isError = false)
+        setNotice(isError = false) { copy -> copy.editingIssueNotice(issueId) }
         refresh()
         return true
     }
@@ -327,7 +338,7 @@ class ReviewWorkspaceUiController(
         editingIssueId = null
         draftText = ""
         pendingCorrection = null
-        notice = ReviewUiNotice("已取消编辑", isError = false)
+        setNotice(isError = false) { copy -> copy.editCanceledNotice() }
         refresh()
     }
 
@@ -342,10 +353,7 @@ class ReviewWorkspaceUiController(
         val issue = workspace.issue(issueId)
         val selected = workspace.state.selectedVersionId
         if (issue == null || issue.versionId != selected) {
-            notice = ReviewUiNotice(
-                "只能把当前版本 ${selected ?: "无"} 的意见加入交回请求",
-                isError = true,
-            )
+            setNotice(isError = true) { copy -> copy.checkedWrongVersionNotice(selected) }
             refresh()
             return
         }
@@ -362,18 +370,22 @@ class ReviewWorkspaceUiController(
         return when (result) {
             is ChangeRequestSubmitResult.Accepted -> {
                 val request = result.request
-                notice = ReviewUiNotice(
-                    (if (result.reused) "同一轮修改请求已存在，幂等复用 " else "已创建本地修改请求 ") +
-                        "${request.requestId}（$roundId）；远端下发 " +
-                        "${request.remoteDispatchStatus.name} / ${request.remoteDispatchStatus.wireId}；回执 " +
-                        "${request.remoteReceiptStatus.name} / ${request.remoteReceiptStatus.wireId}",
-                    isError = false,
-                )
+                setNotice(isError = false) { copy ->
+                    copy.changeRequestNotice(
+                        reused = result.reused,
+                        requestId = request.requestId,
+                        roundId = roundId,
+                        dispatchName = request.remoteDispatchStatus.name,
+                        dispatchWireId = request.remoteDispatchStatus.wireId,
+                        receiptName = request.remoteReceiptStatus.name,
+                        receiptWireId = request.remoteReceiptStatus.wireId,
+                    )
+                }
                 refresh()
                 true
             }
             is ChangeRequestSubmitResult.Rejected -> {
-                notice = ReviewUiNotice("${result.error.wireId}: ${result.detail}", isError = true)
+                setNotice(isError = true) { copy -> copy.wireError(result.error.wireId, result.detail) }
                 refresh()
                 false
             }
@@ -387,10 +399,9 @@ class ReviewWorkspaceUiController(
             it.workId == workId && it.sourceVersionId == sourceVersionId
         }
         if (request == null) {
-            notice = ReviewUiNotice(
-                "${ChangeRequestError.REQUEST_NOT_FOUND.wireId}: 当前所选版本尚未提交修改请求，不能跨版本对照",
-                isError = true,
-            )
+            setNotice(isError = true) { copy ->
+                copy.attachRequestMissingNotice(ChangeRequestError.REQUEST_NOT_FOUND.wireId)
+            }
             refresh()
             return false
         }
@@ -398,15 +409,17 @@ class ReviewWorkspaceUiController(
         return when (result) {
             is ChangeRequestAttachResult.Attached -> {
                 comparisonRequestId = result.request.requestId
-                notice = ReviewUiNotice(
-                    "已将 ${result.request.targetVersionId} 绑定为 ${result.request.requestId} 的前后对照目标",
-                    isError = false,
-                )
+                setNotice(isError = false) { copy ->
+                    copy.attachSucceededNotice(
+                        result.request.targetVersionId ?: targetVersionId,
+                        result.request.requestId,
+                    )
+                }
                 refresh()
                 true
             }
             is ChangeRequestAttachResult.Rejected -> {
-                notice = ReviewUiNotice("${result.error.wireId}: ${result.detail}", isError = true)
+                setNotice(isError = true) { copy -> copy.wireError(result.error.wireId, result.detail) }
                 refresh()
                 false
             }
@@ -428,15 +441,14 @@ class ReviewWorkspaceUiController(
     fun confirmDecision(status: ReviewDecisionStatus): Boolean {
         val versionId = workspace.state.selectedVersionId
         if (versionId == null) {
-            notice = ReviewUiNotice("未选择版本，不能记录人工判断", isError = true)
+            setNotice(isError = true) { copy -> copy.decisionNoVersionNotice() }
             refresh()
             return false
         }
         if (!decisionConfirmation) {
-            notice = ReviewUiNotice(
-                "${ReviewDecisionError.EXPLICIT_CONFIRMATION_REQUIRED.wireId}: 需要人工显式勾选确认；不能自动批准或重放判断",
-                isError = true,
-            )
+            setNotice(isError = true) { copy ->
+                copy.decisionExplicitConfirmationNotice(ReviewDecisionError.EXPLICIT_CONFIRMATION_REQUIRED.wireId)
+            }
             refresh()
             return false
         }
@@ -451,15 +463,14 @@ class ReviewWorkspaceUiController(
                 val decision = result.decision
                 decisionConfirmation = false
                 decisionNote = ""
-                notice = ReviewUiNotice(
-                    "已记录人工判断 ${decision.status.name}（绑定 ${decision.versionId}，修订 ${decision.revision}）；未触发发布/外发/删除/覆盖",
-                    isError = false,
-                )
+                setNotice(isError = false) { copy ->
+                    copy.decisionRecordedNotice(decision.status.name, decision.versionId, decision.revision)
+                }
                 refresh()
                 true
             }
             is ReviewDecisionResult.Rejected -> {
-                notice = ReviewUiNotice("${result.error.wireId}: ${result.detail}", isError = true)
+                setNotice(isError = true) { copy -> copy.wireError(result.error.wireId, result.detail) }
                 refresh()
                 false
             }
@@ -473,17 +484,17 @@ class ReviewWorkspaceUiController(
     fun saveToStore(): Boolean {
         val target = store
         if (target == null) {
-            notice = ReviewUiNotice("未配置本地状态文件，保存不可用", isError = true)
+            setNotice(isError = true) { copy -> copy.saveUnavailableNotice(reopen = false) }
             refresh()
             return false
         }
         return runCatching {
             target.save(workspace.toJson())
-            notice = ReviewUiNotice("已保存本地审阅状态（仅状态文件，不触碰原件）", isError = false)
+            setNotice(isError = false) { copy -> copy.savedNotice() }
             refresh()
             true
         }.getOrElse { error ->
-            notice = ReviewUiNotice("保存失败：${error.message ?: "unknown"}", isError = true)
+            setNotice(isError = true) { copy -> copy.saveFailedNotice(error.message ?: "unknown") }
             refresh()
             false
         }
@@ -492,20 +503,17 @@ class ReviewWorkspaceUiController(
     fun reopenFromStore(): Boolean {
         val target = store
         if (target == null) {
-            notice = ReviewUiNotice("未配置本地状态文件，重开不可用", isError = true)
+            setNotice(isError = true) { copy -> copy.saveUnavailableNotice(reopen = true) }
             refresh()
             return false
         }
         val raw = runCatching { target.load() }.getOrElse { error ->
-            notice = ReviewUiNotice(
-                "读取本地审阅状态失败：${error.message ?: "unknown"}；保持当前状态不变",
-                isError = true,
-            )
+            setNotice(isError = true) { copy -> copy.loadFailedNotice(error.message ?: "unknown") }
             refresh()
             return false
         }
         if (raw == null) {
-            notice = ReviewUiNotice("未找到本地审阅状态文件，当前显示空目录（不会伪造数据）", isError = false)
+            setNotice(isError = false) { copy -> copy.missingStateNotice() }
             refresh()
             return false
         }
@@ -520,7 +528,7 @@ class ReviewWorkspaceUiController(
             sideEffects = sideEffects,
         )
         if (restored == null) {
-            notice = ReviewUiNotice("本地状态无法解析或校验失败，保持当前状态不变", isError = true)
+            setNotice(isError = true) { copy -> copy.invalidStateNotice() }
             refresh()
             return false
         }
@@ -531,7 +539,7 @@ class ReviewWorkspaceUiController(
         draftText = ""
         pendingCorrection = null
         comparisonRequestId = null
-        notice = ReviewUiNotice("已重新打开本地审阅状态", isError = false)
+        setNotice(isError = false) { copy -> copy.reopenedNotice() }
         refresh()
         return true
     }
@@ -595,8 +603,8 @@ class ReviewWorkspaceUiController(
             comparison = comparison,
             decisionConfirmation = decisionConfirmation,
             decisionNote = decisionNote,
-            notice = notice,
-            unavailableActions = ReviewUiBoundary.unavailableActions(),
+            notice = noticeRender?.let { render -> ReviewUiNotice(render(copy), noticeIsError) },
+            unavailableActions = ReviewUiBoundary.unavailableActions(language),
             attachCandidates = if (!hasSelectedSourceRequest) {
                 emptyList()
             } else {

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -18,12 +19,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TextField
-import com.spatialworkbench.agentworkbench.review.ChangeRequest
+import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
+import com.spatialworkbench.agentworkbench.i18n.WorkbenchStrings
 import com.spatialworkbench.agentworkbench.review.ReviewDecisionStatus
 import com.spatialworkbench.agentworkbench.review.ReviewOrigin
 import com.spatialworkbench.agentworkbench.review.ReviewStateFileStore
 import com.spatialworkbench.agentworkbench.review.ReviewUiState
 import com.spatialworkbench.agentworkbench.review.ReviewWorkspace
+import com.spatialworkbench.agentworkbench.review.ReviewWorkspaceCopy
+import com.spatialworkbench.agentworkbench.review.ReviewWorkspaceCopySpec
 import com.spatialworkbench.agentworkbench.review.ReviewWorkspaceUiController
 import com.spatialworkbench.agentworkbench.review.SpatialTarget
 import com.spatialworkbench.agentworkbench.review.TaskWorkLink
@@ -52,6 +56,7 @@ import java.io.File
  */
 @Composable
 fun ReviewWorkspacePanel(
+    strings: WorkbenchStrings,
     modifier: Modifier = Modifier,
     workspace: ReviewWorkspace? = null,
     store: ReviewStateFileStore? = null,
@@ -61,12 +66,22 @@ fun ReviewWorkspacePanel(
         ReviewStateFileStore(File(context.filesDir, "review/review_state.json"))
     }
     val resolvedStore = store ?: defaultStore
+    val language = strings.language
+    val copy = remember(language) { ReviewWorkspaceCopySpec.copyFor(language) }
     val controller = remember(workspace, resolvedStore) {
-        createReviewWorkspaceController(workspace = workspace, store = resolvedStore)
+        createReviewWorkspaceController(
+            workspace = workspace,
+            store = resolvedStore,
+            language = language,
+        )
     }
     var ui by remember(controller) { mutableStateOf(controller.uiState) }
     val run: (ReviewWorkspaceUiController.() -> Unit) -> Unit = { action ->
         controller.action()
+        ui = controller.uiState
+    }
+    LaunchedEffect(language) {
+        controller.setLanguage(language)
         ui = controller.uiState
     }
     val colors = LocalSpatialV2Tokens.current.colors
@@ -80,19 +95,21 @@ fun ReviewWorkspacePanel(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "KR1.8 本地审阅 · 作品/版本/意见/交回/判断",
+                    text = copy.panelTitle,
                     color = colors.fg.toComposeColor(),
                     style = SpatialTypography.cardTitle,
                 )
                 Text(
-                    text = "本地合成边界：不自动批准、不发布、不外发、不删除、不覆盖原件；" +
-                        "远端下发 ${ui.remoteDispatchStatusLabel}，远端回执 ${ui.remoteReceiptStatusLabel}",
+                    text = copy.boundarySummary(
+                        remoteDispatch = ui.remoteDispatchStatusLabel,
+                        remoteReceipt = ui.remoteReceiptStatusLabel,
+                    ),
                     color = colors.fg2.toComposeColor(),
                     style = SpatialTypography.meta,
                 )
             }
             SpatialStatusTag(
-                text = if (ui.selectedVersionId != null) "已选 ${ui.selectedVersionId}" else "未选版本",
+                text = ui.selectedVersionId?.let { copy.selectedVersionTag(it) } ?: copy.noVersionSelected,
                 accent = if (ui.selectedVersionId != null) {
                     colors.accent.toComposeColor()
                 } else {
@@ -108,12 +125,12 @@ fun ReviewWorkspacePanel(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(spacing.bentoGridGapMobileDp.dp),
         ) {
-            ReviewCatalogSection(ui = ui, run = run)
-            ReviewIssueSection(ui = ui, run = run)
-            ReviewChangeRequestSection(ui = ui, run = run)
-            ReviewDecisionSection(ui = ui, run = run)
-            ReviewBoundarySection(ui = ui)
-            ReviewPersistenceSection(ui = ui, run = run)
+            ReviewCatalogSection(ui = ui, copy = copy, run = run)
+            ReviewIssueSection(ui = ui, copy = copy, run = run)
+            ReviewChangeRequestSection(ui = ui, copy = copy, run = run)
+            ReviewDecisionSection(ui = ui, copy = copy, run = run)
+            ReviewBoundarySection(ui = ui, copy = copy)
+            ReviewPersistenceSection(ui = ui, copy = copy, run = run)
             ui.notice?.let { notice ->
                 Text(
                     text = notice.message,
@@ -137,11 +154,12 @@ fun ReviewWorkspacePanel(
 internal fun createReviewWorkspaceController(
     workspace: ReviewWorkspace? = null,
     store: ReviewStateFileStore? = null,
+    language: ResolvedLanguage = ResolvedLanguage.ZH_CN,
 ): ReviewWorkspaceUiController {
     val controller = if (workspace != null) {
-        ReviewWorkspaceUiController(workspace = workspace, store = store)
+        ReviewWorkspaceUiController(workspace = workspace, store = store, language = language)
     } else {
-        ReviewWorkspaceUiController(store = store)
+        ReviewWorkspaceUiController(store = store, language = language)
     }
     controller.reopenFromStore()
     return controller
@@ -150,13 +168,14 @@ internal fun createReviewWorkspaceController(
 @Composable
 private fun ReviewCatalogSection(
     ui: ReviewUiState,
+    copy: ReviewWorkspaceCopy,
     run: (ReviewWorkspaceUiController.() -> Unit) -> Unit,
 ) {
     val colors = LocalSpatialV2Tokens.current.colors
-    SpatialSectionHeader(title = "REVIEW-01 作品 · 版本 · 来源映射")
+    SpatialSectionHeader(title = copy.sectionCatalogTitle)
     if (ui.works.isEmpty()) {
         Text(
-            text = "暂无本地合成作品；远端任务作品尚未接入（NOT_IMPLEMENTED_UPSTREAM）",
+            text = copy.emptyCatalogNotice,
             color = colors.fg2.toComposeColor(),
             style = SpatialTypography.meta,
         )
@@ -167,7 +186,7 @@ private fun ReviewCatalogSection(
             verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
         ) {
             Text(
-                text = "${work.title}（${work.workId}）",
+                text = copy.workTitle(work.title, work.workId),
                 color = colors.fg.toComposeColor(),
                 style = SpatialTypography.buttonCompact,
             )
@@ -190,13 +209,13 @@ private fun ReviewCatalogSection(
                             isRemote -> ui.remoteDispatchStatusLabel
                             version.availability != com.spatialworkbench.agentworkbench.review.VersionAvailability.AVAILABLE ->
                                 version.availability.wireId
-                            selected -> "当前"
-                            else -> "可切换"
+                            selected -> copy.statusCurrent
+                            else -> copy.statusSwitchable
                         },
                         accent = if (selected) colors.accent.toComposeColor() else colors.muted.toComposeColor(),
                     )
                     SpatialGhostIconButton(
-                        text = if (selected) "已打开" else "打开",
+                        text = if (selected) copy.statusOpened else copy.statusOpen,
                         compact = true,
                         active = selected,
                         enabled = !isRemote,
@@ -208,9 +227,9 @@ private fun ReviewCatalogSection(
     }
     ui.taskLinks.forEach { link ->
         val description = when (link) {
-            is TaskWorkLink.LocalTask -> "本地任务 ${link.taskId} → ${link.workId} / ${link.versionId}"
+            is TaskWorkLink.LocalTask -> copy.localTaskLink(link.taskId, link.workId, link.versionId)
             is TaskWorkLink.RemoteTaskLink ->
-                "远端任务 ${link.taskId} 未接入（${ui.remoteDispatchStatusLabel}）"
+                copy.remoteTaskLink(link.taskId, ui.remoteDispatchStatusLabel)
         }
         Text(
             text = description,
@@ -223,13 +242,14 @@ private fun ReviewCatalogSection(
 @Composable
 private fun ReviewIssueSection(
     ui: ReviewUiState,
+    copy: ReviewWorkspaceCopy,
     run: (ReviewWorkspaceUiController.() -> Unit) -> Unit,
 ) {
     val colors = LocalSpatialV2Tokens.current.colors
-    SpatialSectionHeader(title = "REVIEW-02 定位意见（时间点 / 区域）")
+    SpatialSectionHeader(title = copy.sectionIssueTitle)
     if (ui.selectedVersionId == null) {
         Text(
-            text = "先打开一个本地合成版本，才能绑定意见",
+            text = copy.issueNoVersionHint,
             color = colors.fg2.toComposeColor(),
             style = SpatialTypography.meta,
         )
@@ -242,14 +262,14 @@ private fun ReviewIssueSection(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         SpatialSegmentedControl(
-            options = listOf("时间点", "区域"),
+            options = listOf(copy.issueOptionTime, copy.issueOptionRegion),
             selectedIndex = if (ui.useRegion) 1 else 0,
             compact = true,
             onSelect = { index -> run { setUseRegion(index == 1) } },
         )
         if (!ui.useRegion) {
             SpatialGhostIconButton(
-                text = if (cursor?.isPaused == true) "暂停中" else "继续播放",
+                text = if (cursor?.isPaused == true) copy.issueCursorPaused else copy.issueCursorResume,
                 compact = true,
                 active = cursor?.isPaused == true,
                 onClick = { run { setPaused(cursor?.isPaused != true) } },
@@ -274,22 +294,22 @@ private fun ReviewIssueSection(
             horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
         ) {
             val fields = listOf(
-                "left" to region.left,
-                "top" to region.top,
-                "right" to region.right,
-                "bottom" to region.bottom,
+                Triple("left", copy.regionLeft, region.left),
+                Triple("top", copy.regionTop, region.top),
+                Triple("right", copy.regionRight, region.right),
+                Triple("bottom", copy.regionBottom, region.bottom),
             )
-            fields.forEach { (label, value) ->
+            fields.forEach { (key, label, value) ->
                 TextField(
                     value = value.toString(),
                     onValueChange = { text ->
                         text.toFloatOrNull()?.let { parsed ->
                             run {
                                 updateRegion(
-                                    left = if (label == "left") parsed else region.left,
-                                    top = if (label == "top") parsed else region.top,
-                                    right = if (label == "right") parsed else region.right,
-                                    bottom = if (label == "bottom") parsed else region.bottom,
+                                    left = if (key == "left") parsed else region.left,
+                                    top = if (key == "top") parsed else region.top,
+                                    right = if (key == "right") parsed else region.right,
+                                    bottom = if (key == "bottom") parsed else region.bottom,
                                 )
                             }
                         }
@@ -309,12 +329,12 @@ private fun ReviewIssueSection(
         TextField(
             value = ui.draftText,
             onValueChange = { text -> run { updateDraftText(text) } },
-            placeholder = { Text("描述问题，将绑定到当前所选版本", color = colors.fg2.toComposeColor()) },
+            placeholder = { Text(copy.issueDraftPlaceholder, color = colors.fg2.toComposeColor()) },
             singleLine = true,
             modifier = Modifier.weight(1f),
         )
         SpatialGlassButton(
-            text = if (ui.editingIssueId == null) "保存意见" else "保存更正",
+            text = if (ui.editingIssueId == null) copy.issueSaveButton else copy.issueUpdateButton,
             variant = GlassButtonVariant.PRIMARY,
             compact = true,
             enabled = ui.canSubmitIssue,
@@ -322,29 +342,29 @@ private fun ReviewIssueSection(
         )
         if (ui.editingIssueId != null) {
             SpatialGhostIconButton(
-                text = "取消编辑",
+                text = copy.issueCancelEditButton,
                 compact = true,
                 onClick = { run { cancelEditIssue() } },
             )
         }
     }
     ui.pendingCorrection?.let { pending ->
+        val suggestion = pending.suggestedTimeMs?.let { "${it}ms" }
+            ?: pending.suggestedSpatial?.let { copy.issueSuggestionRegion }
+            ?: copy.issueSuggestionNone
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "歧义定位未静默绑定：${pending.error.wireId}；建议 " +
-                    (pending.suggestedTimeMs?.let { "${it}ms" }
-                        ?: pending.suggestedSpatial?.let { "更正区域" }
-                        ?: "无"),
+                text = copy.pendingCorrectionMessage(pending.error.wireId, suggestion),
                 color = colors.warn.toComposeColor(),
                 style = SpatialTypography.meta,
                 modifier = Modifier.weight(1f),
             )
             SpatialGhostIconButton(
-                text = "应用更正建议",
+                text = copy.issueApplySuggestionButton,
                 compact = true,
                 enabled = ui.hasPendingCorrection,
                 onClick = { run { applyPendingCorrection() } },
@@ -366,26 +386,30 @@ private fun ReviewIssueSection(
                 )
                 val location = view.issue.spatial?.let { spatial ->
                     when (spatial) {
-                        is SpatialTarget.Point -> "点 (${spatial.x}, ${spatial.y})"
+                        is SpatialTarget.Point -> copy.locationPoint(spatial.x, spatial.y)
                         is SpatialTarget.Region ->
-                            "区域 (${spatial.left}, ${spatial.top}, ${spatial.right}, ${spatial.bottom})"
+                            copy.locationRegion(spatial.left, spatial.top, spatial.right, spatial.bottom)
                     }
                 } ?: "${view.issue.timeMs}ms"
                 Text(
-                    text = "${view.issue.issueId} · $location · 绑定 ${view.issue.versionId}" +
-                        (if (view.belongsToSelectedVersion) " · 当前版本" else " · 非当前版本"),
+                    text = copy.issueMeta(
+                        issueId = view.issue.issueId,
+                        location = location,
+                        versionId = view.issue.versionId,
+                        isCurrentVersion = view.belongsToSelectedVersion,
+                    ),
                     color = colors.fg2.toComposeColor(),
                     style = SpatialTypography.badge,
                 )
             }
             SpatialGhostIconButton(
-                text = if (ui.editingIssueId == view.issue.issueId) "编辑中" else "更正",
+                text = if (ui.editingIssueId == view.issue.issueId) copy.issueEditActive else copy.issueEdit,
                 compact = true,
                 enabled = view.belongsToSelectedVersion,
                 onClick = { run { startEditIssue(view.issue.issueId) } },
             )
             SpatialGhostIconButton(
-                text = if (checked) "已加入交回" else "加入交回",
+                text = if (checked) copy.issueChecked else copy.issueCheck,
                 compact = true,
                 active = checked,
                 enabled = view.belongsToSelectedVersion,
@@ -398,10 +422,11 @@ private fun ReviewIssueSection(
 @Composable
 private fun ReviewChangeRequestSection(
     ui: ReviewUiState,
+    copy: ReviewWorkspaceCopy,
     run: (ReviewWorkspaceUiController.() -> Unit) -> Unit,
 ) {
     val colors = LocalSpatialV2Tokens.current.colors
-    SpatialSectionHeader(title = "REVIEW-03 交回修改（幂等）与前后两版对照")
+    SpatialSectionHeader(title = copy.sectionChangeRequestTitle)
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
@@ -410,12 +435,12 @@ private fun ReviewChangeRequestSection(
         TextField(
             value = ui.roundId,
             onValueChange = { value -> run { updateRoundId(value) } },
-            placeholder = { Text("轮次 roundId", color = colors.fg2.toComposeColor()) },
+            placeholder = { Text(copy.changeRequestRoundPlaceholder, color = colors.fg2.toComposeColor()) },
             singleLine = true,
             modifier = Modifier.weight(1f),
         )
         SpatialGlassButton(
-            text = "交回修改（本地）",
+            text = copy.changeRequestSubmitButton,
             variant = GlassButtonVariant.PRIMARY,
             compact = true,
             enabled = ui.canSubmitChangeRequest,
@@ -424,7 +449,7 @@ private fun ReviewChangeRequestSection(
     }
     ui.changeRequests.forEach { request ->
         Text(
-            text = requestSummary(request),
+            text = copy.changeRequestSummary(request),
             color = colors.fg2.toComposeColor(),
             style = SpatialTypography.badge,
         )
@@ -437,43 +462,34 @@ private fun ReviewChangeRequestSection(
         ) {
             ui.attachCandidates.forEach { entry ->
                 SpatialGhostIconButton(
-                    text = "对照 ${entry.disambiguatedLabel}",
+                    text = copy.compareTargetButton(entry.disambiguatedLabel),
                     compact = true,
                     onClick = { run { attachTargetVersion(entry.versionId) } },
                 )
             }
         }
     }
-    ui.comparison?.let { comparison -> ComparisonSummary(comparison) }
+    ui.comparison?.let { comparison -> ComparisonSummary(comparison, copy) }
 }
 
-private fun requestSummary(request: ChangeRequest): String =
-    "${request.requestId} · ${request.roundId} · ${request.status.wireId} · 源 ${request.sourceVersionId} · " +
-        "目标 ${request.targetVersionId ?: "未绑定"} · 下发 ${request.remoteDispatchStatus.name} · " +
-        "回执 ${request.remoteReceiptStatus.name}"
-
 @Composable
-private fun ComparisonSummary(comparison: VersionComparison) {
+private fun ComparisonSummary(comparison: VersionComparison, copy: ReviewWorkspaceCopy) {
     val colors = LocalSpatialV2Tokens.current.colors
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
     ) {
         Text(
-            text = "前 ${comparison.beforeVersionId} → 后 ${comparison.afterVersionId} · " +
-                "时长 ${comparison.durationBeforeMs}ms → ${comparison.durationAfterMs}ms",
+            text = copy.comparisonHeader(comparison),
             color = colors.fg.toComposeColor(),
             style = SpatialTypography.meta,
         )
         Text(
-            text = "对齐 ${comparison.timeAlignment.wireId} · 变化样本 ${comparison.changedSampleIndices.size}/" +
-                "${comparison.sampleCount}（${comparison.changedSampleIndices.joinToString(",")}） · " +
-                "尺寸变化=${comparison.widthChanged || comparison.heightChanged} · " +
-                "帧数变化=${comparison.frameCountChanged} · digest ${comparison.digest.take(16)}",
+            text = copy.comparisonDetails(comparison),
             color = colors.fg2.toComposeColor(),
             style = SpatialTypography.badge,
         )
-        comparison.alignmentNotice?.let { notice ->
+        copy.comparisonAlignmentNotice(comparison)?.let { notice ->
             Text(
                 text = notice,
                 color = colors.warn.toComposeColor(),
@@ -486,13 +502,15 @@ private fun ComparisonSummary(comparison: VersionComparison) {
 @Composable
 private fun ReviewDecisionSection(
     ui: ReviewUiState,
+    copy: ReviewWorkspaceCopy,
     run: (ReviewWorkspaceUiController.() -> Unit) -> Unit,
 ) {
     val colors = LocalSpatialV2Tokens.current.colors
-    SpatialSectionHeader(title = "REVIEW-04 人工最终判断（绑定所选版本）")
-    if (ui.selectedVersionId == null) {
+    SpatialSectionHeader(title = copy.sectionDecisionTitle)
+    val selectedVersionId = ui.selectedVersionId
+    if (selectedVersionId == null) {
         Text(
-            text = "未选版本：待看/需修改/通过均不可用",
+            text = copy.decisionNoVersion,
             color = colors.fg2.toComposeColor(),
             style = SpatialTypography.meta,
         )
@@ -500,9 +518,13 @@ private fun ReviewDecisionSection(
     }
     val decision = ui.decision
     Text(
-        text = "当前版本 ${ui.selectedVersionId} 的判断：${decision.status.name} · " +
-            "来源 ${decision.actor?.name ?: "无"} · 修订 ${decision.revision}" +
-            (decision.note?.let { " · 备注 $it" } ?: ""),
+        text = copy.decisionSummary(
+            versionId = selectedVersionId,
+            statusName = decision.status.name,
+            actorName = decision.actor?.name,
+            revision = decision.revision,
+            note = decision.note,
+        ),
         color = colors.fg.toComposeColor(),
         style = SpatialTypography.meta,
     )
@@ -512,7 +534,7 @@ private fun ReviewDecisionSection(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         SpatialGhostIconButton(
-            text = if (ui.decisionConfirmation) "已确认：人工显式判断" else "确认由人工显式判断",
+            text = if (ui.decisionConfirmation) copy.decisionConfirmActive else copy.decisionConfirm,
             compact = true,
             active = ui.decisionConfirmation,
             onClick = { run { updateDecisionConfirmation(!ui.decisionConfirmation) } },
@@ -520,7 +542,7 @@ private fun ReviewDecisionSection(
         TextField(
             value = ui.decisionNote,
             onValueChange = { value -> run { updateDecisionNote(value) } },
-            placeholder = { Text("人工备注（可选）", color = colors.fg2.toComposeColor()) },
+            placeholder = { Text(copy.decisionNotePlaceholder, color = colors.fg2.toComposeColor()) },
             singleLine = true,
             modifier = Modifier.weight(1f),
         )
@@ -531,20 +553,20 @@ private fun ReviewDecisionSection(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         SpatialGlassButton(
-            text = "标记需修改",
+            text = copy.decisionMarkNeedsChanges,
             compact = true,
             enabled = ui.canMarkNeedsChanges,
             onClick = { run { confirmDecision(ReviewDecisionStatus.NEEDS_CHANGES) } },
         )
         SpatialGlassButton(
-            text = "标记通过",
+            text = copy.decisionApprove,
             variant = GlassButtonVariant.PRIMARY,
             compact = true,
             enabled = ui.canApprove,
             onClick = { run { confirmDecision(ReviewDecisionStatus.APPROVED) } },
         )
         Text(
-            text = "换版不继承判断；不触发发布/外发/删除/覆盖原件",
+            text = copy.decisionBoundaryNote,
             color = colors.fg2.toComposeColor(),
             style = SpatialTypography.badge,
             modifier = Modifier.weight(1f),
@@ -553,9 +575,12 @@ private fun ReviewDecisionSection(
 }
 
 @Composable
-private fun ReviewBoundarySection(ui: ReviewUiState) {
+private fun ReviewBoundarySection(
+    ui: ReviewUiState,
+    copy: ReviewWorkspaceCopy,
+) {
     val colors = LocalSpatialV2Tokens.current.colors
-    SpatialSectionHeader(title = "不可用操作（显式未接入）")
+    SpatialSectionHeader(title = copy.sectionBoundaryTitle)
     ui.unavailableActions.forEach { action ->
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -563,7 +588,7 @@ private fun ReviewBoundarySection(ui: ReviewUiState) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             SpatialGlassButton(
-                text = "${action.label}（不可用）",
+                text = copy.unavailableActionText(action.label),
                 compact = true,
                 enabled = action.enabled,
                 onClick = {},
@@ -581,6 +606,7 @@ private fun ReviewBoundarySection(ui: ReviewUiState) {
 @Composable
 private fun ReviewPersistenceSection(
     ui: ReviewUiState,
+    copy: ReviewWorkspaceCopy,
     run: (ReviewWorkspaceUiController.() -> Unit) -> Unit,
 ) {
     val colors = LocalSpatialV2Tokens.current.colors
@@ -590,19 +616,19 @@ private fun ReviewPersistenceSection(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         SpatialGlassButton(
-            text = "保存本地审阅状态",
+            text = copy.sectionPersistenceSave,
             compact = true,
             enabled = ui.saveAvailable,
             onClick = { run { saveToStore() } },
         )
         SpatialGlassButton(
-            text = "重新打开本地审阅状态",
+            text = copy.sectionPersistenceReopen,
             compact = true,
             enabled = ui.saveAvailable,
             onClick = { run { reopenFromStore() } },
         )
         Text(
-            text = "仅写专用审阅状态文件，不触碰原始媒体",
+            text = copy.persistenceNote,
             color = colors.fg2.toComposeColor(),
             style = SpatialTypography.badge,
             modifier = Modifier.weight(1f),
@@ -610,7 +636,7 @@ private fun ReviewPersistenceSection(
     }
     if (!ui.saveAvailable) {
         Text(
-            text = "本地状态文件未配置；保存/重开不可用",
+            text = copy.persistenceUnavailableHint,
             color = colors.fg2.toComposeColor(),
             style = SpatialTypography.badge,
         )

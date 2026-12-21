@@ -126,6 +126,7 @@ class RepositoryPassTests(CheckerTestCase):
         self.assertEqual(colors["baselineCount"], sum(colors["byPattern"].values()))
         self.assertEqual(colors["waivedCount"], colors["baselineCount"])
         self.assertEqual(colors["violations"], [])
+        self.assertIn("named_color", colors["byPattern"])
 
     def test_scanner_detects_literals_and_ignores_comments_tests_build_and_packages(self):
         root = self.make_temp_root(copy_default_whitelist=False)
@@ -165,7 +166,77 @@ class RepositoryPassTests(CheckerTestCase):
                 "#010203",
             ]),
         )
-        self.assertEqual(scan["byPattern"], {"color_int": 2, "rgba_literal": 2, "hex_literal": 2})
+        self.assertEqual(
+            scan["byPattern"],
+            {"color_int": 2, "rgba_literal": 2, "hex_literal": 2, "named_color": 0},
+        )
+
+    def test_scanner_detects_named_colors_and_ignores_comments_strings_imports(self):
+        root = self.make_temp_root(copy_default_whitelist=False)
+        self.write_text(
+            root / "apps/demo/src/main/Named.kt",
+            'package demo\n'
+            'import androidx.compose.ui.graphics.Color\n'
+            'import androidx.compose.ui.graphics.Color.White\n'
+            'import androidx.compose.ui.graphics.Color.Companion.Black\n'
+            '// Color.White\n'
+            '/* outer /* inner */ Color.Black */\n'
+            '/* Color.Red */\n'
+            'val a = Color.White\n'
+            'val b = Color.Black\n'
+            'val c = Color.Red\n'
+            'val d = Color . Transparent\n'
+            'val e = Color.Companion\n'
+            'val f = Color.copy(alpha = 0.5f)\n'
+            'val g = MyColor.Red\n'
+            'val h = Color.red\n'
+            'val s1 = "Color.White"\n'
+            'val s2 = """Color.Black"""\n'
+            'val ch = \'"\'\n'
+            'val raw = """\nColor.Red\n"""\n',
+        )
+        self.write_text(
+            root / "apps/demo/src/main/Legacy.java",
+            "class Legacy { Object c = Color.Red; }\n",
+        )
+        failures = []
+        scan = self.checker.scan_hardcoded_colors(root / "apps", root, failures)
+        self.assertEqual(failures, [])
+        self.assertEqual(scan["scannedFiles"], 2)
+        named = [item for item in scan["occurrences"] if item["pattern"] == "named_color"]
+        self.assertEqual(
+            [(item["file"], item["line"], item["column"], item["literal"]) for item in named],
+            [
+                ("apps/demo/src/main/Named.kt", 8, 9, "Color.White"),
+                ("apps/demo/src/main/Named.kt", 9, 9, "Color.Black"),
+                ("apps/demo/src/main/Named.kt", 10, 9, "Color.Red"),
+                ("apps/demo/src/main/Named.kt", 11, 9, "Color.Transparent"),
+            ],
+        )
+        self.assertEqual(scan["byPattern"]["named_color"], 4)
+        self.assertEqual(
+            [item["literal"] for item in scan["occurrences"]],
+            ["Color.White", "Color.Black", "Color.Red", "Color.Transparent"],
+        )
+
+    def test_named_color_template_string_boundary_is_pinned(self):
+        # Known masking boundary shared with check_conventions (Q9/Q11): quoted
+        # segments inside Kotlin string templates are masked independently, so
+        # code-shaped text in an embedded string is still reported.
+        root = self.make_temp_root(copy_default_whitelist=False)
+        self.write_text(
+            root / "apps/demo/src/main/Template.kt",
+            'val note = "${"Color.Red"}"\n'
+            'val plain = "${Color.White}"\n',
+        )
+        failures = []
+        scan = self.checker.scan_hardcoded_colors(root / "apps", root, failures)
+        self.assertEqual(failures, [])
+        named = [item for item in scan["occurrences"] if item["pattern"] == "named_color"]
+        self.assertEqual(
+            [(item["line"], item["literal"]) for item in named],
+            [(1, "Color.Red")],
+        )
 
 
 class TokenMutationTests(CheckerTestCase):
@@ -460,6 +531,7 @@ class ColorGateTests(CheckerTestCase):
             ("non apps path", lambda entry: entry.update({"file": "packages/x.kt"}), "whitelist_invalid"),
             ("zero count", lambda entry: entry.update({"literals": {"Color(0xFF112233)": 0}}), "whitelist_invalid_count"),
             ("bad literal", lambda entry: entry.update({"literals": {"0xFF112233": 1}}), "whitelist_invalid_literal"),
+            ("bad named literal", lambda entry: entry.update({"literals": {"Color.white": 1}}), "whitelist_invalid_literal"),
         )
         for label, mutate, expected_code in cases:
             with self.subTest(label=label):
@@ -529,6 +601,47 @@ class ColorGateTests(CheckerTestCase):
         code, payload = self.invoke("--root", root, "--base-state", root / "missing.json", "--json")
         self.assertEqual(code, 1)
         self.assert_has_failure(payload, "base_state_missing")
+
+    def test_named_color_whitelist_exact_stale_and_unwaived_json(self):
+        root = self.make_temp_root(copy_default_whitelist=False)
+        fixture = root / FIXTURE_FILE
+        self.write_text(fixture, "val c = Color.White\n")
+        self.write_json(
+            root / WHITELIST_RELATIVE,
+            self.single_whitelist_entry({"Color.White": 1}),
+        )
+        code, payload = self.invoke("--root", root, "--today", "2027-03-30", "--json")
+        self.assertEqual(code, 0, payload["failures"])
+        colors = payload["hardcodedColors"]
+        self.assertEqual(colors["baselineCount"], 1)
+        self.assertEqual(colors["waivedCount"], 1)
+        self.assertEqual(colors["byPattern"]["named_color"], 1)
+        self.assertEqual(colors["occurrences"][0]["pattern"], "named_color")
+        self.assertEqual(colors["occurrences"][0]["literal"], "Color.White")
+        self.write_json(
+            root / WHITELIST_RELATIVE,
+            self.single_whitelist_entry({"Color.White": 2}),
+        )
+        code, payload = self.invoke("--root", root, "--today", "2027-03-30", "--json")
+        self.assertEqual(code, 1)
+        self.assert_has_failure(
+            payload, "stale_whitelist_entry", path=f"whitelist:{FIXTURE_FILE}:Color.White"
+        )
+        self.write_text(fixture, "val c = Color.White\nval d = Color.Black\n")
+        self.write_json(
+            root / WHITELIST_RELATIVE,
+            self.single_whitelist_entry({"Color.White": 1}),
+        )
+        code, payload = self.invoke("--root", root, "--today", "2027-03-30", "--json")
+        self.assertEqual(code, 1)
+        violations = [
+            item for item in payload["hardcodedColors"]["violations"]
+            if item["code"] == "hardcoded_color_unwaived"
+        ]
+        self.assertEqual(len(violations), 1)
+        self.assertEqual(violations[0]["pattern"], "named_color")
+        self.assertEqual(violations[0]["literal"], "Color.Black")
+        self.assertEqual(violations[0]["waiver"], "none")
 
     def test_token_source_outside_apps_is_not_scanned(self):
         root = self.make_temp_root(copy_default_whitelist=False)

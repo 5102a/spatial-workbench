@@ -105,6 +105,10 @@ COLOR_PATTERNS = (
         ),
     ),
     ("hex_literal", re.compile(r"(?<![0-9A-Za-z_&])#(?:[0-9A-Fa-f]{8}|[0-9A-Fa-f]{6})\b")),
+    ("named_color", re.compile(r"\bColor\s*\.\s*(?!Companion\b)([A-Z][A-Za-z0-9_]*)\b")),
+)
+IMPORT_RE = re.compile(
+    r"\bimport[ \t]+[A-Za-z_`][A-Za-z0-9_.`*]*(?:[ \t]+as[ \t]+[A-Za-z_][A-Za-z0-9_]*)?"
 )
 WHITELIST_ENTRY_KEYS = frozenset({"file", "owner", "expiresOn", "ticket", "reason", "literals"})
 WHITELIST_TOP_KEYS = frozenset({"schemaVersion", "description", "entries"})
@@ -550,6 +554,85 @@ def mask_for_extension(text, suffix):
     if suffix in (".js", ".ts", ".tsx", ".jsx"):
         return mask_comments(text, "js")
     return mask_comments(text, "slash")
+
+
+def mask_kotlin_comments_and_literals(text):
+    """Mask Kotlin comments, literals and import lines while preserving offsets.
+
+    Block comments are tracked with nesting. Quoted segments inside string
+    templates follow the Q9/Q11 masking boundary pinned in test_check_conventions.
+    """
+    out = list(text)
+    index = 0
+    length = len(text)
+
+    def blank(start, stop):
+        for position in range(start, min(stop, length)):
+            if out[position] != "\n":
+                out[position] = " "
+
+    while index < length:
+        char = text[index]
+        if text.startswith("//", index):
+            end = text.find("\n", index)
+            if end < 0:
+                end = length
+            blank(index, end)
+            index = end
+            continue
+        if text.startswith("/*", index):
+            depth = 1
+            cursor = index + 2
+            while cursor < length and depth:
+                if text.startswith("/*", cursor):
+                    depth += 1
+                    cursor += 2
+                elif text.startswith("*/", cursor):
+                    depth -= 1
+                    cursor += 2
+                else:
+                    cursor += 1
+            blank(index, cursor)
+            index = cursor
+            continue
+        if text.startswith('"""', index):
+            end = text.find('"""', index + 3)
+            stop = length if end < 0 else end + 3
+            blank(index, stop)
+            index = stop
+            continue
+        if char in ('"', "'"):
+            cursor = index + 1
+            while cursor < length:
+                current = text[cursor]
+                if current == "\\":
+                    cursor += 2
+                    continue
+                if current == char:
+                    cursor += 1
+                    break
+                if current == "\n":
+                    break
+                cursor += 1
+            stop = min(cursor, length)
+            blank(index, stop)
+            index = stop
+            continue
+        if char == "`":
+            cursor = index + 1
+            while cursor < length and text[cursor] not in ("`", "\n"):
+                cursor += 1
+            if cursor < length and text[cursor] == "`":
+                cursor += 1
+            blank(index, cursor)
+            index = cursor
+            continue
+        index += 1
+    masked = "".join(out)
+    return IMPORT_RE.sub(
+        lambda match: "".join("\n" if item == "\n" else " " for item in match.group(0)),
+        masked,
+    )
 
 
 class ParityRecorder:
@@ -1550,15 +1633,25 @@ def scan_hardcoded_colors(apps_dir, root, failures):
             failures.append(failure("apps_unreadable", "hardcoded_color", relative, "UTF-8 text", str(error)))
             continue
         scanned_files += 1
-        masked = mask_for_extension(text, path.suffix.lower())
+        suffix = path.suffix.lower()
+        masked = mask_for_extension(text, suffix)
+        named_masked = mask_kotlin_comments_and_literals(text) if suffix == ".kt" else None
         for pattern_name, regex in COLOR_PATTERNS:
-            for match in regex.finditer(masked):
+            if pattern_name == "named_color":
+                if named_masked is None:
+                    continue
+                scan_text = named_masked
+            else:
+                scan_text = masked
+            for match in regex.finditer(scan_text):
                 if pattern_name == "color_int":
                     literal = f"Color(0x{match.group(1)})"
+                elif pattern_name == "named_color":
+                    literal = f"Color.{match.group(1)}"
                 else:
                     literal = match.group(0)
-                line = masked.count("\n", 0, match.start()) + 1
-                column = match.start() - masked.rfind("\n", 0, match.start())
+                line = scan_text.count("\n", 0, match.start()) + 1
+                column = match.start() - scan_text.rfind("\n", 0, match.start())
                 occurrences.append({
                     "file": relative,
                     "line": line,

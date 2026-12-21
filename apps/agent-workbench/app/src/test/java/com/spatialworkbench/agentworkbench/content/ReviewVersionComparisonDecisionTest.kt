@@ -70,13 +70,23 @@ class ReviewVersionComparisonDecisionTest {
         val dir = Files.createTempDirectory("review-semantics-state-")
         try {
             val missingStore = ReviewStateFileStore(File(dir.toFile(), "absent/review_state.json"))
-            val missingUi = ReviewWorkspaceUiController(workspace = ReviewWorkspace(), store = missingStore)
+            val missingUi = ReviewWorkspaceUiController(
+                workspace = ReviewFixtures.workspaceWithTwoVersions(),
+                store = missingStore,
+            )
             assertFalse(missingUi.reopenFromStore())
             val missing = missingUi.uiState.notice
             assertNotNull("missing state must still surface a notice", missing)
             assertFalse("missing state is a degraded warning, not a hard error", missing!!.isError)
             assertTrue("missing state must use the warning channel", missing.isWarning)
             assertTrue(missing.message.contains("未找到本地审阅状态文件"))
+
+            // The next normal notice on the same controller must clear the warning channel.
+            assertTrue(missingUi.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1))
+            val openedAfterWarning = missingUi.uiState.notice
+            assertNotNull("version open must replace the missing-state notice", openedAfterWarning)
+            assertFalse("version open notice is not an error", openedAfterWarning!!.isError)
+            assertFalse("next normal notice must clear the warning channel", openedAfterWarning.isWarning)
 
             // Successful save, reopen, and version-open notices stay neutral success notices.
             val stateFile = File(dir.toFile(), "review_state.json")

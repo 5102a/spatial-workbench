@@ -5,42 +5,58 @@ import org.junit.Test
 import java.io.File
 
 /**
- * Pure-JVM source contract for explicit focusability and focus rings on [SpatialTabs] and
+ * Pure-JVM source contract for focus ownership and focus rings on [SpatialTabs] and
  * [SpatialSegmentedControl]. Runs without the Compose runtime so it can be executed offline;
  * Compose focus traversal and rendering still belong to the device / Compose UI test harness.
+ *
+ * Keyboard/D-pad focus and the 2 dp accent focus ring come from the built-in focusable node of
+ * `Modifier.selectable` / `Modifier.clickable` bound to the shared `interactionSource`. Stacking an
+ * explicit `.focusable()` on top of them would create a second focus target (double traversal stop)
+ * whose first stop cannot handle Enter/DPAD-center activation, so these tests pin the absence of
+ * such a stacked `.focusable()`.
  */
 class FocusableControlsSourceTest {
 
     private val source: String by lazy { locateUiKit().readText().replace("\r\n", "\n") }
 
     @Test
-    fun spatialTabsBindsExplicitFocusableToSharedInteractionSourceAndDrawsFocusRing() {
+    fun spatialTabsRelyOnSelectableBuiltInFocusableWithSharedInteractionSourceAndFocusRing() {
         val tabsBody = functionSlice(source, "fun SpatialTabs(")
         val tabBox = firstCallArguments(tabsBody, "Box(")
+        val selectableArgs = firstCallArguments(tabBox, ".selectable(")
 
         assertTrue(
-            "SpatialTabs must import androidx.compose.foundation.focusable",
-            source.contains("import androidx.compose.foundation.focusable"),
+            "SpatialTabs must not import androidx.compose.foundation.focusable",
+            !source.contains("import androidx.compose.foundation.focusable"),
+        )
+        assertTrue(
+            "SpatialTabs must not stack an explicit .focusable() on top of selectable",
+            !tabsBody.contains(".focusable("),
         )
         assertTrue(
             "SpatialTabs must bind the same interactionSource that drives focus state",
             tabsBody.contains("val interactionSource = remember(idx) { MutableInteractionSource() }") &&
-                tabsBody.contains("val isFocused by interactionSource.collectIsFocusedAsState()"),
+                tabsBody.contains("val isFocused by interactionSource.collectIsFocusedAsState()") &&
+                tabsBody.contains("focused = isFocused"),
+        )
+        assertTrue("SpatialTabs must keep hover interaction binding", tabBox.contains(".hoverable(interactionSource)"))
+        assertTrue("SpatialTabs must keep Modifier.selectable", tabBox.contains(".selectable("))
+        assertTrue(
+            "SpatialTabs selectable must share the interactionSource driving focus state",
+            selectableArgs.contains("interactionSource = interactionSource"),
         )
         assertTrue(
-            "SpatialTabs tab must be explicitly focusable with the shared interactionSource",
-            tabBox.contains(
-                ".focusable(enabled = tabState.enabled, interactionSource = interactionSource)",
-            ),
+            "SpatialTabs selectable must keep enabled/role/selected/onClick wiring",
+            selectableArgs.contains("selected = tabState.semanticsSelected") &&
+                selectableArgs.contains("enabled = tabState.enabled") &&
+                selectableArgs.contains("role = tabState.role") &&
+                selectableArgs.contains("onClick = { onSelect(idx) }"),
         )
-        assertTrue("SpatialTabs must keep Modifier.selectable", tabBox.contains(".selectable("))
-        assertTrue("SpatialTabs must keep hover interaction binding", tabBox.contains(".hoverable(interactionSource)"))
-        assertTrue("SpatialTabs must keep Role.Tab", tabBox.contains("role = tabState.role"))
+        assertTrue("SpatialTabs must keep Role.Tab semantics", tabBox.contains("role = tabState.role"))
         assertTrue(
             "SpatialTabs must keep selected semantics",
             tabBox.contains("this.selected = tabState.semanticsSelected"),
         )
-        assertTrue("SpatialTabs must keep click selection", tabBox.contains("onClick = { onSelect(idx) }"))
 
         assertTrue(
             "SpatialTabs must draw the focus ring from the resolved focus state",
@@ -57,34 +73,45 @@ class FocusableControlsSourceTest {
     }
 
     @Test
-    fun spatialSegmentedControlBindsExplicitFocusableToSharedInteractionSourceAndDrawsFocusRing() {
+    fun spatialSegmentedControlReliesOnClickableBuiltInFocusableWithSharedInteractionSourceAndFocusRing() {
         val segmentedBody = functionSlice(source, "fun SpatialSegmentedControl(")
         val segmentBox = firstCallArguments(segmentedBody, "Box(")
+        val clickableArgs = firstCallArguments(segmentBox, ".clickable(")
 
+        assertTrue(
+            "SpatialSegmentedControl must not import androidx.compose.foundation.focusable",
+            !source.contains("import androidx.compose.foundation.focusable"),
+        )
+        assertTrue(
+            "SpatialSegmentedControl must not stack an explicit .focusable() on top of clickable",
+            !segmentedBody.contains(".focusable("),
+        )
         assertTrue(
             "SpatialSegmentedControl must bind the same interactionSource that drives focus state",
             segmentedBody.contains("val interactionSource = remember(idx) { MutableInteractionSource() }") &&
-                segmentedBody.contains("val isFocused by interactionSource.collectIsFocusedAsState()"),
+                segmentedBody.contains("val isFocused by interactionSource.collectIsFocusedAsState()") &&
+                segmentedBody.contains("focused = isFocused"),
         )
         assertTrue(
-            "SpatialSegmentedControl segment must be explicitly focusable with the shared interactionSource",
-            segmentBox.contains(".focusable(interactionSource = interactionSource)"),
+            "SpatialSegmentedControl must keep hover interaction binding",
+            segmentBox.contains(".hoverable(interactionSource)"),
         )
         assertTrue("SpatialSegmentedControl must keep Modifier.clickable", segmentBox.contains(".clickable("))
         assertTrue(
-            "SpatialSegmentedControl must keep the clickable interactionSource binding",
-            segmentBox.contains("interactionSource = interactionSource"),
+            "SpatialSegmentedControl clickable must share the interactionSource driving focus state",
+            clickableArgs.contains("interactionSource = interactionSource"),
         )
         assertTrue(
-            "SpatialSegmentedControl must keep the clickable indication binding",
-            segmentBox.contains("indication = LocalIndication.current"),
+            "SpatialSegmentedControl must keep the clickable indication/role/onClick wiring",
+            clickableArgs.contains("indication = LocalIndication.current") &&
+                clickableArgs.contains("role = Role.Button") &&
+                clickableArgs.contains("onClick = { onSelect(idx) }"),
         )
-        assertTrue("SpatialSegmentedControl must keep Role.Button", segmentBox.contains("role = Role.Button"))
+        assertTrue("SpatialSegmentedControl must keep Role.Button semantics", segmentBox.contains("role = Role.Button"))
         assertTrue(
             "SpatialSegmentedControl must keep selected semantics",
             segmentBox.contains("this.selected = selected"),
         )
-        assertTrue("SpatialSegmentedControl must keep click selection", segmentBox.contains("onClick = { onSelect(idx) }"))
 
         assertTrue(
             "SpatialSegmentedControl must draw the focus ring from the resolved focus state",

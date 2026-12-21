@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,6 +21,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Text
 import com.spatialworkbench.acp.AcpEffectClass
@@ -38,7 +40,9 @@ import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialV2Tokens
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialColorTokenV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialColorTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignTokensV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialResponsiveWidthV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialTypography
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialWidthClassV2
 import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
@@ -711,7 +715,8 @@ fun SpatialApprovalHost(
                     text = ApprovalSheetSpec.noticeText(kind, language),
                     color = colors.fg.toComposeColor(),
                     style = SpatialTypography.meta,
-                    maxLines = 2,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -737,120 +742,172 @@ fun SpatialApprovalSheet(
     val surfaceColor = colors.surface.toComposeColor(alphaScale = 0.97f)
     val innerBg = colors.bg.toComposeColor(alphaScale = 0.74f)
 
-    Column(
-        modifier = modifier
-            .widthIn(min = 320.dp, max = 560.dp)
-            .clip(cardShape)
-            .background(surfaceColor)
-            .border(2.dp, riskColor, cardShape)
-            .padding(SpatialDesignTokensV2.spacing.cardPadLgDp.dp),
-        verticalArrangement = Arrangement.spacedBy(gap),
+    BoxWithConstraints(
+        modifier = modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center,
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = copy.sheetTitle,
-                    color = colors.fg.toComposeColor(),
-                    style = SpatialTypography.cardTitle,
-                    maxLines = 1,
-                )
-                Text(
-                    text = "${copy.riskPrefix}: $riskLabel · ${snapshot.risk.wireId}",
-                    color = riskColor,
-                    style = SpatialTypography.badge,
-                    maxLines = 1,
-                )
-            }
-            Column(
-                horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    text = "#${item.ordinal} · ${item.position}/${item.queueSize}",
-                    color = colors.fg2.toComposeColor(),
-                    style = SpatialTypography.badge,
-                    maxLines = 1,
-                )
-                Text(
-                    text = "${copy.remainingLabel}: ${ApprovalSheetSpec.remainingSeconds(item.expiryRemainingMs)}s",
-                    color = colors.fg2.toComposeColor(),
-                    style = SpatialTypography.badge,
-                    maxLines = 1,
-                )
-            }
-        }
-        Text(
-            text = "${copy.sourceLabel}: ${snapshot.sourceDeviceName} · ${snapshot.sourceAgentId} (${snapshot.callerKind.name})",
-            color = colors.fg2.toComposeColor(),
-            style = SpatialTypography.meta,
-            maxLines = 2,
-        )
+        val widthClass = SpatialResponsiveWidthV2.fromWidthDp(maxWidth.value)
+        val stackedHeader = widthClass != SpatialWidthClassV2.EXPANDED
         Column(
             modifier = Modifier
+                .widthIn(max = 560.dp)
                 .fillMaxWidth()
-                .clip(innerShape)
-                .background(innerBg)
-                .padding(SpatialDesignTokensV2.spacing.cardPadSmDp.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+                .clip(cardShape)
+                .background(surfaceColor)
+                .border(2.dp, riskColor, cardShape)
+                .padding(SpatialDesignTokensV2.spacing.cardPadLgDp.dp),
+            verticalArrangement = Arrangement.spacedBy(gap),
         ) {
+            if (stackedHeader) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    ApprovalSheetHeaderTitle(copy, riskLabel, snapshot.risk, riskColor, colors)
+                    ApprovalSheetHeaderQueue(item, copy, colors, Alignment.Start)
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        ApprovalSheetHeaderTitle(copy, riskLabel, snapshot.risk, riskColor, colors)
+                    }
+                    ApprovalSheetHeaderQueue(item, copy, colors, Alignment.End)
+                }
+            }
             Text(
-                text = "${copy.toolLabel}: ${snapshot.canonicalToolName}",
-                color = colors.fg.toComposeColor(),
-                style = SpatialTypography.telemetryMono,
+                text = "${copy.sourceLabel}: ${snapshot.sourceDeviceName} · ${snapshot.sourceAgentId} (${snapshot.callerKind.name})",
+                color = colors.fg2.toComposeColor(),
+                style = SpatialTypography.meta,
                 maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = "${copy.argsPreviewLabel}: ${snapshot.redactedArgsPreview.ifBlank { "{}" }}",
-                color = colors.fg.toComposeColor(),
-                style = SpatialTypography.telemetryMono,
-                maxLines = 5,
-            )
-        }
-        if (snapshot.tainted) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(innerShape)
-                    .background(colors.warn.toComposeColor(alphaScale = 0.16f))
-                    .border(1.dp, colors.warn.toComposeColor(alphaScale = 0.8f), innerShape)
+                    .background(innerBg)
                     .padding(SpatialDesignTokensV2.spacing.cardPadSmDp.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
-                    text = copy.taintedWarning,
+                    text = "${copy.toolLabel}: ${snapshot.canonicalToolName}",
                     color = colors.fg.toComposeColor(),
-                    style = SpatialTypography.meta,
-                    maxLines = 3,
+                    style = SpatialTypography.telemetryMono,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${copy.argsPreviewLabel}: ${snapshot.redactedArgsPreview.ifBlank { "{}" }}",
+                    color = colors.fg.toComposeColor(),
+                    style = SpatialTypography.telemetryMono,
+                    maxLines = 5,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(gap),
-        ) {
-            ApprovalSheetButton(
-                text = ApprovalSheetSpec.approveButtonLabel(item, language),
-                accent = if (item.approveEnabled) riskColor else colors.muted.toComposeColor(alphaScale = 0.7f),
-                enabled = item.approveEnabled,
-                onClick = onApprove,
-                modifier = Modifier.weight(1f),
+            if (snapshot.tainted) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(innerShape)
+                        .background(colors.warn.toComposeColor(alphaScale = 0.16f))
+                        .border(1.dp, colors.warn.toComposeColor(alphaScale = 0.8f), innerShape)
+                        .padding(SpatialDesignTokensV2.spacing.cardPadSmDp.dp),
+                ) {
+                    Text(
+                        text = copy.taintedWarning,
+                        color = colors.fg.toComposeColor(),
+                        style = SpatialTypography.meta,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(gap),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ApprovalSheetButton(
+                    text = ApprovalSheetSpec.approveButtonLabel(item, language),
+                    accent = if (item.approveEnabled) riskColor else colors.muted.toComposeColor(alphaScale = 0.7f),
+                    enabled = item.approveEnabled,
+                    onClick = onApprove,
+                    modifier = Modifier.weight(1f),
+                )
+                ApprovalSheetButton(
+                    text = copy.deny,
+                    accent = colors.danger.toComposeColor(),
+                    enabled = true,
+                    onClick = onDeny,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Text(
+                text = copy.hint,
+                color = colors.fg2.toComposeColor(),
+                style = SpatialTypography.badge,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
             )
-            ApprovalSheetButton(
-                text = copy.deny,
-                accent = colors.danger.toComposeColor(),
-                enabled = true,
-                onClick = onDeny,
-                modifier = Modifier.weight(1f),
-            )
         }
+    }
+}
+
+@Composable
+private fun ApprovalSheetHeaderTitle(
+    copy: ApprovalSheetCopy,
+    riskLabel: String,
+    risk: RiskTier,
+    riskColor: Color,
+    colors: SpatialColorTokensV2,
+) {
+    Text(
+        text = copy.sheetTitle,
+        color = colors.fg.toComposeColor(),
+        style = SpatialTypography.cardTitle,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+    )
+    Text(
+        text = "${copy.riskPrefix}: $riskLabel · ${risk.wireId}",
+        color = riskColor,
+        style = SpatialTypography.badge,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@Composable
+private fun ApprovalSheetHeaderQueue(
+    item: ApprovalSheetQueueItem,
+    copy: ApprovalSheetCopy,
+    colors: SpatialColorTokensV2,
+    horizontalAlignment: Alignment.Horizontal,
+) {
+    Column(
+        horizontalAlignment = horizontalAlignment,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
         Text(
-            text = copy.hint,
+            text = "#${item.ordinal} · ${item.position}/${item.queueSize}",
             color = colors.fg2.toComposeColor(),
             style = SpatialTypography.badge,
-            maxLines = 2,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = "${copy.remainingLabel}: ${ApprovalSheetSpec.remainingSeconds(item.expiryRemainingMs)}s",
+            color = colors.fg2.toComposeColor(),
+            style = SpatialTypography.badge,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -887,7 +944,8 @@ private fun ApprovalSheetButton(
             text = text,
             color = if (enabled) colors.fg.toComposeColor() else colors.muted.toComposeColor(),
             style = SpatialTypography.buttonCompact,
-            maxLines = 1,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

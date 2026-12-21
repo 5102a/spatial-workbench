@@ -166,10 +166,10 @@ fun ReviewWorkspacePanel(
                     ui.notice?.let { notice ->
                         Text(
                             text = notice.message,
-                            color = if (notice.isError) {
-                                colors.danger.toComposeColor()
-                            } else {
-                                colors.success.toComposeColor()
+                            color = when {
+                                notice.isError -> colors.danger.toComposeColor()
+                                notice.isWarning -> colors.warn.toComposeColor()
+                                else -> colors.success.toComposeColor()
                             },
                             style = SpatialTypography.meta,
                         )

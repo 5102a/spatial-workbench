@@ -264,6 +264,75 @@ class RepositoryTest(unittest.TestCase):
         for tag in ("python_skip", "junit_skip", "js_skip"):
             self.assertIn(tag, errors)
 
+    def test_assume_skip_detection(self):
+        path = Path("apps/agent/src/test/kotlin/StateTest.kt")
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "class StateTest {\n"
+            "  fun kept() {\n"
+            "    assumeTrue(condition)\n"
+            "    assumeTrue(x == y)\n"
+            "    assumeFalse(flag)\n"
+            "    // assumeTrue(false)\n"
+            "    /* assumeFalse(true) */\n"
+            "    val note = \"assumeTrue(false)\"\n"
+            "    val raw = \"\"\"\nassumeFalse(true)\n\"\"\"\n"
+            "    assertTrue(true)\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        clean = self.commit("test: add normal assumptions")
+        self.assertEqual(check("test/assume", self.base, clean), [])
+
+        path.write_text(
+            "class StateTest {\n"
+            "  fun kept() {\n"
+            "    assumeTrue(condition)\n"
+            "    assumeFalse(flag)\n"
+            "    assertTrue(true)\n"
+            "  }\n"
+            "  fun skipped() {\n"
+            "    org.junit.Assume.assumeTrue(false)\n"
+            "    assumeFalse(true)\n"
+            "    assumeTrue( false )\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        bad = self.commit("test: add skipped cases")
+        errors = check("test/assume", clean, bad)
+        text = "\n".join(errors)
+        self.assertEqual(len(errors), 3, text)
+        for line in (8, 9, 10):
+            self.assertIn(f"StateTest.kt':{line}:", text)
+        self.assertIn("junit_assume_skip", text)
+        self.assertIn("assumeTrue(false)", text)
+        self.assertIn("assumeFalse(true)", text)
+        self.assertIn("assumeTrue( false )", text)
+
+    def test_assume_skips_coexist_with_existing_junit_skip(self):
+        path = Path("apps/agent/src/test/StateTest.kt")
+        path.parent.mkdir(parents=True)
+        path.write_text("class StateTest { fun ok() { assertTrue(true) } }\n", encoding="utf-8")
+        baseline = self.commit("test: add baseline test")
+        path.write_text(
+            "class StateTest {\n"
+            "  @" + "Ignore\n"
+            "  fun ignored() { assertTrue(true) }\n"
+            "  fun assumed() {\n"
+            "    assumeTrue(false)\n"
+            "    assertTrue(true)\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        bad = self.commit("test: combine skip forms")
+        errors = "\n".join(check("test/assume", baseline, bad))
+        self.assertIn("junit_skip", errors)
+        self.assertIn("junit_assume_skip", errors)
+        self.assertIn("StateTest.kt':5:", errors)
+
     def test_real_suppression_comments_and_skip_aliases(self):
         Path("demo.py").write_text(
             "from unittest import skipIf as disabled\n"

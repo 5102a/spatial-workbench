@@ -2415,7 +2415,7 @@ private fun VisualCommandDashboardDeck(
                             },
                         )
                     }
-                    ReviewWorkspacePanel()
+                    ReviewWorkspacePanel(strings = strings)
                 }
             }
 

@@ -1,7 +1,9 @@
 package com.spatialworkbench.agentworkbench.content
 
+import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
 import com.spatialworkbench.agentworkbench.review.ReviewFixtures
 import com.spatialworkbench.agentworkbench.review.ReviewStateFileStore
+import com.spatialworkbench.agentworkbench.review.ReviewWorkspaceCopySpec
 import com.spatialworkbench.agentworkbench.spatialkit.locateAppFile
 import java.io.File
 import java.nio.file.Files
@@ -30,7 +32,7 @@ class ReviewWorkspaceUiWiringTest {
     fun homePageMountsReviewPanelAndUiUsesControllerAndTokens() {
         val homeRaw = locateAppFile(REVIEW_CONTENT_DIR + "HomePage.kt").readText().replace("\r\n", "\n")
         val homeCode = stripKotlinCommentsAndStrings(homeRaw)
-        assertTrue(homeCode.contains("ReviewWorkspacePanel()"))
+        assertTrue(homeCode.contains("ReviewWorkspacePanel(strings = strings)"))
 
         val uiRaw = locateAppFile(uiPath).readText().replace("\r\n", "\n")
         val uiCode = stripKotlinCommentsAndStrings(uiRaw)
@@ -46,6 +48,9 @@ class ReviewWorkspaceUiWiringTest {
         assertTrue(uiCode.contains("store: ReviewStateFileStore? = null"))
         assertTrue(uiCode.contains("createReviewWorkspaceController("))
         assertTrue(uiCode.contains("reopenFromStore()"))
+        assertTrue(uiCode.contains("strings: WorkbenchStrings"))
+        assertTrue(uiCode.contains("ReviewWorkspaceCopySpec.copyFor(language)"))
+        assertTrue(uiCode.contains("controller.setLanguage(language)"))
         val uiCodeWithStrings = stripKotlinCommentsKeepStrings(uiRaw)
         assertTrue(uiCodeWithStrings.contains("remoteDispatchStatusLabel"))
         assertTrue(uiCodeWithStrings.contains("remoteReceiptStatusLabel"))
@@ -111,13 +116,29 @@ class ReviewWorkspaceUiWiringTest {
         assertEquals(emptyList<String>(), findHardcodedColorLiterals(controllerRaw))
         // Strip comments but keep string literals so section assertions only match rendered calls.
         val uiCodeWithStrings = stripKotlinCommentsKeepStrings(uiRaw)
-        listOf("REVIEW-01", "REVIEW-02", "REVIEW-03", "REVIEW-04").forEach { section ->
-            val renderedHeader = Regex("SpatialSectionHeader\\s*\\(\\s*title\\s*=\\s*\"$section")
-            assertTrue(
-                "review UI must render $section in a section header call, not only comments",
-                renderedHeader.containsMatchIn(uiCodeWithStrings),
-            )
+        val renderedHeaders = Regex(
+            "SpatialSectionHeader\\s*\\(\\s*title\\s*=\\s*copy\\.section(Catalog|Issue|ChangeRequest|Decision)Title",
+        ).findAll(uiCodeWithStrings).map { it.groupValues[1] }.toList()
+        assertEquals(
+            "review UI must render REVIEW-01..04 headers from the bilingual copy table",
+            listOf("Catalog", "Issue", "ChangeRequest", "Decision"),
+            renderedHeaders,
+        )
+        val zh = ReviewWorkspaceCopySpec.copyFor(ResolvedLanguage.ZH_CN)
+        val en = ReviewWorkspaceCopySpec.copyFor(ResolvedLanguage.EN_US)
+        listOf(
+            "REVIEW-01" to (zh.sectionCatalogTitle to en.sectionCatalogTitle),
+            "REVIEW-02" to (zh.sectionIssueTitle to en.sectionIssueTitle),
+            "REVIEW-03" to (zh.sectionChangeRequestTitle to en.sectionChangeRequestTitle),
+            "REVIEW-04" to (zh.sectionDecisionTitle to en.sectionDecisionTitle),
+        ).forEach { (section, titles) ->
+            assertTrue("zh header must keep $section", titles.first.startsWith(section))
+            assertTrue("en header must keep $section", titles.second.startsWith(section))
         }
+        assertFalse(
+            "ReviewWorkspaceUi.kt must not keep hardcoded Chinese copy outside the bilingual table",
+            Regex("[\\u4e00-\\u9fff]").containsMatchIn(uiRaw),
+        )
     }
 
     @Test
@@ -156,6 +177,13 @@ class ReviewWorkspaceUiWiringTest {
             assertNotNull("missing state must surface an honest notice", freshNotice)
             assertFalse(freshNotice!!.isError)
             assertTrue(freshNotice.message.contains("空目录"))
+            val freshEn = createReviewWorkspaceController(store = store, language = ResolvedLanguage.EN_US)
+            assertTrue(freshEn.uiState.works.isEmpty())
+            assertEquals(
+                "No local review state file found; showing an empty catalog (no fabricated data)",
+                freshEn.uiState.notice?.message,
+            )
+            assertEquals("Publish work", freshEn.uiState.unavailableActions.first().label)
             assertFalse(stateFile.exists())
 
             // Explicit workspace injection keeps the local synthetic seed when no state exists.

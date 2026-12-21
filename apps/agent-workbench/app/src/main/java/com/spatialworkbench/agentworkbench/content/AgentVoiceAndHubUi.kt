@@ -17,6 +17,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -52,6 +53,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Text
@@ -108,6 +110,7 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassCard
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialIcon
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialIconSize
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialLoadingPill
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialResponsiveWidthV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSectionHeader
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSegmentedControl
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSpinner
@@ -115,6 +118,7 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialStatusDot
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialStatusTag
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialToggleRow
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialTypography
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialWidthClassV2
 import com.spatialworkbench.agentworkbench.spatialkit.spatialInteractiveHover
 import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
 import java.util.Locale
@@ -1122,6 +1126,7 @@ internal fun AgentHubStateTag(
             color = colors.fg.toComposeColor(),
             style = SpatialTypography.badge,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -1433,7 +1438,7 @@ fun SpatialVoiceHeaderPill(
 
     Row(
         modifier = Modifier
-            .widthIn(min = 128.dp)
+            .widthIn(min = 96.dp, max = 240.dp)
             .spatialInteractiveHover(
                 shape = shape,
                 enabled = true,
@@ -1488,6 +1493,7 @@ fun SpatialVoiceHeaderPill(
             color = colors.fg.toComposeColor(),
             style = SpatialTypography.buttonCompact,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -1602,7 +1608,9 @@ fun PiAgentConversationFeed(
                             text = headerMeta,
                             color = colors.fg2.toComposeColor(),
                             style = SpatialTypography.badge,
+                            modifier = Modifier.weight(1f, fill = false),
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -1646,9 +1654,137 @@ fun PiAgentConversationFeed(
                     color = colors.fg.toComposeColor(),
                     style = SpatialTypography.body,
                     maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun LlmBaseUrlField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    colors: SpatialColorTokensV2,
+    modifier: Modifier = Modifier,
+) {
+    TextField(
+        value = value,
+        onValueChange = onValueChange,
+        placeholder = { Text("Base URL (https://api.openai.com/v1)", color = colors.fg2.toComposeColor()) },
+        singleLine = true,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun LlmModelField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    colors: SpatialColorTokensV2,
+    modifier: Modifier = Modifier,
+) {
+    TextField(
+        value = value,
+        onValueChange = onValueChange,
+        placeholder = { Text("Model (gpt-4o-mini / deepseek-chat)", color = colors.fg2.toComposeColor()) },
+        singleLine = true,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun LlmApiKeyField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    colors: SpatialColorTokensV2,
+    modifier: Modifier = Modifier,
+) {
+    TextField(
+        value = value,
+        onValueChange = onValueChange,
+        placeholder = { Text("API Key (sk-...)", color = colors.fg2.toComposeColor()) },
+        visualTransformation = PasswordVisualTransformation(),
+        singleLine = true,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun LlmSaveApiButton(
+    isZh: Boolean,
+    onClick: () -> Unit,
+) {
+    SpatialGlassButton(
+        text = if (isZh) "保存配置" else "Save API",
+        variant = GlassButtonVariant.PRIMARY,
+        compact = true,
+        onClick = onClick,
+    )
+}
+
+@Composable
+private fun LlmTestConnectionButton(
+    isZh: Boolean,
+    onClick: () -> Unit,
+) {
+    SpatialGhostIconButton(
+        text = if (isZh) "测试连接" else "Test",
+        compact = true,
+        onClick = onClick,
+    )
+}
+
+@Composable
+private fun A2aHostStatusLine(
+    statusText: String,
+    running: Boolean,
+    colors: SpatialColorTokensV2,
+    modifier: Modifier = Modifier,
+    maxLines: Int = 1,
+) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SpatialStatusDot(
+            color = if (running) colors.success.toComposeColor() else colors.warn.toComposeColor(),
+            sizeDp = SpatialDesignTokensV2.spacing.siblingControlsDp.dp,
+        )
+        Text(
+            text = statusText,
+            color = colors.fg.toComposeColor(),
+            style = SpatialTypography.cardTitle,
+            modifier = Modifier.weight(1f),
+            maxLines = maxLines,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun A2aHostActionButtons(
+    discovering: Boolean,
+    isZh: Boolean,
+    onDiscover: () -> Unit,
+    onRestart: () -> Unit,
+) {
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        SpatialGhostIconButton(
+            text = if (discovering) {
+                if (isZh) "发现中…" else "Scanning…"
+            } else {
+                if (isZh) "发现远端 Agent" else "Discover Peers"
+            },
+            compact = true,
+            onClick = onDiscover,
+        )
+        SpatialGhostIconButton(
+            text = if (isZh) "重启节点" else "Restart Node",
+            compact = true,
+            onClick = onRestart,
+        )
     }
 }
 
@@ -1761,103 +1897,152 @@ fun AgentAndA2aSettingsSection(
                 }
             },
         )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            TextField(
-                value = baseUrlDraft,
-                onValueChange = { baseUrlDraft = it },
-                placeholder = { Text("Base URL (https://api.openai.com/v1)", color = colors.fg2.toComposeColor()) },
-                singleLine = true,
-                modifier = Modifier.weight(1.25f),
-            )
-            TextField(
-                value = modelDraft,
-                onValueChange = { modelDraft = it },
-                placeholder = { Text("Model (gpt-4o-mini / deepseek-chat)", color = colors.fg2.toComposeColor()) },
-                singleLine = true,
-                modifier = Modifier.weight(0.95f),
-            )
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val compactLlmFields = SpatialResponsiveWidthV2.fromWidthDp(maxWidth.value) == SpatialWidthClassV2.COMPACT
+            if (compactLlmFields) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    LlmBaseUrlField(
+                        value = baseUrlDraft,
+                        onValueChange = { baseUrlDraft = it },
+                        colors = colors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    LlmModelField(
+                        value = modelDraft,
+                        onValueChange = { modelDraft = it },
+                        colors = colors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    LlmBaseUrlField(
+                        value = baseUrlDraft,
+                        onValueChange = { baseUrlDraft = it },
+                        colors = colors,
+                        modifier = Modifier.weight(1.25f),
+                    )
+                    LlmModelField(
+                        value = modelDraft,
+                        onValueChange = { modelDraft = it },
+                        colors = colors,
+                        modifier = Modifier.weight(0.95f),
+                    )
+                }
+            }
         }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TextField(
-                value = apiKeyDraft,
-                onValueChange = { apiKeyDraft = it },
-                placeholder = { Text("API Key (sk-...)", color = colors.fg2.toComposeColor()) },
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = true,
-                modifier = Modifier.weight(1f),
-            )
-            SpatialGlassButton(
-                text = if (isZh) "保存配置" else "Save API",
-                variant = GlassButtonVariant.PRIMARY,
-                compact = true,
-                onClick = {
-                    SpatialAgentCoordinator.updateSettings { cur ->
-                        cur.copy(
-                            llmConfig = cur.llmConfig.copy(
-                                baseUrl = baseUrlDraft.trim(),
-                                apiKey = apiKeyDraft.trim(),
-                                model = modelDraft.trim(),
-                            ),
-                            voiceApiBaseUrl = voiceBaseDraft.trim(),
-                            voiceApiKey = voiceApiKeyDraft.trim(),
-                            sttModel = sttModelDraft.trim().ifBlank { "qwen3-asr-1.7b" },
-                            wakeWords = wakeWordsDraft.trim().ifBlank { WakeWordMatcher.DEFAULT_WAKE_WORDS },
-                            mcpServersSpec = mcpServersDraft.trim(),
-                        )
+        val saveLlmConfig: () -> Unit = {
+            SpatialAgentCoordinator.updateSettings { cur ->
+                cur.copy(
+                    llmConfig = cur.llmConfig.copy(
+                        baseUrl = baseUrlDraft.trim(),
+                        apiKey = apiKeyDraft.trim(),
+                        model = modelDraft.trim(),
+                    ),
+                    voiceApiBaseUrl = voiceBaseDraft.trim(),
+                    voiceApiKey = voiceApiKeyDraft.trim(),
+                    sttModel = sttModelDraft.trim().ifBlank { "qwen3-asr-1.7b" },
+                    wakeWords = wakeWordsDraft.trim().ifBlank { WakeWordMatcher.DEFAULT_WAKE_WORDS },
+                    mcpServersSpec = mcpServersDraft.trim(),
+                )
+            }
+        }
+        val runLlmConnectionTest: () -> Unit = {
+            saveLlmConfig()
+            SpatialAgentCoordinator.testLlmConnection()
+        }
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val compactLlmFields = SpatialResponsiveWidthV2.fromWidthDp(maxWidth.value) == SpatialWidthClassV2.COMPACT
+            if (compactLlmFields) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    LlmApiKeyField(
+                        value = apiKeyDraft,
+                        onValueChange = { apiKeyDraft = it },
+                        colors = colors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        LlmSaveApiButton(isZh = isZh, onClick = saveLlmConfig)
+                        LlmTestConnectionButton(isZh = isZh, onClick = runLlmConnectionTest)
                     }
-                },
-            )
-            SpatialGhostIconButton(
-                text = if (isZh) "测试连接" else "Test",
-                compact = true,
-                onClick = {
-                    SpatialAgentCoordinator.updateSettings { cur ->
-                        cur.copy(
-                            llmConfig = cur.llmConfig.copy(
-                                baseUrl = baseUrlDraft.trim(),
-                                apiKey = apiKeyDraft.trim(),
-                                model = modelDraft.trim(),
-                            ),
-                            voiceApiBaseUrl = voiceBaseDraft.trim(),
-                            voiceApiKey = voiceApiKeyDraft.trim(),
-                            sttModel = sttModelDraft.trim().ifBlank { "qwen3-asr-1.7b" },
-                            wakeWords = wakeWordsDraft.trim().ifBlank { WakeWordMatcher.DEFAULT_WAKE_WORDS },
-                            mcpServersSpec = mcpServersDraft.trim(),
-                        )
-                    }
-                    SpatialAgentCoordinator.testLlmConnection()
-                },
-            )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    LlmApiKeyField(
+                        value = apiKeyDraft,
+                        onValueChange = { apiKeyDraft = it },
+                        colors = colors,
+                        modifier = Modifier.weight(1f),
+                    )
+                    LlmSaveApiButton(isZh = isZh, onClick = saveLlmConfig)
+                    LlmTestConnectionButton(isZh = isZh, onClick = runLlmConnectionTest)
+                }
+            }
         }
         val efforts = LlmReasoningEffort.entries
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = if (isZh) "思考强度" else "Reasoning Effort",
-                color = colors.fg2.toComposeColor(),
-                style = SpatialTypography.meta,
-            )
-            SpatialSegmentedControl(
-                options = if (isZh) listOf("关闭", "低", "中", "高") else listOf("Off", "Low", "Medium", "High"),
-                selectedIndex = efforts.indexOf(settings.llmConfig.reasoningEffort).coerceAtLeast(0),
-                compact = true,
-                onSelect = { idx ->
-                    val chosen = efforts[idx]
-                    SpatialAgentCoordinator.updateSettings { cur ->
-                        cur.copy(llmConfig = cur.llmConfig.copy(reasoningEffort = chosen))
-                    }
-                },
-            )
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val compactReasoningRow = SpatialResponsiveWidthV2.fromWidthDp(maxWidth.value) == SpatialWidthClassV2.COMPACT
+            val effortOptions = if (isZh) listOf("关闭", "低", "中", "高") else listOf("Off", "Low", "Medium", "High")
+            val effortSelectedIndex = efforts.indexOf(settings.llmConfig.reasoningEffort).coerceAtLeast(0)
+            val onSelectEffort: (Int) -> Unit = { idx ->
+                val chosen = efforts[idx]
+                SpatialAgentCoordinator.updateSettings { cur ->
+                    cur.copy(llmConfig = cur.llmConfig.copy(reasoningEffort = chosen))
+                }
+            }
+            if (compactReasoningRow) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = if (isZh) "思考强度" else "Reasoning Effort",
+                        color = colors.fg2.toComposeColor(),
+                        style = SpatialTypography.meta,
+                    )
+                    SpatialSegmentedControl(
+                        options = effortOptions,
+                        selectedIndex = effortSelectedIndex,
+                        compact = true,
+                        onSelect = onSelectEffort,
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (isZh) "思考强度" else "Reasoning Effort",
+                        color = colors.fg2.toComposeColor(),
+                        style = SpatialTypography.meta,
+                    )
+                    SpatialSegmentedControl(
+                        options = effortOptions,
+                        selectedIndex = effortSelectedIndex,
+                        compact = true,
+                        onSelect = onSelectEffort,
+                    )
+                }
+            }
         }
         if (agentState.llmTunnelStatus.isNotBlank()) {
             Text(
@@ -2028,40 +2213,47 @@ fun AgentAndA2aSettingsSection(
         SpatialGlassCard(
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    SpatialStatusDot(
-                        color = if (agentState.a2aHostRunning) colors.success.toComposeColor() else colors.warn.toComposeColor(),
-                        sizeDp = SpatialDesignTokensV2.spacing.siblingControlsDp.dp,
-                    )
-                    Text(
-                        text = agentState.a2aHostStatus,
-                        color = colors.fg.toComposeColor(),
-                        style = SpatialTypography.cardTitle,
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    SpatialGhostIconButton(
-                        text = if (agentState.discoveringRemote) {
-                            if (isZh) "发现中…" else "Scanning…"
-                        } else {
-                            if (isZh) "发现远端 Agent" else "Discover Peers"
-                        },
-                        compact = true,
-                        onClick = { SpatialAgentCoordinator.triggerRemoteDiscovery() },
-                    )
-                    SpatialGhostIconButton(
-                        text = if (isZh) "重启节点" else "Restart Node",
-                        compact = true,
-                        onClick = { SpatialAgentCoordinator.restartA2aHost() },
-                    )
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val compactA2aHeader = SpatialResponsiveWidthV2.fromWidthDp(maxWidth.value) == SpatialWidthClassV2.COMPACT
+                if (compactA2aHeader) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        A2aHostStatusLine(
+                            statusText = agentState.a2aHostStatus,
+                            running = agentState.a2aHostRunning,
+                            colors = colors,
+                            modifier = Modifier.fillMaxWidth(),
+                            maxLines = 2,
+                        )
+                        A2aHostActionButtons(
+                            discovering = agentState.discoveringRemote,
+                            isZh = isZh,
+                            onDiscover = { SpatialAgentCoordinator.triggerRemoteDiscovery() },
+                            onRestart = { SpatialAgentCoordinator.restartA2aHost() },
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        A2aHostStatusLine(
+                            statusText = agentState.a2aHostStatus,
+                            running = agentState.a2aHostRunning,
+                            colors = colors,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                        )
+                        A2aHostActionButtons(
+                            discovering = agentState.discoveringRemote,
+                            isZh = isZh,
+                            onDiscover = { SpatialAgentCoordinator.triggerRemoteDiscovery() },
+                            onRestart = { SpatialAgentCoordinator.restartA2aHost() },
+                        )
+                    }
                 }
             }
             if (agentState.a2aEndpointId.isNotBlank()) {
@@ -2253,12 +2445,14 @@ fun AgentAndA2aSettingsSection(
                                     color = colors.fg.toComposeColor(),
                                     style = SpatialTypography.buttonCompact,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
                                     text = "${ra.adapter} · ${ra.skills.joinToString(", ")}",
                                     color = colors.fg2.toComposeColor(),
                                     style = SpatialTypography.badge,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                                 if (agentDescription != null) {
                                     Text(
@@ -2266,6 +2460,7 @@ fun AgentAndA2aSettingsSection(
                                         color = colors.fg2.toComposeColor(),
                                         style = SpatialTypography.meta,
                                         maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }

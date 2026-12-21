@@ -4,11 +4,8 @@ import android.app.Activity
 import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
-import android.media.MediaPlayer
-import android.net.Uri
 import android.view.Surface
 import android.view.TextureView
-import com.spatialworkbench.agentworkbench.R
 import androidx.compose.foundation.background
 import androidx.core.app.ActivityCompat
 import androidx.compose.foundation.border
@@ -72,9 +69,19 @@ import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.material.backgroundMaterial
 import com.pico.spatial.ui.graphics.SpatialHoverStyle
 import com.pico.spatial.ui.platform.Material
+import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
 import com.spatialworkbench.agentworkbench.i18n.WorkbenchStrings
 import com.spatialworkbench.agentworkbench.input.PointerButton
+import com.spatialworkbench.agentworkbench.media.CinemaModeSession
+import com.spatialworkbench.agentworkbench.media.CinemaModeUi
+import com.spatialworkbench.agentworkbench.media.CinemaPlaybackEngine
+import com.spatialworkbench.agentworkbench.media.CinemaPresentationMode
+import com.spatialworkbench.agentworkbench.media.CinemaReminderOverlay
+import com.spatialworkbench.agentworkbench.media.CinemaReminderPolicy
+import com.spatialworkbench.agentworkbench.media.CinemaVideoSurface
+import com.spatialworkbench.agentworkbench.media.LocalMediaSelectionControls
+import com.spatialworkbench.agentworkbench.media.rememberLocalMediaPicker
 import com.spatialworkbench.agentworkbench.platform.AetherStreamBridge
 import com.spatialworkbench.agentworkbench.platform.SpatialHandLaserController
 import com.spatialworkbench.agentworkbench.platform.WorkspacePrefsStore
@@ -1076,66 +1083,29 @@ fun EmbeddedCinemaTheaterDeck(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val navigator = LocalSpatialNavigator.current
+    val coroutineScope = rememberCoroutineScope()
     val tokens = LocalSpatialThemeTokens.current
+    val v2Colors = LocalSpatialV2Tokens.current.colors
     val cinema = state.cinemaState
     val isZh = strings.language == ResolvedLanguage.ZH_CN
-    var playerRef by remember { mutableStateOf<MediaPlayer?>(null) }
-    var isPrepared by remember { mutableStateOf(false) }
-    var cinemaSurfaceRef by remember { mutableStateOf<Surface?>(null) }
-
-    LaunchedEffect(cinema.isPlaying, playerRef, isPrepared) {
-        val mp = playerRef ?: return@LaunchedEffect
-        if (!isPrepared) return@LaunchedEffect
-        runCatching {
-            if (cinema.isPlaying && !mp.isPlaying) mp.start()
-            else if (!cinema.isPlaying && mp.isPlaying) mp.pause()
-        }
+    val engine = remember(context) { CinemaPlaybackEngine.ensureInitialized(context) }
+    val mediaState by engine.mediaState.collectAsState()
+    val reminders by engine.reminders.collectAsState()
+    val cinemaMode by CinemaModeSession.state.collectAsState()
+    val pickLocalMedia = rememberLocalMediaPicker(engine, ownerId = "cinema_embedded")
+    val summary = remember(state) { AppRuntimeSummary.from(state) }
+    val attentionNeeded = summary.health == AppHealthState.ATTENTION_NEEDED ||
+        summary.health == AppHealthState.INTERRUPTED
+    val effectiveVolume = if (reminders.isNotEmpty() && cinema.audioDuckingEnabled) {
+        (cinema.volume.coerceIn(0f, 1f) * CinemaReminderPolicy.DEFAULT_DUCK_FACTOR).coerceIn(0f, 1f)
+    } else {
+        cinema.effectiveVolume(attentionNeeded)
     }
+    val playbackError = mediaState.errorMessage
 
-    DisposableEffect(cinemaSurfaceRef, cinema.sourceUrl) {
-        val surf = cinemaSurfaceRef
-        var created: MediaPlayer? = null
-        isPrepared = false
-        if (surf != null && surf.isValid) {
-            created = MediaPlayer().apply {
-                setSurface(surf)
-                isLooping = true
-                setVolume(0.35f, 0.35f)
-                setOnPreparedListener { mp ->
-                    isPrepared = true
-                    if (SpatialWorkspaceStore.state.value.cinemaState.isPlaying) {
-                        mp.start()
-                    }
-                }
-                runCatching {
-                    if (cinema.sourceUrl.isBlank()) {
-                        val rawUri = Uri.parse("android.resource://${context.packageName}/${R.raw.demo_cinema}")
-                        setDataSource(context, rawUri)
-                    } else {
-                        setDataSource(cinema.sourceUrl)
-                    }
-                    prepareAsync()
-                }
-            }
-            playerRef = created
-        }
-        onDispose {
-            runCatching {
-                created?.stop()
-                created?.release()
-            }
-            if (playerRef === created) {
-                playerRef = null
-            }
-            isPrepared = false
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            cinemaSurfaceRef?.release()
-            cinemaSurfaceRef = null
-        }
+    LaunchedEffect(attentionNeeded) {
+        engine.setAttentionNeeded(attentionNeeded)
     }
 
     Column(
@@ -1154,7 +1124,7 @@ fun EmbeddedCinemaTheaterDeck(
                     style = SpatialTypography.sectionTitle,
                 )
                 Text(
-                    text = "${cinema.aspectRatio.label} · ${if (cinema.theaterDimming) strings.theaterDimOn else strings.theaterDimOff}",
+                    text = "${cinema.aspectRatio.label} · ${if (cinema.theaterDimming) strings.theaterDimOn else strings.theaterDimOff} · Vol ${(effectiveVolume * 100f).roundToInt()}%",
                     color = tokens.secondaryText.toComposeColor(),
                     style = SpatialTypography.meta,
                 )
@@ -1167,11 +1137,7 @@ fun EmbeddedCinemaTheaterDeck(
                     text = if (cinema.isPlaying) strings.pauseButton else strings.playButton,
                     variant = GlassButtonVariant.PRIMARY,
                     compact = true,
-                    onClick = {
-                        SpatialWorkspaceStore.dispatch(
-                            WorkspaceAction.UpdateCinemaState { it.copy(isPlaying = !it.isPlaying) },
-                        )
-                    },
+                    onClick = { engine.togglePlayPause() },
                 )
                 SpatialSegmentedControl(
                     options = listOf("16:9", "21:9"),
@@ -1179,19 +1145,40 @@ fun EmbeddedCinemaTheaterDeck(
                     compact = true,
                     onSelect = { idx ->
                         val next = if (idx == 0) CinemaAspectRatio.WIDESCREEN_16_9 else CinemaAspectRatio.CINEMASCOPE_21_9
-                        SpatialWorkspaceStore.dispatch(
-                            WorkspaceAction.UpdateCinemaState { it.copy(aspectRatio = next) },
-                        )
+                        engine.setAspectRatio(next)
                     },
                 )
                 SpatialGhostIconButton(
                     text = if (isZh) "调光" else "Dim",
                     active = cinema.theaterDimming,
                     compact = true,
+                    onClick = { engine.setTheaterDimming(!cinema.theaterDimming) },
+                )
+                SpatialGhostIconButton(
+                    text = "Vol-",
+                    compact = true,
+                    onClick = { engine.setVolume(cinema.volume - 0.2f) },
+                )
+                SpatialGhostIconButton(
+                    text = "Vol+",
+                    compact = true,
+                    onClick = { engine.setVolume(cinema.volume + 0.2f) },
+                )
+                val inCinema = cinemaMode.mode == CinemaPresentationMode.CINEMA
+                SpatialGhostIconButton(
+                    text = if (inCinema) {
+                        if (isZh) "返回工作" else "Work"
+                    } else {
+                        if (isZh) "影院" else "Cinema"
+                    },
+                    active = inCinema,
+                    compact = true,
                     onClick = {
-                        SpatialWorkspaceStore.dispatch(
-                            WorkspaceAction.UpdateCinemaState { it.copy(theaterDimming = !it.theaterDimming) },
-                        )
+                        if (inCinema) {
+                            CinemaModeUi.exit(navigator, coroutineScope)
+                        } else {
+                            CinemaModeUi.enter(navigator, coroutineScope)
+                        }
                     },
                 )
                 SpatialGhostIconButton(
@@ -1204,6 +1191,23 @@ fun EmbeddedCinemaTheaterDeck(
             }
         }
 
+        LocalMediaSelectionControls(
+            mediaState = mediaState,
+            isZh = isZh,
+            onPick = pickLocalMedia,
+            onRetry = {
+                engine.retrySelection()
+                pickLocalMedia()
+            },
+            onDismissError = { engine.dismissSelectionError() },
+        )
+
+        CinemaReminderOverlay(
+            reminders = reminders,
+            isZh = isZh,
+            onDismiss = { id -> engine.dismissReminder(id) },
+        )
+
         val shape = RoundedCornerShape(tokens.cardCornerRadiusDp.dp)
         Box(
             modifier = Modifier
@@ -1214,28 +1218,19 @@ fun EmbeddedCinemaTheaterDeck(
                 .border(tokens.cardBorderWidthDp.dp, tokens.borderColor.toComposeColor(), shape),
             contentAlignment = Alignment.Center,
         ) {
-            AndroidView(
+            CinemaVideoSurface(
+                ownerId = "cinema_embedded",
                 modifier = Modifier
                     .fillMaxHeight()
                     .aspectRatio(cinema.aspectRatio.ratio, matchHeightConstraintsFirst = true),
-                factory = { ctx ->
-                    TextureView(ctx).apply {
-                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                cinemaSurfaceRef?.release()
-                                cinemaSurfaceRef = Surface(st)
-                            }
-                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
-                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                cinemaSurfaceRef?.release()
-                                cinemaSurfaceRef = null
-                                return true
-                            }
-                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
-                        }
-                    }
-                },
             )
+            if (playbackError != null) {
+                Text(
+                    text = playbackError,
+                    color = v2Colors.danger.toComposeColor(),
+                    style = SpatialTypography.meta,
+                )
+            }
         }
     }
 }

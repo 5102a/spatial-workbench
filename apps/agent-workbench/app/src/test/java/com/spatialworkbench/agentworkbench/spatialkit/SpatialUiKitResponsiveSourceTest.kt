@@ -11,8 +11,9 @@ import org.junit.Test
  * Compose rendering and runtime behavior (font scaling, rendered ellipsis, focus traversal inside a
  * horizontally scrolling row) are not verified here; this test pins the source-level contracts so a
  * later edit cannot silently drop ellipsis overflow, flexible action-button height, horizontal
- * scrolling, or the focus-ownership rule that forbids stacking `.focusable()` on top of
- * `selectable`/`clickable`.
+ * scrolling, the focus-ownership rule that forbids stacking `.focusable()` on top of
+ * `selectable`/`clickable`, or the call-site rule that forbids nesting a scrollable control inside
+ * another horizontal scroller.
  */
 class SpatialUiKitResponsiveSourceTest {
 
@@ -22,15 +23,7 @@ class SpatialUiKitResponsiveSourceTest {
 
     @Test
     fun everySingleLineTextInSpatialUiKitDeclaresEllipsisOverflow() {
-        val sites = occurrences(uiKitSource, "maxLines = 1")
-        assertTrue("Expected at least 10 single-line text sites in SpatialUiKit.kt", sites.size >= 10)
-        sites.forEach { index ->
-            val window = uiKitSource.substring(index, minOf(uiKitSource.length, index + 160))
-            assertTrue(
-                "maxLines = 1 at offset $index must declare overflow = TextOverflow.Ellipsis",
-                window.contains("overflow = TextOverflow.Ellipsis"),
-            )
-        }
+        assertSingleLineTextsEllipsize(uiKitSource, "SpatialUiKit.kt", minimumSites = 10)
         assertTrue(
             "SpatialUiKit.kt must import TextOverflow",
             uiKitSource.contains("import androidx.compose.ui.text.style.TextOverflow"),
@@ -101,15 +94,7 @@ class SpatialUiKitResponsiveSourceTest {
 
     @Test
     fun errorBannerWrapsTitleScrollsActionsAndLetsButtonsGrow() {
-        val singleLineSites = occurrences(errorBannerSource, "maxLines = 1")
-        assertTrue("SpatialErrorBanner.kt must keep its single-line badge", singleLineSites.isNotEmpty())
-        singleLineSites.forEach { index ->
-            val window = errorBannerSource.substring(index, minOf(errorBannerSource.length, index + 120))
-            assertTrue(
-                "SpatialErrorBanner.kt maxLines = 1 at offset $index must declare ellipsis",
-                window.contains("overflow = TextOverflow.Ellipsis"),
-            )
-        }
+        assertSingleLineTextsEllipsize(errorBannerSource, "SpatialErrorBanner.kt", minimumSites = 2)
         val titleCall = textCallContaining(errorBannerSource, "text = model.title,")
         assertTrue(
             "error banner title must take the remaining row width",
@@ -117,7 +102,10 @@ class SpatialUiKitResponsiveSourceTest {
         )
         assertFalse("error banner title must be allowed to wrap", titleCall.contains("maxLines"))
         val actionLabelCall = textCallContaining(errorBannerSource, "text = action.label,")
-        assertTrue("error banner action label must allow two lines", actionLabelCall.contains("maxLines = 2"))
+        assertTrue(
+            "error banner action label must stay single line inside the horizontally scrolling actions row",
+            actionLabelCall.contains("maxLines = 1"),
+        )
         assertTrue(
             "error banner action label must ellipsize",
             actionLabelCall.contains("overflow = TextOverflow.Ellipsis"),
@@ -142,18 +130,7 @@ class SpatialUiKitResponsiveSourceTest {
 
     @Test
     fun hitlCardEllipsizesBadgesAndPreviewHeaderAndLetsActionButtonsGrow() {
-        val singleLineSites = occurrences(hitlCardSource, "maxLines = 1")
-        assertTrue(
-            "HitlApprovalCard.kt must keep its single-line badges and preview header",
-            singleLineSites.size >= 3,
-        )
-        singleLineSites.forEach { index ->
-            val window = hitlCardSource.substring(index, minOf(hitlCardSource.length, index + 120))
-            assertTrue(
-                "HitlApprovalCard.kt maxLines = 1 at offset $index must declare ellipsis",
-                window.contains("overflow = TextOverflow.Ellipsis"),
-            )
-        }
+        assertSingleLineTextsEllipsize(hitlCardSource, "HitlApprovalCard.kt", minimumSites = 3)
         val actionLabelCall = textCallContaining(hitlCardSource, "text = label,")
         assertTrue("HITL action label must allow two lines", actionLabelCall.contains("maxLines = 2"))
         assertTrue(
@@ -183,6 +160,61 @@ class SpatialUiKitResponsiveSourceTest {
         )
     }
 
+    @Test
+    fun scrollableControlsNeverNestInsideAnotherHorizontalScroller() {
+        val synthetic = "Row(Modifier.horizontalScroll(rememberScrollState())) {\n    SpatialSegmentedControl()\n}"
+        val syntheticRegions = scrollableRegions(synthetic)
+        assertTrue("scrollableRegions must detect horizontalScroll containers", syntheticRegions.isNotEmpty())
+        val syntheticCall = componentCallSites(synthetic, "SpatialSegmentedControl").single()
+        assertTrue(
+            "componentCallSites must locate the call inside the scrollable container",
+            insideRegions(syntheticRegions, syntheticCall),
+        )
+
+        val root = mainSourceRoot()
+        val nestedControls = listOf("SpatialSegmentedControl", "SpatialTabs")
+        val violations = mutableListOf<String>()
+        root.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .sortedBy { it.path }
+            .forEach { file ->
+                val source = file.readText().replace("\r\n", "\n")
+                val regions = scrollableRegions(source)
+                if (regions.isNotEmpty()) {
+                    nestedControls.forEach { name ->
+                        componentCallSites(source, name).forEach { callStart ->
+                            if (insideRegions(regions, callStart)) {
+                                val args = callArguments(source, callStart, name)
+                                if (!Regex("""\bscrollable\s*=\s*false\b""").containsMatchIn(args)) {
+                                    violations += "${relativePath(root, file)}:${lineNumber(source, callStart)} " +
+                                        "$name must pass scrollable = false inside a horizontal scroller"
+                                }
+                            }
+                        }
+                    }
+                    componentCallSites(source, "SpatialErrorBanner").forEach { callStart ->
+                        if (insideRegions(regions, callStart)) {
+                            violations += "${relativePath(root, file)}:${lineNumber(source, callStart)} " +
+                                "SpatialErrorBanner has an internal horizontalScroll and must not sit inside another horizontal scroller"
+                        }
+                    }
+                }
+            }
+        assertTrue(violations.joinToString(separator = "\n"), violations.isEmpty())
+    }
+
+    private fun assertSingleLineTextsEllipsize(source: String, fileName: String, minimumSites: Int) {
+        val sites = codeOccurrences(source, "maxLines = 1")
+        assertTrue("Expected at least $minimumSites single-line text sites in $fileName", sites.size >= minimumSites)
+        sites.forEach { index ->
+            val call = textCallAt(source, index)
+            assertTrue(
+                "$fileName:${lineNumber(source, index)} maxLines = 1 must be inside a Text call with overflow = TextOverflow.Ellipsis",
+                call.contains("overflow = TextOverflow.Ellipsis"),
+            )
+        }
+    }
+
     private fun readSource(fileName: String): String {
         val relative = "src/main/java/com/spatialworkbench/agentworkbench/spatialkit/$fileName"
         val candidates = listOf(
@@ -198,44 +230,224 @@ class SpatialUiKitResponsiveSourceTest {
             ?: error("Component source not found: $fileName")
     }
 
-    private fun occurrences(source: String, needle: String): List<Int> {
-        val indices = mutableListOf<Int>()
-        var index = source.indexOf(needle)
-        while (index >= 0) {
-            indices += index
-            index = source.indexOf(needle, index + needle.length)
+    private fun mainSourceRoot(): File {
+        val candidates = listOf(
+            File("apps/agent-workbench/app/src/main/java"),
+            File("app/src/main/java"),
+            File("src/main/java"),
+            File("../src/main/java"),
+            File("../app/src/main/java"),
+        )
+        return candidates.firstOrNull { it.isDirectory }
+            ?: error("Main source root not found")
+    }
+
+    private fun relativePath(root: File, file: File): String =
+        file.relativeTo(root).path.replace(File.separatorChar, '/')
+
+    private fun insideRegions(regions: List<Pair<Int, Int>>, offset: Int): Boolean =
+        regions.any { offset >= it.first && offset <= it.second }
+
+    private fun lineNumber(source: String, offset: Int): Int =
+        source.substring(0, offset).count { it == '\n' } + 1
+
+    /** Finds [needle] only in code, skipping string/char literals and comments. */
+    private fun codeOccurrences(source: String, needle: String): List<Int> {
+        val result = mutableListOf<Int>()
+        var i = 0
+        while (i < source.length) {
+            val skipped = skipLiteralOrComment(source, i)
+            if (skipped != null && skipped > i) {
+                i = skipped
+                continue
+            }
+            if (source.startsWith(needle, i)) {
+                result += i
+                i += needle.length
+            } else {
+                i++
+            }
         }
-        return indices
+        return result
+    }
+
+    private fun skipLiteralOrComment(source: String, index: Int): Int? {
+        if (source.startsWith("//", index)) {
+            val newline = source.indexOf('\n', index + 2)
+            return if (newline < 0) source.length else newline + 1
+        }
+        if (source.startsWith("/*", index)) {
+            var depth = 1
+            var i = index + 2
+            while (i < source.length && depth > 0) {
+                when {
+                    source.startsWith("/*", i) -> {
+                        depth++
+                        i += 2
+                    }
+                    source.startsWith("*/", i) -> {
+                        depth--
+                        i += 2
+                    }
+                    else -> i++
+                }
+            }
+            return i
+        }
+        return when (source[index]) {
+            '"' -> skipStringLiteral(source, index)
+            '\'' -> skipCharLiteral(source, index)
+            else -> null
+        }
+    }
+
+    private fun skipStringLiteral(source: String, quoteIndex: Int): Int {
+        if (source.startsWith("\"\"\"", quoteIndex)) {
+            var i = quoteIndex + 3
+            while (i < source.length) {
+                if (source[i] == '$' && i + 1 < source.length && source[i + 1] == '{') {
+                    i = scanBalanced(source, i + 2, '{', '}')
+                } else if (source.startsWith("\"\"\"", i)) {
+                    return i + 3
+                } else {
+                    i++
+                }
+            }
+            return source.length
+        }
+        var i = quoteIndex + 1
+        while (i < source.length) {
+            val c = source[i]
+            when {
+                c == '\\' -> i += 2
+                c == '"' -> return i + 1
+                c == '$' && i + 1 < source.length && source[i + 1] == '{' -> {
+                    i = scanBalanced(source, i + 2, '{', '}')
+                }
+                else -> i++
+            }
+        }
+        return source.length
+    }
+
+    private fun skipCharLiteral(source: String, quoteIndex: Int): Int {
+        var i = quoteIndex + 1
+        while (i < source.length) {
+            when (source[i]) {
+                '\\' -> i += 2
+                '\'' -> return i + 1
+                '\n' -> return i + 1
+                else -> i++
+            }
+        }
+        return source.length
+    }
+
+    /** Scans from just after an opening delimiter to just after its matching closing delimiter. */
+    private fun scanBalanced(source: String, startAfterOpen: Int, open: Char, close: Char): Int {
+        var depth = 1
+        var i = startAfterOpen
+        while (i < source.length) {
+            val skipped = skipLiteralOrComment(source, i)
+            if (skipped != null && skipped > i) {
+                i = skipped
+                continue
+            }
+            val c = source[i]
+            if (c == open) {
+                depth++
+            } else if (c == close) {
+                depth--
+                if (depth == 0) return i + 1
+            }
+            i++
+        }
+        return source.length
+    }
+
+    private fun nextCodeChar(source: String, start: Int, target: Char): Int {
+        var i = start
+        while (i < source.length) {
+            val skipped = skipLiteralOrComment(source, i)
+            if (skipped != null && skipped > i) {
+                i = skipped
+                continue
+            }
+            if (source[i] == target) return i
+            i++
+        }
+        return -1
     }
 
     private fun functionBody(source: String, declaration: String): String {
         val start = source.indexOf(declaration)
         assertTrue("Missing declaration $declaration", start >= 0)
-        val boundaries = listOf(
-            source.indexOf("\n@Composable\nfun ", start + declaration.length),
-            source.indexOf("\nprivate ", start + declaration.length),
-            source.indexOf("\n/**", start + declaration.length),
-        ).filter { it > start }
-        val end = boundaries.minOrNull() ?: source.length
-        return source.substring(start, end)
+        val openBrace = nextCodeChar(source, start + declaration.length, '{')
+        assertTrue("Missing body for $declaration", openBrace > start)
+        val closeBrace = scanBalanced(source, openBrace + 1, '{', '}') - 1
+        assertTrue(
+            "Unbalanced body for $declaration",
+            closeBrace > openBrace && source[closeBrace] == '}',
+        )
+        return source.substring(start, closeBrace + 1)
     }
 
-    /** Returns the full `Text(...)` call that contains [marker], paren-matched. */
+    /** Returns the full `Text(...)` call enclosing [offset], paren-matched while skipping literals/comments. */
+    private fun textCallAt(source: String, offset: Int): String {
+        val callStart = source.lastIndexOf("Text(", offset)
+        assertTrue("Missing Text( call enclosing offset $offset", callStart >= 0)
+        val callEnd = scanBalanced(source, callStart + 5, '(', ')')
+        assertTrue(
+            "Unbalanced Text( call at offset $callStart",
+            callEnd > callStart + 5 && source[callEnd - 1] == ')',
+        )
+        return source.substring(callStart, callEnd)
+    }
+
+    /** Returns the full `Text(...)` call that contains [marker]. */
     private fun textCallContaining(source: String, marker: String): String {
         val markerIndex = source.indexOf(marker)
         assertTrue("Missing marker $marker", markerIndex >= 0)
-        val callStart = source.lastIndexOf("Text(", markerIndex)
-        assertTrue("Missing Text( before marker $marker", callStart >= 0)
-        var depth = 0
-        for (index in callStart until source.length) {
-            when (source[index]) {
-                '(' -> depth++
-                ')' -> {
-                    depth--
-                    if (depth == 0) return source.substring(callStart, index + 1)
+        return textCallAt(source, markerIndex)
+    }
+
+    private fun scrollableRegions(source: String): List<Pair<Int, Int>> {
+        val markers = listOf(
+            "horizontalScroll(",
+            "LazyRow(",
+            "LazyHorizontalGrid(",
+            "LazyVerticalGrid(",
+        )
+        val regions = mutableListOf<Pair<Int, Int>>()
+        markers.forEach { marker ->
+            codeOccurrences(source, marker).forEach { occurrence ->
+                val openBrace = nextCodeChar(source, occurrence + marker.length, '{')
+                if (openBrace >= 0) {
+                    val closeBrace = scanBalanced(source, openBrace + 1, '{', '}') - 1
+                    if (closeBrace > openBrace && source[closeBrace] == '}') {
+                        regions += (openBrace + 1) to closeBrace
+                    }
                 }
             }
         }
-        error("Unbalanced Text( call containing $marker")
+        return regions
+    }
+
+    private fun componentCallSites(source: String, name: String): List<Int> =
+        codeOccurrences(source, "$name(").filter { index ->
+            val previous = if (index > 0) source[index - 1] else '\n'
+            val isIdentifierBoundary = !previous.isLetterOrDigit() && previous != '_'
+            isIdentifierBoundary && !source.substring(0, index).trimEnd().endsWith("fun")
+        }
+
+    private fun callArguments(source: String, nameStart: Int, name: String): String {
+        val openParen = source.indexOf('(', nameStart + name.length)
+        assertTrue("Missing argument list for $name at offset $nameStart", openParen >= 0)
+        val closeParen = scanBalanced(source, openParen + 1, '(', ')') - 1
+        assertTrue(
+            "Unbalanced argument list for $name at offset $nameStart",
+            closeParen > openParen && source[closeParen] == ')',
+        )
+        return source.substring(openParen + 1, closeParen)
     }
 }

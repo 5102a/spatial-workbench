@@ -351,7 +351,7 @@ private fun ErrorBannerActionButton(
             text = action.label,
             color = textColor.rgba.toComposeColor(),
             style = buttonStyle,
-            maxLines = 2,
+            maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
     }

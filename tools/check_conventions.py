@@ -1,4 +1,11 @@
-"""Check a pull request using Git objects, without importing candidate code."""
+"""Check a pull request using Git objects, without importing candidate code.
+
+C-style comments and literals are masked before scanning. Kotlin block comments
+are masked with nesting; other C-style languages keep flat block comments.
+Kotlin string templates with embedded strings are a known masking boundary:
+quoted segments are masked independently, so code-shaped text inside an embedded
+string is still scanned (see test_check_conventions).
+"""
 
 import argparse
 import ast
@@ -36,11 +43,67 @@ PROTECTED_PREFIXES = (".github/workflows/", ".github/scripts/")
 PRODUCT_PREFIXES = ("apps/", "packages/", "assets/")
 CODE_SUFFIXES = {".py", ".kt", ".kts", ".java", ".js", ".mjs", ".cjs", ".ts", ".tsx"}
 JVM_SUFFIXES = {".kt", ".kts", ".java"}
+KOTLIN_SUFFIXES = {".kt", ".kts"}
 # Match entire literals and comments, including those spanning unchanged lines.
 C_STYLE_TOKENS = re.compile(
     r'(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)|"""[\s\S]*?"""'
     r'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|\x60(?:\\[\s\S]|[^\x60\\])*\x60'
 )
+
+
+def masked_token(token):
+    return re.sub(r"[^\n]", " ", token)
+
+
+def mask_c_style(text, nested_comments=False):
+    """Mask C-style tokens while preserving offsets and line breaks."""
+    comments = []
+    if not nested_comments:
+        def replace(match):
+            comment = match.group("comment")
+            if comment:
+                comments.append(comment)
+            return masked_token(match.group(0))
+
+        return C_STYLE_TOKENS.sub(replace, text), comments
+    parts = []
+    start = index = 0
+    length = len(text)
+    while index < length:
+        if text.startswith("/*", index):
+            depth = 1
+            cursor = index + 2
+            while cursor < length and depth:
+                if text.startswith("/*", cursor):
+                    depth += 1
+                    cursor += 2
+                elif text.startswith("*/", cursor):
+                    depth -= 1
+                    cursor += 2
+                else:
+                    cursor += 1
+            if depth == 0:
+                token = text[index:cursor]
+                parts.append(text[start:index])
+                parts.append(masked_token(token))
+                comments.append(token)
+                start = index = cursor
+                continue
+        match = C_STYLE_TOKENS.match(text, index)
+        if match:
+            token = match.group(0)
+            comment = match.group("comment")
+            if comment:
+                comments.append(comment)
+            parts.append(text[start:index])
+            parts.append(masked_token(token))
+            start = index = match.end()
+            continue
+        index += 1
+    parts.append(text[start:])
+    return "".join(parts), comments
+
+
 PYTHON_SUPPRESSIONS = (
     ("noqa", re.compile(r"#\s*noqa\b", re.IGNORECASE)),
     ("type_ignore", re.compile(r"#\s*type:\s*ignore\b", re.IGNORECASE)),
@@ -190,16 +253,11 @@ def source_checks(path, text):
 
     jvm = path.suffix.lower() in JVM_SUFFIXES
     comments = JVM_SUPPRESSIONS if jvm else JS_SUPPRESSIONS
-
-    def mask(match):
-        comment = match.group("comment")
-        if comment:
-            for label, pattern in comments:
-                if pattern.search(comment):
-                    markers[("lint/type suppression", label, comment.strip())] += 1
-        return " " + "\n" * match[0].count("\n")
-
-    code = C_STYLE_TOKENS.sub(mask, text)
+    code, comment_tokens = mask_c_style(text, path.suffix.lower() in KOTLIN_SUFFIXES)
+    for comment in comment_tokens:
+        for label, pattern in comments:
+            if pattern.search(comment):
+                markers[("lint/type suppression", label, comment.strip())] += 1
     if jvm:
         markers[("lint/type suppression", "kotlin_suppress", "")] = len(JVM_ANNOTATION.findall(code))
     label, pattern = ("junit_skip", JVM_SKIP) if jvm else ("js_skip", JS_SKIP)
@@ -209,10 +267,11 @@ def source_checks(path, text):
     return sum(1 for line in code.splitlines() if ASSERTION_PATTERN.search(line)), markers
 
 
-def jvm_assume_skips(text):
-    code = C_STYLE_TOKENS.sub(lambda match: " " + "\n" * match[0].count("\n"), text)
+def jvm_assume_skips(text, nested_comments=False):
+    code, _ = mask_c_style(text, nested_comments)
     for match in JVM_ASSUME_SKIP.finditer(code):
-        yield code.count("\n", 0, match.start()) + 1, match.group(0).strip()
+        line = code.count("\n", 0, match.start()) + 1
+        yield line, " ".join(text[match.start():match.end()].split())
 
 
 def file_errors(base, head):
@@ -245,7 +304,8 @@ def file_errors(base, head):
             after, new_markers = source_checks(path, new)
             for category, label, _ in new_markers - old_markers:
                 if label == "junit_assume_skip":
-                    for line, snippet in jvm_assume_skips(new):
+                    nested = path.suffix.lower() in KOTLIN_SUFFIXES
+                    for line, snippet in jvm_assume_skips(new, nested):
                         yield f"{name!r}:{line}: prohibited {category} ({label}): {snippet}"
                 else:
                     yield f"{name!r}: prohibited {category} ({label})"

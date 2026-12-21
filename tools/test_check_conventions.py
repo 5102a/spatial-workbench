@@ -333,6 +333,124 @@ class RepositoryTest(unittest.TestCase):
         self.assertIn("junit_assume_skip", errors)
         self.assertIn("StateTest.kt':5:", errors)
 
+    def test_assume_skip_message_arguments_and_boolean_expressions(self):
+        path = Path("apps/agent/src/test/kotlin/StateTest.kt")
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "class StateTest {\n"
+            "  fun kept(x: Boolean) {\n"
+            "    assumeTrue(false == x)\n"
+            "    assumeFalse(true == x)\n"
+            "    assumeTrue(false || x)\n"
+            "    assumeFalse(true && x)\n"
+            "    assertTrue(true)\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        clean = self.commit("test: add boolean assumptions")
+        self.assertEqual(check("test/assume", self.base, clean), [])
+
+        path.write_text(
+            "class StateTest {\n"
+            "  fun kept(x: Boolean) {\n"
+            "    assumeTrue(false == x)\n"
+            "    assertTrue(true)\n"
+            "  }\n"
+            "  fun skipped() {\n"
+            "    assumeTrue(false, \"disabled\")\n"
+            "    org.junit.Assume.assumeFalse(true, \"disabled\")\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        bad = self.commit("test: add message assumptions")
+        errors = check("test/assume", clean, bad)
+        name = "apps/agent/src/test/kotlin/StateTest.kt"
+        self.assertEqual(errors, [
+            f"{name!r}:7: prohibited test skip (junit_assume_skip): assumeTrue(false,",
+            f"{name!r}:8: prohibited test skip (junit_assume_skip): assumeFalse(true,",
+        ])
+
+    def test_kotlin_nested_block_comments_are_masked(self):
+        path = Path("apps/agent/src/test/kotlin/StateTest.kt")
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "class StateTest {\n"
+            "  fun kept() {\n"
+            "    /* outer /* inner */ @Ignore assumeTrue(false) */\n"
+            "    assertEquals(1, 1)\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        clean = self.commit("test: add nested comment")
+        self.assertEqual(check("test/assume", self.base, clean), [])
+
+        path.write_text(
+            "class StateTest {\n"
+            "  /* outer /* inner */ ktlint-disable */\n"
+            "  fun kept() { assertTrue(true) }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        suppressed = self.commit("test: nested suppression")
+        self.assertIn("ktlint_disable", "\n".join(check("test/assume", clean, suppressed)))
+
+    def test_kotlin_template_string_boundary_is_pinned(self):
+        # Known masking boundary: quoted segments inside Kotlin string templates are
+        # parsed independently, so code-shaped text in an embedded string is reported.
+        path = Path("apps/agent/src/test/kotlin/StateTest.kt")
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "class StateTest {\n"
+            "  fun kept() { assertTrue(true) }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        baseline = self.commit("test: add baseline test")
+        path.write_text(
+            "class StateTest {\n"
+            "  fun kept() {\n"
+            "    val note = \"${\"assumeTrue(false)\"}\"\n"
+            "    assertTrue(true)\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        end = self.commit("test: template string boundary")
+        errors = check("test/assume", baseline, end)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("StateTest.kt':3:", errors[0])
+        self.assertIn("prohibited test skip (junit_assume_skip)", errors[0])
+        self.assertIn("assumeTrue(false)", errors[0])
+
+    def test_assume_skip_snippet_uses_original_source(self):
+        path = Path("apps/agent/src/test/kotlin/StateTest.kt")
+        path.parent.mkdir(parents=True)
+        path.write_text("class StateTest { fun ok() { assertTrue(true) } }\n", encoding="utf-8")
+        baseline = self.commit("test: add baseline test")
+        path.write_text(
+            "class StateTest {\n"
+            "  fun skipped() {\n"
+            "    assumeTrue(/* reason */ false)\n"
+            "    assumeFalse(\n"
+            "        true,\n"
+            "        \"disabled\"\n"
+            "    )\n"
+            "    assertTrue(true)\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        bad = self.commit("test: add commented and multiline assumptions")
+        errors = check("test/assume", baseline, bad)
+        name = "apps/agent/src/test/kotlin/StateTest.kt"
+        self.assertEqual(errors, [
+            f"{name!r}:3: prohibited test skip (junit_assume_skip): assumeTrue(/* reason */ false)",
+            f"{name!r}:4: prohibited test skip (junit_assume_skip): assumeFalse( true,",
+        ])
+
     def test_real_suppression_comments_and_skip_aliases(self):
         Path("demo.py").write_text(
             "from unittest import skipIf as disabled\n"

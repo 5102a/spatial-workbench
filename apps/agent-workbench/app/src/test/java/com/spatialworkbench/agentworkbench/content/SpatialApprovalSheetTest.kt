@@ -1,12 +1,14 @@
 package com.spatialworkbench.agentworkbench.content
 
 import com.spatialworkbench.acp.AcpEffectClass
+import com.spatialworkbench.acp.ApprovalDecision
 import com.spatialworkbench.acp.ApprovalDecisionValue
 import com.spatialworkbench.acp.ApprovalRequest
 import com.spatialworkbench.acp.ApprovalState
 import com.spatialworkbench.acp.RiskTier
 import com.spatialworkbench.acp.security.ApprovalBroker
 import com.spatialworkbench.acp.security.ApprovalCreateResult
+import com.spatialworkbench.acp.security.ApprovalTransitionResult
 import com.spatialworkbench.acp.security.CanonicalJsonHasher
 import com.spatialworkbench.acp.security.InMemoryAuditSink
 import com.spatialworkbench.acp.security.TamperEvidentAuditLogger
@@ -16,6 +18,19 @@ import com.spatialworkbench.agentcore.security.ExecutionContext
 import com.spatialworkbench.agentcore.security.SensitiveRedactor
 import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignTokensV2
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -27,9 +42,57 @@ import org.junit.Test
  * runtime or Compose instrumentation is required.
  */
 class SpatialApprovalSheetTest {
-    private class FakeClock(var nowMs: Long = 1_700_000_000_000L) {
+    private class FakeClock(initialMs: Long = 1_700_000_000_000L) {
+        @Volatile
+        var nowMs: Long = initialMs
+
         fun advance(deltaMs: Long) {
             nowMs += deltaMs
+        }
+    }
+
+    private class RealBrokerPort(private val broker: ApprovalBroker) : ApprovalBrokerPort {
+        override fun hostUiSessionToken(): String = broker.hostUiSessionToken()
+
+        override fun listPending(): List<ApprovalRequest> = broker.listPending()
+
+        override fun get(approvalId: String): ApprovalRequest? = broker.get(approvalId)
+
+        override fun submitDecision(decision: ApprovalDecision): ApprovalTransitionResult =
+            broker.submitDecision(decision)
+    }
+
+    private class RecordingBrokerPort(
+        private val delegate: ApprovalBrokerPort,
+        private val onCall: (String) -> Unit = {},
+    ) : ApprovalBrokerPort {
+        @Volatile
+        var listPendingCalls = 0
+
+        @Volatile
+        var getCalls = 0
+
+        @Volatile
+        var submitDecisionCalls = 0
+
+        override fun hostUiSessionToken(): String = delegate.hostUiSessionToken()
+
+        override fun listPending(): List<ApprovalRequest> {
+            listPendingCalls++
+            onCall("listPending")
+            return delegate.listPending()
+        }
+
+        override fun get(approvalId: String): ApprovalRequest? {
+            getCalls++
+            onCall("get")
+            return delegate.get(approvalId)
+        }
+
+        override fun submitDecision(decision: ApprovalDecision): ApprovalTransitionResult {
+            submitDecisionCalls++
+            onCall("submitDecision")
+            return delegate.submitDecision(decision)
         }
     }
 
@@ -326,18 +389,32 @@ class SpatialApprovalSheetTest {
             val clock = FakeClock()
             val broker = newBroker(clock)
             val request = createRequest(broker, risk.ordinal + 1, risk = risk)
-            val controller = SpatialApprovalController(broker) { clock.nowMs }
+            val port = RecordingBrokerPort(RealBrokerPort(broker))
+            val controller = SpatialApprovalController(port, { clock.nowMs })
             controller.tick()
             clock.advance(800)
+
+            val listBefore = port.listPendingCalls
+            val getBefore = port.getCalls
+            val submitBefore = port.submitDecisionCalls
 
             val voiceApprove = controller.approve(source = ApprovalInputSource.VOICE)
             assertEquals(ApprovalSheetDecisionResult.Rejected("VOICE_APPROVAL_FORBIDDEN"), voiceApprove)
             assertEquals(ApprovalState.PENDING, broker.get(request.approvalId)?.state)
+            assertEquals("VOICE approve must not list broker pending", listBefore, port.listPendingCalls)
+            assertEquals("VOICE approve must not read broker request", getBefore, port.getCalls)
+            assertEquals("VOICE approve must never call broker submitDecision", submitBefore, port.submitDecisionCalls)
             assertTrue(controller.tick().state.hasPending)
 
+            val listBeforeDeny = port.listPendingCalls
+            val getBeforeDeny = port.getCalls
+            val submitBeforeDeny = port.submitDecisionCalls
             val voiceDeny = controller.deny(source = ApprovalInputSource.VOICE)
             assertEquals(ApprovalSheetDecisionResult.Rejected("VOICE_APPROVAL_FORBIDDEN"), voiceDeny)
             assertEquals(ApprovalState.PENDING, broker.get(request.approvalId)?.state)
+            assertEquals("VOICE deny must not list broker pending", listBeforeDeny, port.listPendingCalls)
+            assertEquals("VOICE deny must not read broker request", getBeforeDeny, port.getCalls)
+            assertEquals("VOICE deny must never call broker submitDecision", submitBeforeDeny, port.submitDecisionCalls)
 
             // Only the explicit physical UI button path can decide.
             assertEquals(
@@ -345,6 +422,7 @@ class SpatialApprovalSheetTest {
                 controller.approve(source = ApprovalInputSource.PHYSICAL_UI_BUTTON),
             )
             assertEquals(ApprovalState.APPROVED, broker.get(request.approvalId)?.state)
+            assertEquals(submitBeforeDeny + 1, port.submitDecisionCalls)
         }
     }
 
@@ -430,5 +508,293 @@ class SpatialApprovalSheetTest {
         val active = controller.tick().state.active!!
         assertTrue(active.snapshot.tainted)
         assertFalse(active.snapshot.redactedArgsPreview.contains(secret))
+    }
+
+    @Test
+    fun retainOnlyExternalHeadRemovalResetsGuardForNextEntry() {
+        val clock = FakeClock()
+        val broker = newBroker(clock)
+        val head = createRequest(broker, 1)
+        val next = createRequest(broker, 2)
+        val controller = SpatialApprovalController(broker) { clock.nowMs }
+
+        val initial = controller.tick().state
+        assertEquals(listOf(head.approvalId, next.approvalId), initial.items.map { it.snapshot.approvalId })
+        clock.advance(800L)
+        assertTrue(controller.uiState().active!!.approveEnabled)
+
+        // Remove the head externally in the broker without local expiry, forcing retainOnly reconcile.
+        val canceled = broker.cancelForTaskWithAudit("task-1")
+        assertTrue(canceled.isSuccess)
+        assertEquals(1, canceled.getOrThrow())
+        assertEquals(ApprovalState.CANCELED, broker.get(head.approvalId)?.state)
+
+        val tick = controller.tick()
+        assertEquals(next.approvalId, tick.state.active?.snapshot?.approvalId)
+        assertFalse("Next head must restart the 800 ms guard after retainOnly", tick.state.active!!.approveEnabled)
+        assertEquals(800L, tick.state.active!!.approveGuardRemainingMs)
+        assertEquals(
+            ApprovalSheetDecisionResult.Rejected("APPROVAL_GUARD_ACTIVE"),
+            controller.approve(),
+        )
+        clock.advance(799L)
+        assertEquals(
+            ApprovalSheetDecisionResult.Rejected("APPROVAL_GUARD_ACTIVE"),
+            controller.approve(),
+        )
+        clock.advance(1L)
+        assertTrue(controller.tick().state.active!!.approveEnabled)
+        assertEquals(
+            ApprovalSheetDecisionResult.Submitted(ApprovalDecisionValue.APPROVE_ONCE, next.approvalId),
+            controller.approve(),
+        )
+        assertEquals(ApprovalState.APPROVED, broker.get(next.approvalId)?.state)
+    }
+
+    @Test
+    fun otherExpiredEntryDoesNotBlockValidActiveApproveOrDeny() {
+        // Approve path: head T2 lives 120 s; queued T3 expires at 60 s.
+        val clock = FakeClock()
+        val broker = newBroker(clock)
+        val head = createRequest(broker, 1, risk = RiskTier.T2_EXTERNAL_OR_PERSIST)
+        val other = createRequest(broker, 2, risk = RiskTier.T3_DESTRUCTIVE_OR_CONTROL)
+        val controller = SpatialApprovalController(broker) { clock.nowMs }
+        assertEquals(listOf(head.approvalId, other.approvalId), controller.tick().state.items.map { it.snapshot.approvalId })
+
+        clock.advance(60_800L)
+        val approveResult = controller.approve()
+        assertEquals(
+            ApprovalSheetDecisionResult.Submitted(ApprovalDecisionValue.APPROVE_ONCE, head.approvalId),
+            approveResult,
+        )
+        assertEquals(ApprovalState.APPROVED, broker.get(head.approvalId)?.state)
+        assertEquals(ApprovalState.EXPIRED, broker.get(other.approvalId)?.state)
+
+        // Deny path: same queue shape; non-head expiry must not block immediate denial of valid head.
+        val denyClock = FakeClock()
+        val denyBroker = newBroker(denyClock)
+        val denyHead = createRequest(denyBroker, 1, risk = RiskTier.T2_EXTERNAL_OR_PERSIST)
+        val denyOther = createRequest(denyBroker, 2, risk = RiskTier.T3_DESTRUCTIVE_OR_CONTROL)
+        val denyController = SpatialApprovalController(denyBroker) { denyClock.nowMs }
+        assertEquals(
+            listOf(denyHead.approvalId, denyOther.approvalId),
+            denyController.tick().state.items.map { it.snapshot.approvalId },
+        )
+        denyClock.advance(60_000L)
+        val denyResult = denyController.deny()
+        assertEquals(
+            ApprovalSheetDecisionResult.Submitted(ApprovalDecisionValue.DENY, denyHead.approvalId),
+            denyResult,
+        )
+        assertEquals(ApprovalState.DENIED, denyBroker.get(denyHead.approvalId)?.state)
+        assertEquals(ApprovalState.EXPIRED, denyBroker.get(denyOther.approvalId)?.state)
+    }
+
+    @Test
+    fun expiredActiveTargetReturnsExpiredAndAdvancesToNextValidEntry() {
+        val clock = FakeClock()
+        val broker = newBroker(clock)
+        val head = createRequest(broker, 1, risk = RiskTier.T3_DESTRUCTIVE_OR_CONTROL)
+        val next = createRequest(broker, 2, risk = RiskTier.T2_EXTERNAL_OR_PERSIST)
+        val controller = SpatialApprovalController(broker) { clock.nowMs }
+        controller.tick()
+        clock.advance(60_000L)
+
+        val approveResult = controller.approve()
+        assertEquals(ApprovalSheetDecisionResult.Expired(head.approvalId), approveResult)
+        assertEquals(ApprovalState.EXPIRED, broker.get(head.approvalId)?.state)
+        assertEquals(ApprovalState.PENDING, broker.get(next.approvalId)?.state)
+        val after = controller.uiState()
+        assertEquals(next.approvalId, after.active?.snapshot?.approvalId)
+        assertFalse(after.active!!.approveEnabled)
+        assertEquals(800L, after.active!!.approveGuardRemainingMs)
+
+        val denyClock = FakeClock()
+        val denyBroker = newBroker(denyClock)
+        val denyHead = createRequest(denyBroker, 1, risk = RiskTier.T3_DESTRUCTIVE_OR_CONTROL)
+        val denyNext = createRequest(denyBroker, 2, risk = RiskTier.T2_EXTERNAL_OR_PERSIST)
+        val denyController = SpatialApprovalController(denyBroker) { denyClock.nowMs }
+        denyController.tick()
+        denyClock.advance(60_000L)
+        val denyResult = denyController.deny()
+        assertEquals(ApprovalSheetDecisionResult.Expired(denyHead.approvalId), denyResult)
+        assertEquals(ApprovalState.EXPIRED, denyBroker.get(denyHead.approvalId)?.state)
+        assertEquals(ApprovalState.PENDING, denyBroker.get(denyNext.approvalId)?.state)
+        assertEquals(denyNext.approvalId, denyController.uiState().active?.snapshot?.approvalId)
+    }
+
+    @Test
+    fun rejectedDecisionKeepsValidSheetOpenWithLocalizedFailureNotice() {
+        val clock = FakeClock()
+        val broker = newBroker(clock)
+        val request = createRequest(broker, 1)
+        val rejectingPort = object : ApprovalBrokerPort {
+            override fun hostUiSessionToken(): String = broker.hostUiSessionToken()
+
+            override fun listPending(): List<ApprovalRequest> = broker.listPending()
+
+            override fun get(approvalId: String): ApprovalRequest? = broker.get(approvalId)
+
+            override fun submitDecision(decision: ApprovalDecision): ApprovalTransitionResult =
+                ApprovalTransitionResult.Rejected("APPROVAL_BINDING_MISMATCH", "Approval MAC verification failed")
+        }
+        val controller = SpatialApprovalController(rejectingPort, { clock.nowMs })
+        assertEquals(1, controller.tick().state.items.size)
+        clock.advance(800L)
+
+        val approveResult = controller.approve()
+        assertEquals(ApprovalSheetDecisionResult.Rejected("APPROVAL_BINDING_MISMATCH"), approveResult)
+        assertEquals(ApprovalState.PENDING, broker.get(request.approvalId)?.state)
+        val tick = controller.tick()
+        assertTrue("Valid sheet must stay open after a rejected submission", tick.state.hasPending)
+        assertEquals(request.approvalId, tick.state.active?.snapshot?.approvalId)
+        assertEquals(ApprovalSheetNoticeKind.REJECTED, approvalDecisionNoticeKind(approveResult, tick))
+        assertEquals(
+            ApprovalSheetNoticeKind.REJECTED,
+            approvalDecisionNoticeKind(ApprovalSheetDecisionResult.Rejected("APPROVAL_NOT_FOUND"), tick),
+        )
+        assertEquals(
+            ApprovalSheetNoticeKind.REJECTED,
+            approvalDecisionNoticeKind(ApprovalSheetDecisionResult.Rejected("APPROVAL_BROKER_UNAVAILABLE"), tick),
+        )
+
+        val denyResult = controller.deny()
+        assertEquals(ApprovalSheetDecisionResult.Rejected("APPROVAL_BINDING_MISMATCH"), denyResult)
+        assertEquals(ApprovalState.PENDING, broker.get(request.approvalId)?.state)
+        assertTrue(controller.uiState().hasPending)
+
+        val zh = ApprovalSheetSpec.noticeText(ApprovalSheetNoticeKind.REJECTED, ResolvedLanguage.ZH_CN)
+        val en = ApprovalSheetSpec.noticeText(ApprovalSheetNoticeKind.REJECTED, ResolvedLanguage.EN_US)
+        assertNotEquals(zh, en)
+        assertTrue(zh.contains("未提交"))
+        assertTrue(zh.contains("请重试"))
+        assertTrue(en.contains("not submitted"))
+        assertTrue(en.contains("try again", ignoreCase = true))
+    }
+
+    @Test
+    fun approvalHostLoopDoesNotPollBrokerWhileIdle() = runBlocking {
+        val clock = FakeClock()
+        val broker = newBroker(clock)
+        val port = RecordingBrokerPort(RealBrokerPort(broker))
+        val controller = SpatialApprovalController(port, { clock.nowMs })
+        val runtime = SpatialApprovalHostRuntime({ controller }, Dispatchers.Default)
+        val wakeChannel = Channel<Unit>(Channel.CONFLATED)
+        val wakeSignals = flow {
+            for (unit in wakeChannel) emit(unit)
+        }
+        val firstTick = CompletableDeferred<Unit>()
+        val secondTick = CompletableDeferred<Unit>()
+        var callbacks = 0
+        val job = launch(Dispatchers.Default) {
+            runApprovalHostLoop(
+                runtime = runtime,
+                wakeSignals = wakeSignals,
+                isAgentActive = { false },
+                pollIntervalMs = 5L,
+                idlePollIntervalMs = 5L,
+                onTick = {
+                    callbacks++
+                    if (callbacks == 1) firstTick.complete(Unit)
+                    if (callbacks == 2) secondTick.complete(Unit)
+                },
+            )
+        }
+        try {
+            withTimeout(2_000L) { firstTick.await() }
+            assertEquals(1, port.listPendingCalls)
+            delay(150L)
+            assertEquals("Fully idle host must not poll the broker", 1, port.listPendingCalls)
+            assertEquals(1, callbacks)
+
+            wakeChannel.trySend(Unit)
+            withTimeout(2_000L) { secondTick.await() }
+            assertEquals(2, port.listPendingCalls)
+        } finally {
+            job.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun approvalHostLoopPollsWhilePendingAndReportsTimeout() = runBlocking {
+        val clock = FakeClock()
+        val broker = newBroker(clock)
+        val request = createRequest(broker, 1, risk = RiskTier.T3_DESTRUCTIVE_OR_CONTROL)
+        val port = RecordingBrokerPort(RealBrokerPort(broker))
+        val controller = SpatialApprovalController(port, { clock.nowMs })
+        val runtime = SpatialApprovalHostRuntime({ controller }, Dispatchers.Default)
+        val polled = CompletableDeferred<Unit>()
+        val expiredTick = CompletableDeferred<ApprovalSheetTick>()
+        var callbacks = 0
+        val job = launch(Dispatchers.Default) {
+            runApprovalHostLoop(
+                runtime = runtime,
+                wakeSignals = emptyFlow(),
+                isAgentActive = { false },
+                pollIntervalMs = 10L,
+                idlePollIntervalMs = 10L,
+                onTick = { tick ->
+                    callbacks++
+                    if (callbacks >= 2) polled.complete(Unit)
+                    if (tick.expired.isNotEmpty() && !expiredTick.isCompleted) {
+                        expiredTick.complete(tick)
+                    }
+                },
+            )
+        }
+        try {
+            withTimeout(2_000L) { polled.await() }
+            assertTrue("Pending sheet must keep polling the broker", port.listPendingCalls >= 2)
+            clock.advance(60_000L)
+            val expired = withTimeout(2_000L) { expiredTick.await() }
+            assertEquals(listOf(request.approvalId), expired.expired.map { it.approvalId })
+            assertFalse(expired.state.hasPending)
+            assertEquals(ApprovalState.EXPIRED, broker.get(request.approvalId)?.state)
+        } finally {
+            job.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun approvalSubmissionRunsOnInjectedIoDispatcherNotCallerThread() = runBlocking {
+        val clock = FakeClock()
+        val broker = newBroker(clock)
+        val request = createRequest(broker, 1)
+        val ioThreadName = "approval-test-io"
+        val executor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, ioThreadName).apply { isDaemon = true }
+        }
+        val dispatcher = executor.asCoroutineDispatcher()
+        val callThreads = CopyOnWriteArrayList<Pair<String, String>>()
+        val port = RecordingBrokerPort(RealBrokerPort(broker)) { call ->
+            callThreads.add(call to Thread.currentThread().name)
+        }
+        val controller = SpatialApprovalController(port, { clock.nowMs })
+        val runtime = SpatialApprovalHostRuntime({ controller }, dispatcher)
+        try {
+            val initial = runtime.tick()
+            assertEquals(1, initial.state.items.size)
+            clock.advance(800L)
+            val outcome = runtime.approve()
+            assertEquals(
+                ApprovalSheetDecisionResult.Submitted(ApprovalDecisionValue.APPROVE_ONCE, request.approvalId),
+                outcome.result,
+            )
+            assertFalse(outcome.tick.state.hasPending)
+            assertTrue("Broker work must execute through the IO dispatcher", callThreads.isNotEmpty())
+            assertTrue(
+                "All broker calls must run on $ioThreadName but got $callThreads",
+                callThreads.all { it.second.startsWith(ioThreadName) },
+            )
+            assertTrue(callThreads.any { it.first == "listPending" })
+            assertTrue(callThreads.any { it.first == "submitDecision" })
+            assertFalse(
+                "Caller thread must never execute broker calls",
+                callThreads.any { it.second == Thread.currentThread().name },
+            )
+        } finally {
+            dispatcher.close()
+            executor.shutdownNow()
+        }
     }
 }

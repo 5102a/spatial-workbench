@@ -40,6 +40,18 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialColorTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialTypography
 import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * HITL P1-C trusted native approval sheet for the Pico spatial host.
@@ -80,6 +92,7 @@ object ApprovalSheetSpec {
         approvedNotice = "已批准本次操作一次，未扩大授权范围。",
         deniedNotice = "已拒绝该操作，未产生任何变更。",
         expiredNotice = "审批已超时，已取消该操作，未产生任何变更。",
+        rejectedNotice = "未提交本次审批操作：该审批可能已失效、校验失败或审批服务暂不可用，请重试。",
         riskLabels = mapOf(
             RiskTier.T0_READ_LOCAL to "低风险",
             RiskTier.T1_REVERSIBLE_UI to "中风险",
@@ -103,6 +116,7 @@ object ApprovalSheetSpec {
         approvedNotice = "Approved once for this action; no broader authorization was granted.",
         deniedNotice = "Action denied. No changes were made.",
         expiredNotice = "Approval timed out; the action was canceled. No changes were made.",
+        rejectedNotice = "Decision not submitted: the approval may be invalid, failed verification, or the approval service is unavailable. Please try again.",
         riskLabels = mapOf(
             RiskTier.T0_READ_LOCAL to "Low",
             RiskTier.T1_REVERSIBLE_UI to "Medium",
@@ -125,6 +139,7 @@ object ApprovalSheetSpec {
             ApprovalSheetNoticeKind.DENIED -> copy.deniedNotice
             ApprovalSheetNoticeKind.EXPIRED -> copy.expiredNotice
             ApprovalSheetNoticeKind.APPROVED -> copy.approvedNotice
+            ApprovalSheetNoticeKind.REJECTED -> copy.rejectedNotice
         }
     }
 
@@ -171,6 +186,7 @@ data class ApprovalSheetCopy(
     val approvedNotice: String,
     val deniedNotice: String,
     val expiredNotice: String,
+    val rejectedNotice: String,
     val riskLabels: Map<RiskTier, String>,
 )
 
@@ -178,6 +194,7 @@ enum class ApprovalSheetNoticeKind {
     DENIED,
     EXPIRED,
     APPROVED,
+    REJECTED,
 }
 
 /**
@@ -370,16 +387,38 @@ data class ApprovalSheetTick(
     val expired: List<ApprovalSheetSnapshot>,
 )
 
+internal interface ApprovalBrokerPort {
+    fun hostUiSessionToken(): String
+    fun listPending(): List<ApprovalRequest>
+    fun get(approvalId: String): ApprovalRequest?
+    fun submitDecision(decision: ApprovalDecision): ApprovalTransitionResult
+}
+
+private class ApprovalBrokerAdapter(
+    private val broker: ApprovalBroker,
+) : ApprovalBrokerPort {
+    override fun hostUiSessionToken(): String = broker.hostUiSessionToken()
+    override fun listPending(): List<ApprovalRequest> = broker.listPending()
+    override fun get(approvalId: String): ApprovalRequest? = broker.get(approvalId)
+    override fun submitDecision(decision: ApprovalDecision): ApprovalTransitionResult =
+        broker.submitDecision(decision)
+}
+
 /**
  * Trusted host-side controller that feeds the native approval queue from the real
  * [ApprovalBroker] and submits physical-button decisions. Voice input is rejected before any
  * broker call, so T2/T3 actions cannot be approved by voice or short verbal affirmations.
  */
-class SpatialApprovalController(
-    private val broker: ApprovalBroker,
-    private val clock: () -> Long = { System.currentTimeMillis() },
+class SpatialApprovalController internal constructor(
+    private val brokerPort: ApprovalBrokerPort,
+    private val clock: () -> Long,
 ) {
-    private val uiSessionToken: String = broker.hostUiSessionToken()
+    constructor(
+        broker: ApprovalBroker,
+        clock: () -> Long = { System.currentTimeMillis() },
+    ) : this(ApprovalBrokerAdapter(broker), clock)
+
+    private val uiSessionToken: String = brokerPort.hostUiSessionToken()
     private val queue = SpatialApprovalQueue()
 
     fun uiState(nowMs: Long = clock()): ApprovalSheetUiState = queue.uiState(nowMs)
@@ -396,16 +435,19 @@ class SpatialApprovalController(
         if (source != ApprovalInputSource.PHYSICAL_UI_BUTTON) {
             return ApprovalSheetDecisionResult.Rejected("VOICE_APPROVAL_FORBIDDEN")
         }
-        val expired = expireAndReconcile(nowMs)
-        if (expired.isNotEmpty()) {
-            return ApprovalSheetDecisionResult.Expired(expired.first().approvalId)
+        return when (val target = resolveDecisionTarget(nowMs)) {
+            DecisionTarget.NoPending ->
+                ApprovalSheetDecisionResult.Rejected("NO_PENDING_APPROVAL")
+            is DecisionTarget.ExpiredTarget ->
+                ApprovalSheetDecisionResult.Expired(target.approvalId)
+            is DecisionTarget.Ready -> {
+                if (!queue.canApproveNow(nowMs)) {
+                    ApprovalSheetDecisionResult.Rejected("APPROVAL_GUARD_ACTIVE")
+                } else {
+                    submit(target.snapshot, ApprovalDecisionValue.APPROVE_ONCE, nowMs)
+                }
+            }
         }
-        val active = queue.activeSnapshot()
-            ?: return ApprovalSheetDecisionResult.Rejected("NO_PENDING_APPROVAL")
-        if (!queue.canApproveNow(nowMs)) {
-            return ApprovalSheetDecisionResult.Rejected("APPROVAL_GUARD_ACTIVE")
-        }
-        return submit(active, ApprovalDecisionValue.APPROVE_ONCE, nowMs)
     }
 
     fun deny(
@@ -415,25 +457,57 @@ class SpatialApprovalController(
         if (source != ApprovalInputSource.PHYSICAL_UI_BUTTON) {
             return ApprovalSheetDecisionResult.Rejected("VOICE_APPROVAL_FORBIDDEN")
         }
-        val expired = expireAndReconcile(nowMs)
-        if (expired.isNotEmpty()) {
-            return ApprovalSheetDecisionResult.Expired(expired.first().approvalId)
+        return when (val target = resolveDecisionTarget(nowMs)) {
+            DecisionTarget.NoPending ->
+                ApprovalSheetDecisionResult.Rejected("NO_PENDING_APPROVAL")
+            is DecisionTarget.ExpiredTarget ->
+                ApprovalSheetDecisionResult.Expired(target.approvalId)
+            is DecisionTarget.Ready ->
+                submit(target.snapshot, ApprovalDecisionValue.DENY, nowMs)
         }
-        val active = queue.activeSnapshot()
-            ?: return ApprovalSheetDecisionResult.Rejected("NO_PENDING_APPROVAL")
-        return submit(active, ApprovalDecisionValue.DENY, nowMs)
+    }
+
+    private sealed interface DecisionTarget {
+        data class Ready(val snapshot: ApprovalSheetSnapshot) : DecisionTarget
+        data class ExpiredTarget(val approvalId: String) : DecisionTarget
+        data object NoPending : DecisionTarget
+    }
+
+    /**
+     * Reconciles expired/externally removed entries first, then judges validity strictly for the
+     * entry that was presented as the active target. Expiry of other queued entries must not block
+     * approving or denying the still-valid active entry.
+     */
+    private fun resolveDecisionTarget(nowMs: Long): DecisionTarget {
+        val previousHead = queue.activeSnapshot()
+        val expired = expireAndReconcile(nowMs)
+        if (previousHead != null) {
+            val targetId = previousHead.approvalId
+            if (expired.any { it.approvalId == targetId }) {
+                return DecisionTarget.ExpiredTarget(targetId)
+            }
+            if (queue.activeSnapshot()?.approvalId != targetId) {
+                return DecisionTarget.ExpiredTarget(targetId)
+            }
+            return DecisionTarget.Ready(previousHead)
+        }
+        val active = queue.activeSnapshot() ?: return DecisionTarget.NoPending
+        if (expired.any { it.approvalId == active.approvalId }) {
+            return DecisionTarget.ExpiredTarget(active.approvalId)
+        }
+        return DecisionTarget.Ready(active)
     }
 
     private fun expireAndReconcile(nowMs: Long): List<ApprovalSheetSnapshot> {
         val expired = ArrayList<ApprovalSheetSnapshot>()
         expired += queue.expireDue(nowMs)
-        val pending = runCatching { broker.listPending() }.getOrNull()
+        val pending = runCatching { brokerPort.listPending() }.getOrNull()
         if (pending != null) {
             val snapshots = pending.map { ApprovalSheetSnapshotFactory.fromRequest(it) }
             val pendingIds = snapshots.map { it.approvalId }.toSet()
             val missing = queue.snapshots().filter { it.approvalId !in pendingIds }
             missing.forEach { snapshot ->
-                val state = runCatching { broker.get(snapshot.approvalId)?.state }.getOrNull()
+                val state = runCatching { brokerPort.get(snapshot.approvalId)?.state }.getOrNull()
                 if (state == ApprovalState.EXPIRED &&
                     expired.none { it.approvalId == snapshot.approvalId }
                 ) {
@@ -451,7 +525,7 @@ class SpatialApprovalController(
         decisionValue: ApprovalDecisionValue,
         nowMs: Long,
     ): ApprovalSheetDecisionResult {
-        val request = runCatching { broker.get(active.approvalId) }.getOrNull()
+        val request = runCatching { brokerPort.get(active.approvalId) }.getOrNull()
             ?: run {
                 queue.removeById(active.approvalId, nowMs)
                 return ApprovalSheetDecisionResult.Rejected("APPROVAL_NOT_FOUND")
@@ -463,7 +537,7 @@ class SpatialApprovalController(
             approverSessionProof = uiSessionToken,
             channel = ApprovalChannel.PHYSICAL_INPUT,
         )
-        return when (val result = runCatching { broker.submitDecision(decision) }.getOrNull()) {
+        return when (val result = runCatching { brokerPort.submitDecision(decision) }.getOrNull()) {
             is ApprovalTransitionResult.Updated -> {
                 queue.completeActive(nowMs)
                 ApprovalSheetDecisionResult.Submitted(
@@ -480,6 +554,109 @@ class SpatialApprovalController(
                 }
             }
             null -> ApprovalSheetDecisionResult.Rejected("APPROVAL_BROKER_UNAVAILABLE")
+        }
+    }
+}
+
+/**
+ * Maps a decision outcome to the transient notice shown above/below the sheet. A rejected
+ * submission must surface a localized failure notice instead of silently leaving the sheet open.
+ */
+internal fun approvalDecisionNoticeKind(
+    result: ApprovalSheetDecisionResult,
+    tick: ApprovalSheetTick,
+): ApprovalSheetNoticeKind? = when {
+    result is ApprovalSheetDecisionResult.Rejected -> ApprovalSheetNoticeKind.REJECTED
+    result is ApprovalSheetDecisionResult.Expired -> ApprovalSheetNoticeKind.EXPIRED
+    tick.expired.isNotEmpty() -> ApprovalSheetNoticeKind.EXPIRED
+    result is ApprovalSheetDecisionResult.Submitted &&
+        result.decision == ApprovalDecisionValue.DENY -> ApprovalSheetNoticeKind.DENIED
+    else -> null
+}
+
+internal data class ApprovalHostDecisionOutcome(
+    val result: ApprovalSheetDecisionResult,
+    val tick: ApprovalSheetTick,
+)
+
+/**
+ * Serializes every [SpatialApprovalController] access and executes broker/audit/submission work
+ * on the injected IO dispatcher. Callers resume on their own dispatcher (Compose main) to update
+ * UI state without blocking the main thread.
+ */
+internal class SpatialApprovalHostRuntime(
+    private val controllerProvider: () -> SpatialApprovalController,
+    private val ioDispatcher: CoroutineDispatcher,
+) {
+    private val mutex = Mutex()
+
+    private suspend fun <T> onIo(block: (SpatialApprovalController) -> T): T =
+        mutex.withLock {
+            withContext(ioDispatcher) {
+                block(controllerProvider())
+            }
+        }
+
+    suspend fun tick(): ApprovalSheetTick = onIo { controller -> controller.tick() }
+
+    suspend fun approve(): ApprovalHostDecisionOutcome = onIo { controller ->
+        val result = controller.approve(source = ApprovalInputSource.PHYSICAL_UI_BUTTON)
+        val tick = controller.tick()
+        ApprovalHostDecisionOutcome(result = result, tick = tick)
+    }
+
+    suspend fun deny(): ApprovalHostDecisionOutcome = onIo { controller ->
+        val result = controller.deny(source = ApprovalInputSource.PHYSICAL_UI_BUTTON)
+        val tick = controller.tick()
+        ApprovalHostDecisionOutcome(result = result, tick = tick)
+    }
+}
+
+/**
+ * Drives the host approval sheet loop without unconditional 10 Hz polling:
+ * - one immediate tick on composition entry;
+ * - fast [pollIntervalMs] polling only while an approval is pending (guard/countdown/expiry);
+ * - slow [idlePollIntervalMs] discovery polling only while the local agent or A2A host is active;
+ * - completely idle (zero broker calls) otherwise, waiting for a state-change [wakeSignals] event.
+ */
+internal suspend fun runApprovalHostLoop(
+    runtime: SpatialApprovalHostRuntime,
+    wakeSignals: Flow<Unit>,
+    isAgentActive: () -> Boolean,
+    pollIntervalMs: Long,
+    idlePollIntervalMs: Long,
+    onTick: (ApprovalSheetTick) -> Unit,
+) {
+    coroutineScope {
+        val wake = Channel<Unit>(Channel.CONFLATED)
+        val collector = launch {
+            wakeSignals.collect { wake.trySend(Unit) }
+        }
+        try {
+            var tick = runtime.tick()
+            onTick(tick)
+            while (currentCoroutineContext().isActive) {
+                when {
+                    tick.state.hasPending -> {
+                        delay(pollIntervalMs)
+                        wake.tryReceive()
+                        tick = runtime.tick()
+                        onTick(tick)
+                    }
+                    isAgentActive() -> {
+                        withTimeoutOrNull(idlePollIntervalMs) { wake.receive() }
+                        tick = runtime.tick()
+                        onTick(tick)
+                    }
+                    else -> {
+                        wake.receive()
+                        tick = runtime.tick()
+                        onTick(tick)
+                    }
+                }
+            }
+        } finally {
+            collector.cancel()
         }
     }
 }
@@ -520,6 +697,7 @@ fun SpatialApprovalHost(
                 ApprovalSheetNoticeKind.DENIED -> colors.danger
                 ApprovalSheetNoticeKind.EXPIRED -> colors.warn
                 ApprovalSheetNoticeKind.APPROVED -> colors.success
+                ApprovalSheetNoticeKind.REJECTED -> colors.danger
             }
             val shape = RoundedCornerShape(SpatialDesignTokensV2.radii.cardMdDp.dp)
             Column(

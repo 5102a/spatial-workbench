@@ -1190,10 +1190,17 @@ fun SpatialSegmentedControl(
  * Tab bar with accessible selection semantics: every tab is `Role.Tab` with `selected` state and
  * a visible bottom indicator on the active tab. Uses the v2 control size matrix and motion tokens.
  *
+ * Focusability boundary: keyboard/D-pad focus and the 2 dp accent focus ring are provided by the
+ * built-in focusable node of `Modifier.selectable` bound to the shared `interactionSource`
+ * (`collectIsFocusedAsState`). Do not stack an explicit `.focusable()` on top of
+ * `selectable`/`clickable`: it creates a second focus target (double traversal stop) whose first
+ * stop cannot handle Enter/DPAD-center activation.
+ *
  * Verification boundary: the pure resolvers ([SpatialPrimitiveSemantics.tab]) and the source
  * wiring are unit-tested, but the Compose runtime semantics tree (`Role.Tab` propagation, selected
- * state readback, indicator visibility at runtime) is NOT verified here — this module has no
- * `compose-ui-test` / Robolectric dependency. Runtime verification belongs to the WP-08 UI harness.
+ * state readback, focus traversal, indicator visibility at runtime) is NOT verified here — this
+ * module has no `compose-ui-test` / Robolectric dependency. Runtime verification belongs to the
+ * WP-08 UI harness.
  */
 @Composable
 fun SpatialTabs(

@@ -250,6 +250,7 @@ fun FlagshipWingSlotPanel(
                 style = SpatialTypography.sectionTitle,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
             Row(
                 horizontalArrangement = Arrangement.spacedBy(spacing.scaleDp.first().dp),

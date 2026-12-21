@@ -199,6 +199,42 @@ class SecondaryWindowsResponsiveSourceTest {
     }
 
     @Test
+    fun narrowRowsGiveLeadingTextWeightSoTrailingControlsKeepWidth() {
+        val subtitleCall = textCallContaining(decksSource, "text = subtitle,")
+        assertTrue(
+            "Overhead deck subtitle must claim remaining row width with Modifier.weight(1f)",
+            codeOnly(subtitleCall).contains("modifier = Modifier.weight(1f)"),
+        )
+        assertTrue(
+            "Overhead deck subtitle must keep single-line ellipsis",
+            subtitleCall.contains("maxLines = 1") && subtitleCall.contains("overflow = TextOverflow.Ellipsis"),
+        )
+        val subtitleRow = enclosingRowHeader(decksSource, "text = subtitle,")
+        assertTrue(
+            "Overhead deck status Row must take remaining width after the trailing controls",
+            subtitleRow.contains("Modifier.weight(1f)"),
+        )
+        val envLabelCall = textCallContaining(decksSource, "text = overheadEnvLabel,")
+        assertTrue(
+            "Overhead env label must claim remaining row width with Modifier.weight(1f)",
+            codeOnly(envLabelCall).contains("modifier = Modifier.weight(1f)"),
+        )
+        assertTrue(
+            "Overhead env label must keep single-line ellipsis",
+            envLabelCall.contains("maxLines = 1") && envLabelCall.contains("overflow = TextOverflow.Ellipsis"),
+        )
+        val wingTitleCall = textCallContaining(wingSource, "strings.wingModuleLabel(module)")
+        assertTrue(
+            "Cockpit wing title must claim remaining row width with Modifier.weight(1f)",
+            codeOnly(wingTitleCall).contains("modifier = Modifier.weight(1f)"),
+        )
+        assertTrue(
+            "Cockpit wing title must keep single-line ellipsis",
+            wingTitleCall.contains("maxLines = 1") && wingTitleCall.contains("overflow = TextOverflow.Ellipsis"),
+        )
+    }
+
+    @Test
     fun sourceScannerDetectsMissingEllipsisAndFixedDimensions() {
         val missing = "Text(\n    text = label,\n    maxLines = 1,\n)"
         val calls = textCalls(missing).filter { (_, call) ->
@@ -270,6 +306,17 @@ class SecondaryWindowsResponsiveSourceTest {
                 codeOnly(call).contains("overflow = TextOverflow.Ellipsis"),
             )
         }
+    }
+
+    /** Returns the `Row(...)` header text (up to its lambda brace) enclosing [marker]. */
+    private fun enclosingRowHeader(source: String, marker: String): String {
+        val index = source.indexOf(marker)
+        assertTrue("Missing marker $marker", index >= 0)
+        val rowStart = source.lastIndexOf("Row(", index)
+        assertTrue("Missing Row( before $marker", rowStart >= 0)
+        val openBrace = nextCodeChar(source, rowStart + 4, '{')
+        assertTrue("Row containing $marker must have a lambda body", openBrace > rowStart)
+        return codeOnly(source.substring(rowStart, openBrace))
     }
 
     private fun readSource(fileName: String): String {

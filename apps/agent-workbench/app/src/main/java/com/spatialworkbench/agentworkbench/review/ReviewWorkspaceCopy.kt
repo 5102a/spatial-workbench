@@ -284,15 +284,15 @@ data class ReviewWorkspaceCopy(
     }
 
     fun comparisonAlignmentNotice(comparison: VersionComparison): String? =
-        if (comparison.timeAlignment == TimeAlignment.UNAVAILABLE_DURATION_CHANGED) {
-            if (isZh) {
-                "时长由 ${comparison.durationBeforeMs}ms 变为 ${comparison.durationAfterMs}ms，时间点不能直接对齐"
-            } else {
-                "Duration changed from ${comparison.durationBeforeMs}ms to " +
-                    "${comparison.durationAfterMs}ms; time points cannot be aligned directly"
-            }
-        } else {
-            comparison.alignmentNotice
+        when (comparison.timeAlignment) {
+            TimeAlignment.UNAVAILABLE_DURATION_CHANGED ->
+                if (isZh) {
+                    "时长由 ${comparison.durationBeforeMs}ms 变为 ${comparison.durationAfterMs}ms，时间点不能直接对齐"
+                } else {
+                    "Duration changed from ${comparison.durationBeforeMs}ms to " +
+                        "${comparison.durationAfterMs}ms; time points cannot be aligned directly"
+                }
+            TimeAlignment.EXACT -> null
         }
 
     fun comparisonDetails(comparison: VersionComparison): String {
@@ -342,7 +342,20 @@ data class ReviewWorkspaceCopy(
             "Opened $label (was already viewed: $wasAlreadyViewed)"
         }
 
-    fun wireError(wireId: String, detail: String): String = "$wireId: $detail"
+    fun wireError(wireId: String, detail: String): String =
+        if (isZh) {
+            "$wireId: $detail"
+        } else {
+            "$wireId: ${englishWireDetail(wireId, detail)}"
+        }
+
+    private fun englishWireDetail(wireId: String, detail: String): String {
+        val trimmed = detail.trim()
+        if (trimmed.isNotEmpty() && !hanPattern.containsMatchIn(trimmed)) {
+            return trimmed
+        }
+        return englishWireDetails[wireId] ?: "operation rejected"
+    }
 
     fun issueNoVersionNotice(): String =
         if (isZh) "未选择版本，无法提交意见" else "No version selected; cannot submit issue"
@@ -480,4 +493,64 @@ data class ReviewWorkspaceCopy(
 
     fun reopenedNotice(): String =
         if (isZh) "已重新打开本地审阅状态" else "Reopened local review state"
+
+    private companion object {
+        val hanPattern: Regex = Regex("\\p{IsHan}")
+
+        // Model-layer details are Chinese; English notices map the wire error code to a localized
+        // description instead of echoing the free text. Unknown codes fall back to a safe message.
+        val englishWireDetails: Map<String, String> = mapOf(
+            "task_not_found" to "task has no work mapping",
+            "remote_task_not_connected" to
+                "version comes from a remote task that is not connected yet (upstream pending)",
+            "work_not_found" to "unknown work",
+            "version_not_found" to "unknown version",
+            "version_not_in_work" to "version does not belong to the work",
+            "source_unavailable" to "version source is unavailable",
+            "invalid_work" to "work record is invalid",
+            "duplicate_work_id" to "work already exists",
+            "duplicate_version_id" to "version already exists",
+            "task_id_required" to "taskId must not be blank",
+            "task_duplicate" to "task is already mapped",
+            "origin_not_local_synthetic" to
+                "version is not local synthetic origin and cannot be mapped from a local task",
+            "version_required" to "no version selected or draft version missing; cannot bind issue",
+            "version_not_selected" to "draft version is not the selected version",
+            "issue_version_mismatch" to "issue version does not match the selected version",
+            "unknown_version" to "unknown version",
+            "remote_version_not_connected" to
+                "version comes from a remote task that is not connected yet (upstream pending)",
+            "cursor_version_mismatch" to "pause cursor version does not match the issue version",
+            "not_paused" to "playback must be paused before binding a time point",
+            "negative_time" to "time point cannot be negative",
+            "time_out_of_range" to "time point exceeds the version duration",
+            "location_required" to "issue must include a time point or spatial region",
+            "empty_text" to "issue text must not be blank",
+            "non_finite_coordinate" to "coordinates must be finite numbers",
+            "point_out_of_bounds" to "point coordinates must be within the normalized range [0,1]",
+            "region_out_of_bounds" to "region coordinates must be within the normalized range [0,1]",
+            "region_invalid" to "region must satisfy left < right and top < bottom",
+            "issue_id_invalid" to "issueId must not be blank",
+            "duplicate_issue_id" to "issue already exists",
+            "issue_not_found" to "issue not found",
+            "no_selected_version" to "no version selected; cannot submit a change request",
+            "round_id_required" to "roundId must not be blank",
+            "issues_required" to "change request must include at least one issue",
+            "unknown_issue" to "unknown issue",
+            "duplicate_issue_ids" to "the same issue cannot appear twice in one change request",
+            "request_not_found" to "change request not found",
+            "source_version_not_found" to "change request source version does not exist",
+            "target_version_not_found" to "unknown target version",
+            "target_version_wrong_work" to "target version does not belong to the same work",
+            "target_version_same_as_source" to "target version cannot be the same as the source version",
+            "target_version_unavailable" to "target version is unavailable",
+            "version_unavailable" to "version is unavailable; cannot record a decision",
+            "human_trigger_required" to "decision must be explicitly triggered by a human",
+            "explicit_confirmation_required" to
+                "explicit human confirmation is required; decisions cannot be auto-approved or replayed",
+            "empty_report_id" to "reportId must not be blank",
+            "empty_report_summary" to "quality report summary must not be blank",
+            "duplicate_report_id" to "quality report already exists",
+        )
+    }
 }

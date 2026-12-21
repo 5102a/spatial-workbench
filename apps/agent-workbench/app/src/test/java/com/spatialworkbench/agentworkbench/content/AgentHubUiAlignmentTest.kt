@@ -202,12 +202,15 @@ class AgentHubUiAlignmentTest {
 
     @Test
     fun agentStatusMatrixLabelsAndColorRolesAreDistinctAndNonColorCoded() {
-        assertEquals(9, AgentHubAgentStatus.entries.size)
-        assertEquals(9, AgentHubAgentStatus.entries.map { it.marker }.toSet().size)
-        assertEquals(9, AgentHubAgentStatus.entries.map { it.iconName }.toSet().size)
+        assertEquals(12, AgentHubAgentStatus.entries.size)
+        assertEquals(12, AgentHubAgentStatus.entries.map { it.marker }.toSet().size)
+        assertEquals(12, AgentHubAgentStatus.entries.map { it.iconName }.toSet().size)
         assertEquals(AgentHubAgentStatus.UNKNOWN, AgentHubAgentStatus.fromWire("bogus"))
         assertEquals(AgentHubAgentStatus.UNKNOWN, AgentHubAgentStatus.fromWire(null))
         assertEquals(AgentHubAgentStatus.AWAITING_APPROVAL, AgentHubAgentStatus.fromWire("awaiting-approval"))
+        assertEquals(AgentHubAgentStatus.QUEUED, AgentHubAgentStatus.fromWire("queued"))
+        assertEquals(AgentHubAgentStatus.EXPIRED, AgentHubAgentStatus.fromWire("expired"))
+        assertEquals(AgentHubAgentStatus.OFFLINE, AgentHubAgentStatus.fromWire("offline"))
 
         val unknownZh = AgentHubStateMatrix.agentDescription(AgentHubAgentStatus.UNKNOWN, isZh = true)
         val unknownEn = AgentHubStateMatrix.agentDescription(AgentHubAgentStatus.UNKNOWN, isZh = false)

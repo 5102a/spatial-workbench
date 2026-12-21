@@ -105,7 +105,10 @@ COLOR_PATTERNS = (
         ),
     ),
     ("hex_literal", re.compile(r"(?<![0-9A-Za-z_&])#(?:[0-9A-Fa-f]{8}|[0-9A-Fa-f]{6})\b")),
-    ("named_color", re.compile(r"\bColor\s*\.\s*(?!Companion\b)([A-Z][A-Za-z0-9_]*)\b")),
+    (
+        "named_color",
+        re.compile(r"\bColor\s*\.\s*(?:Companion\s*\.\s*)?(?!Companion\b)([A-Z][A-Za-z0-9_]*)\b"),
+    ),
 )
 IMPORT_RE = re.compile(
     r"\bimport[ \t]+[A-Za-z_`][A-Za-z0-9_.`*]*(?:[ \t]+as[ \t]+[A-Za-z_][A-Za-z0-9_]*)?"

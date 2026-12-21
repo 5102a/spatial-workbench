@@ -23,6 +23,7 @@ import com.spatialworkbench.agentworkbench.review.ReviewDecisionStatus
 import com.spatialworkbench.agentworkbench.review.ReviewOrigin
 import com.spatialworkbench.agentworkbench.review.ReviewStateFileStore
 import com.spatialworkbench.agentworkbench.review.ReviewUiState
+import com.spatialworkbench.agentworkbench.review.ReviewWorkspace
 import com.spatialworkbench.agentworkbench.review.ReviewWorkspaceUiController
 import com.spatialworkbench.agentworkbench.review.SpatialTarget
 import com.spatialworkbench.agentworkbench.review.TaskWorkLink
@@ -50,12 +51,19 @@ import java.io.File
  * labels. Colors come only from v2 design tokens.
  */
 @Composable
-fun ReviewWorkspacePanel(modifier: Modifier = Modifier) {
+fun ReviewWorkspacePanel(
+    modifier: Modifier = Modifier,
+    workspace: ReviewWorkspace? = null,
+    store: ReviewStateFileStore? = null,
+) {
     val context = LocalContext.current
-    val store = remember(context) {
+    val defaultStore = remember(context) {
         ReviewStateFileStore(File(context.filesDir, "review/review_state.json"))
     }
-    val controller = remember(store) { ReviewWorkspaceUiController(store = store) }
+    val resolvedStore = store ?: defaultStore
+    val controller = remember(workspace, resolvedStore) {
+        createReviewWorkspaceController(workspace = workspace, store = resolvedStore)
+    }
     var ui by remember(controller) { mutableStateOf(controller.uiState) }
     val run: (ReviewWorkspaceUiController.() -> Unit) -> Unit = { action ->
         controller.action()
@@ -119,6 +127,24 @@ fun ReviewWorkspacePanel(modifier: Modifier = Modifier) {
             }
         }
     }
+}
+
+/**
+ * Builds the panel controller and attempts startup recovery from the local state file exactly
+ * once (called from [ReviewWorkspacePanel]'s first composition). Missing or corrupt state degrades
+ * to the injected/default catalog with an honest notice instead of throwing or fabricating data.
+ */
+internal fun createReviewWorkspaceController(
+    workspace: ReviewWorkspace? = null,
+    store: ReviewStateFileStore? = null,
+): ReviewWorkspaceUiController {
+    val controller = if (workspace != null) {
+        ReviewWorkspaceUiController(workspace = workspace, store = store)
+    } else {
+        ReviewWorkspaceUiController(store = store)
+    }
+    controller.reopenFromStore()
+    return controller
 }
 
 @Composable
@@ -403,7 +429,7 @@ private fun ReviewChangeRequestSection(
             style = SpatialTypography.badge,
         )
     }
-    if (ui.attachCandidates.isNotEmpty() && ui.changeRequests.isNotEmpty()) {
+    if (ui.attachCandidates.isNotEmpty()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),

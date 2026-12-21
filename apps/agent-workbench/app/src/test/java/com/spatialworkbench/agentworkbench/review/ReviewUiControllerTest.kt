@@ -387,6 +387,65 @@ class ReviewUiControllerTest {
     }
 
     @Test
+    fun attachTargetVersionRejectsCrossSourceFallbackAndHidesForeignCandidates() {
+        val dispatch = CountingDispatchPort()
+        val sideEffects = CountingSideEffects()
+        val workspace = ReviewFixtures.workspaceWithTwoVersions(
+            dispatch = dispatch,
+            sideEffects = sideEffects,
+        )
+        val ui = controller(workspace, dispatch = dispatch, sideEffects = sideEffects)
+
+        // No selected version/request: nothing is attachable.
+        assertTrue(ui.uiState.attachCandidates.isEmpty())
+        assertFalse(ui.attachTargetVersion(ReviewFixtures.VERSION_V2))
+        assertTrue(ui.uiState.notice?.message?.contains(ChangeRequestError.REQUEST_NOT_FOUND.wireId) == true)
+
+        // Create a change request sourced from V1.
+        assertTrue(ui.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1))
+        ui.setCursor(1_000L, isPaused = true)
+        ui.updateDraftText("V1 问题")
+        assertTrue(ui.submitIssue())
+        ui.toggleIssueChecked("issue-1")
+        ui.updateRoundId("round-1")
+        assertTrue(ui.submitChangeRequest())
+        val v1RequestId = ui.uiState.changeRequests.single().requestId
+        assertEquals(listOf(ReviewFixtures.VERSION_V2), ui.uiState.attachCandidates.map { it.versionId })
+
+        // Selecting V2 (no request for V2) must not fall back to the V1 request nor offer V1.
+        assertTrue(ui.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V2))
+        assertTrue(ui.uiState.attachCandidates.isEmpty())
+        assertFalse(ui.attachTargetVersion(ReviewFixtures.VERSION_V1))
+        assertTrue(ui.uiState.notice?.message?.contains(ChangeRequestError.REQUEST_NOT_FOUND.wireId) == true)
+        assertFalse(ui.attachTargetVersion(ReviewFixtures.VERSION_V2))
+        val untouchedV1 = workspace.changeRequest(v1RequestId)!!
+        assertEquals(ChangeRequestStatus.WAITING_FOR_NEW_VERSION, untouchedV1.status)
+        assertNull(untouchedV1.targetVersionId)
+        assertNull(untouchedV1.comparison)
+
+        // Create a V2-sourced request; V2 attaches V1 to its own request only.
+        ui.setCursor(2_000L, isPaused = true)
+        ui.updateDraftText("V2 问题")
+        assertTrue(ui.submitIssue())
+        ui.toggleIssueChecked("issue-2")
+        ui.updateRoundId("round-2")
+        assertTrue(ui.submitChangeRequest())
+        assertEquals(2, ui.uiState.changeRequests.size)
+        assertEquals(listOf(ReviewFixtures.VERSION_V1), ui.uiState.attachCandidates.map { it.versionId })
+        assertTrue(ui.attachTargetVersion(ReviewFixtures.VERSION_V1))
+        val v2Request = ui.uiState.changeRequests.first { it.sourceVersionId == ReviewFixtures.VERSION_V2 }
+        assertEquals(ChangeRequestStatus.READY_FOR_COMPARISON, v2Request.status)
+        assertEquals(ReviewFixtures.VERSION_V1, v2Request.targetVersionId)
+        assertEquals(ReviewFixtures.VERSION_V2, v2Request.comparison?.beforeVersionId)
+        assertEquals(ReviewFixtures.VERSION_V1, v2Request.comparison?.afterVersionId)
+        val stillWaitingV1 = workspace.changeRequest(v1RequestId)!!
+        assertEquals(ChangeRequestStatus.WAITING_FOR_NEW_VERSION, stillWaitingV1.status)
+        assertNull(stillWaitingV1.targetVersionId)
+        assertEquals(2, dispatch.calls)
+        assertEquals(0, sideEffects.totalCalls)
+    }
+
+    @Test
     fun decisionBindsToSelectedVersionResetsOnSwitchAndNeverAutoApproves() {
         val dir = Files.createTempDirectory("review-ui-decision-")
         val store = ReviewStateFileStore(File(dir.toFile(), "state.json"))

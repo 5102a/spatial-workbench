@@ -383,10 +383,14 @@ class ReviewWorkspaceUiController(
     fun attachTargetVersion(targetVersionId: String): Boolean {
         val workId = workspace.state.selectedWorkId
         val sourceVersionId = workspace.state.selectedVersionId
-        val requests = workspace.changeRequests().filter { it.workId == workId }
-        val request = requests.lastOrNull { it.sourceVersionId == sourceVersionId } ?: requests.lastOrNull()
+        val request = workspace.changeRequests().lastOrNull {
+            it.workId == workId && it.sourceVersionId == sourceVersionId
+        }
         if (request == null) {
-            notice = ReviewUiNotice("${ChangeRequestError.REQUEST_NOT_FOUND.wireId}: 尚未提交修改请求", isError = true)
+            notice = ReviewUiNotice(
+                "${ChangeRequestError.REQUEST_NOT_FOUND.wireId}: 当前所选版本尚未提交修改请求，不能跨版本对照",
+                isError = true,
+            )
             refresh()
             return false
         }
@@ -492,7 +496,20 @@ class ReviewWorkspaceUiController(
             refresh()
             return false
         }
-        return reopenFromJson(target.load())
+        val raw = runCatching { target.load() }.getOrElse { error ->
+            notice = ReviewUiNotice(
+                "读取本地审阅状态失败：${error.message ?: "unknown"}；保持当前状态不变",
+                isError = true,
+            )
+            refresh()
+            return false
+        }
+        if (raw == null) {
+            notice = ReviewUiNotice("未找到本地审阅状态文件，当前显示空目录（不会伪造数据）", isError = false)
+            refresh()
+            return false
+        }
+        return reopenFromJson(raw)
     }
 
     fun reopenFromJson(raw: String?): Boolean {
@@ -553,6 +570,9 @@ class ReviewWorkspaceUiController(
         val requests = workspace.changeRequests().filter { selectedWorkId == null || it.workId == selectedWorkId }
         val comparison = (comparisonRequestId?.let { id -> requests.firstOrNull { it.requestId == id } }
             ?: requests.lastOrNull { it.comparison != null })?.comparison
+        val hasSelectedSourceRequest = selectedVersionId != null && requests.any {
+            it.workId == selectedWorkId && it.sourceVersionId == selectedVersionId
+        }
         return ReviewUiState(
             works = workspace.listWorks(),
             versions = versions,
@@ -577,10 +597,14 @@ class ReviewWorkspaceUiController(
             decisionNote = decisionNote,
             notice = notice,
             unavailableActions = ReviewUiBoundary.unavailableActions(),
-            attachCandidates = versions.filter { entry ->
-                entry.origin is ReviewOrigin.LocalSynthetic &&
-                    entry.availability == VersionAvailability.AVAILABLE &&
-                    entry.versionId != selectedVersionId
+            attachCandidates = if (!hasSelectedSourceRequest) {
+                emptyList()
+            } else {
+                versions.filter { entry ->
+                    entry.origin is ReviewOrigin.LocalSynthetic &&
+                        entry.availability == VersionAvailability.AVAILABLE &&
+                        entry.versionId != selectedVersionId
+                }
             },
             saveAvailable = store != null,
         )

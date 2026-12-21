@@ -71,8 +71,11 @@ data class CinemaReminderPolicy(
 /**
  * [ignoredDuplicates] counts duplicate publishes whose priority did not improve the retained
  * event. [droppedOverflow] counts events discarded by the retention cap: incoming events rejected
- * because the retained set was full of equal-or-higher-priority reminders, plus retained entries
- * evicted to admit a higher-or-equal-priority reminder.
+ * only when the retained set is full and every retained entry has strictly higher priority than
+ * the incoming reminder, plus retained entries evicted to admit an incoming reminder of equal or
+ * higher priority. Eviction removes the lowest-priority retained entry, breaking ties by evicting
+ * the oldest arrival, so an equal-priority arrival evicts the oldest entry in its tier instead of
+ * being rejected.
  */
 data class CinemaReminderSnapshot(
     val reminders: List<CinemaReminderEvent> = emptyList(),

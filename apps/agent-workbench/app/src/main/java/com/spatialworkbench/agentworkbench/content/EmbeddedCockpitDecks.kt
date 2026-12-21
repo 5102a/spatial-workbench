@@ -475,6 +475,7 @@ fun EmbeddedAetherDesktopDeck(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
+                modifier = Modifier.weight(1f),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -499,6 +500,7 @@ fun EmbeddedAetherDesktopDeck(
                     style = if (compact) SpatialTypography.meta else SpatialTypography.cardTitle,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
             }
             Row(
@@ -1404,6 +1406,7 @@ fun OverheadCockpitDashboardDeck(
                         style = SpatialTypography.meta,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         SpatialGhostIconButton(

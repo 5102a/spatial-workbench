@@ -2,6 +2,7 @@ package com.spatialworkbench.agentworkbench.content
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -251,7 +252,9 @@ private fun ReviewCatalogSection(
                             horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            SpatialStatusTag(text = statusText, accent = statusAccent)
+                            Box(modifier = Modifier.weight(1f, fill = false)) {
+                                SpatialStatusTag(text = statusText, accent = statusAccent)
+                            }
                             SpatialGhostIconButton(
                                 text = if (selected) copy.statusOpened else copy.statusOpen,
                                 compact = true,

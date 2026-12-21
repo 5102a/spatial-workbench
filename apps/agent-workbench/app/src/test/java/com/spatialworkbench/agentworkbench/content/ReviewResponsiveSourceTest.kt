@@ -175,6 +175,23 @@ class ReviewResponsiveSourceTest {
     }
 
     @Test
+    fun compactCatalogRowBoundsStatusTagBeforeOpenButton() {
+        val catalogBody = functionBody(source, "fun ReviewCatalogSection(")
+        val catalogCode = codeOnly(catalogBody)
+        val compactIndex = catalogCode.indexOf("if (compact) {")
+        assertTrue("catalog section must keep its compact branch", compactIndex >= 0)
+        val branchEnd = catalogCode.indexOf("} else {", compactIndex)
+        assertTrue("catalog compact branch must keep its expanded fallback", branchEnd > compactIndex)
+        val compactBranch = catalogCode.substring(compactIndex, branchEnd)
+        assertTrue(
+            "COMPACT catalog status tag must be bounded with weight(1f, fill = false) so the Open button keeps its width",
+            Regex("""Box\(\s*modifier = Modifier\.weight\(1f, fill = false\)\)\s*\{\s*SpatialStatusTag\(""")
+                .containsMatchIn(compactBranch),
+        )
+        assertTrue("COMPACT catalog row must keep the Open button", compactBranch.contains("SpatialGhostIconButton("))
+    }
+
+    @Test
     fun panelPreservesHygieneAndControllerTokenWiring() {
         val colorPatterns = listOf(
             Regex("""Color\s*\(\s*0x[0-9A-Fa-f]+\s*\)"""),

@@ -673,6 +673,218 @@ class SpatialApprovalSheetTest {
     }
 
     @Test
+    fun decisionNoticeKindDistinguishesGuardNoPendingExpiredAndGenericRejection() {
+        val clock = FakeClock()
+        val broker = newBroker(clock)
+        val request = createRequest(broker, 1)
+        val controller = SpatialApprovalController(broker) { clock.nowMs }
+        val pendingTick = controller.tick()
+        assertTrue(pendingTick.state.hasPending)
+
+        // Guard-active race: approve attempted inside the 800 ms anti-mis-touch guard.
+        clock.advance(799L)
+        val guardResult = controller.approve()
+        assertEquals(ApprovalSheetDecisionResult.Rejected("APPROVAL_GUARD_ACTIVE"), guardResult)
+        assertEquals(
+            ApprovalSheetNoticeKind.GUARD_ACTIVE,
+            approvalDecisionNoticeKind(guardResult, pendingTick),
+        )
+        assertEquals(ApprovalState.PENDING, broker.get(request.approvalId)?.state)
+
+        // Generic submission failures keep the localized retry notice.
+        for (reason in listOf(
+            "APPROVAL_BINDING_MISMATCH",
+            "APPROVAL_NOT_FOUND",
+            "APPROVAL_BROKER_UNAVAILABLE",
+            "VOICE_APPROVAL_FORBIDDEN",
+            "UNKNOWN_FAILURE",
+        )) {
+            assertEquals(
+                ApprovalSheetNoticeKind.REJECTED,
+                approvalDecisionNoticeKind(ApprovalSheetDecisionResult.Rejected(reason), pendingTick),
+            )
+        }
+        assertEquals(
+            ApprovalSheetNoticeKind.EXPIRED,
+            approvalDecisionNoticeKind(
+                ApprovalSheetDecisionResult.Rejected("APPROVAL_EXPIRED"),
+                pendingTick,
+            ),
+        )
+        assertEquals(
+            ApprovalSheetNoticeKind.EXPIRED,
+            approvalDecisionNoticeKind(
+                ApprovalSheetDecisionResult.Expired(request.approvalId),
+                pendingTick,
+            ),
+        )
+        assertEquals(
+            ApprovalSheetNoticeKind.DENIED,
+            approvalDecisionNoticeKind(
+                ApprovalSheetDecisionResult.Submitted(ApprovalDecisionValue.DENY, request.approvalId),
+                pendingTick,
+            ),
+        )
+        assertTrue(
+            approvalDecisionNoticeKind(
+                ApprovalSheetDecisionResult.Submitted(ApprovalDecisionValue.APPROVE_ONCE, request.approvalId),
+                pendingTick,
+            ) == null,
+        )
+
+        // No-pending race: the target expires before the click, leaving an empty queue.
+        clock.advance(120_000L)
+        val expiredTick = controller.tick()
+        assertEquals(listOf(request.approvalId), expiredTick.expired.map { it.approvalId })
+        assertFalse(expiredTick.state.hasPending)
+        val noPendingResult = controller.approve()
+        assertEquals(ApprovalSheetDecisionResult.Rejected("NO_PENDING_APPROVAL"), noPendingResult)
+        assertEquals(
+            ApprovalSheetNoticeKind.NO_PENDING,
+            approvalDecisionNoticeKind(noPendingResult, expiredTick),
+        )
+
+        // Bilingual copy is accurate and distinct for guard-active / no-pending / generic rejection.
+        val zhGuard = ApprovalSheetSpec.noticeText(ApprovalSheetNoticeKind.GUARD_ACTIVE, ResolvedLanguage.ZH_CN)
+        val enGuard = ApprovalSheetSpec.noticeText(ApprovalSheetNoticeKind.GUARD_ACTIVE, ResolvedLanguage.EN_US)
+        val zhNoPending = ApprovalSheetSpec.noticeText(ApprovalSheetNoticeKind.NO_PENDING, ResolvedLanguage.ZH_CN)
+        val enNoPending = ApprovalSheetSpec.noticeText(ApprovalSheetNoticeKind.NO_PENDING, ResolvedLanguage.EN_US)
+        val zhRejected = ApprovalSheetSpec.noticeText(ApprovalSheetNoticeKind.REJECTED, ResolvedLanguage.ZH_CN)
+        val enRejected = ApprovalSheetSpec.noticeText(ApprovalSheetNoticeKind.REJECTED, ResolvedLanguage.EN_US)
+        assertNotEquals(zhGuard, enGuard)
+        assertNotEquals(zhNoPending, enNoPending)
+        assertTrue(zhGuard.contains("防误触"))
+        assertTrue(enGuard.contains("guard", ignoreCase = true))
+        assertTrue(zhNoPending.contains("没有待审批"))
+        assertTrue(enNoPending.contains("no pending", ignoreCase = true))
+        assertEquals(3, setOf(zhGuard, zhNoPending, zhRejected).size)
+        assertEquals(3, setOf(enGuard, enNoPending, enRejected).size)
+        assertFalse(zhNoPending.contains("校验失败"))
+        assertFalse(enNoPending.contains("verification"))
+    }
+
+    @Test
+    fun shouldAnnounceApprovalOutcomeExcludesRejectedAndTransientNotices() {
+        assertTrue(shouldAnnounceApprovalOutcome(ApprovalSheetNoticeKind.DENIED))
+        assertTrue(shouldAnnounceApprovalOutcome(ApprovalSheetNoticeKind.EXPIRED))
+        assertFalse(shouldAnnounceApprovalOutcome(ApprovalSheetNoticeKind.REJECTED))
+        assertFalse(shouldAnnounceApprovalOutcome(ApprovalSheetNoticeKind.GUARD_ACTIVE))
+        assertFalse(shouldAnnounceApprovalOutcome(ApprovalSheetNoticeKind.NO_PENDING))
+
+        val clock = FakeClock()
+        val broker = newBroker(clock)
+        val request = createRequest(broker, 1)
+        val controller = SpatialApprovalController(broker) { clock.nowMs }
+        val tick = controller.tick()
+
+        val rejectedKind = approvalDecisionNoticeKind(
+            ApprovalSheetDecisionResult.Rejected("APPROVAL_BINDING_MISMATCH"),
+            tick,
+        )
+        assertEquals(ApprovalSheetNoticeKind.REJECTED, rejectedKind)
+        assertFalse(
+            "Rejected submissions must stay local and never trigger chat/TTS",
+            shouldAnnounceApprovalOutcome(rejectedKind!!),
+        )
+
+        clock.advance(799L)
+        val guardKind = approvalDecisionNoticeKind(
+            ApprovalSheetDecisionResult.Rejected("APPROVAL_GUARD_ACTIVE"),
+            tick,
+        )
+        assertEquals(ApprovalSheetNoticeKind.GUARD_ACTIVE, guardKind)
+        assertFalse("Guard-active notice must stay local", shouldAnnounceApprovalOutcome(guardKind!!))
+
+        val submittedDeny = ApprovalSheetDecisionResult.Submitted(
+            ApprovalDecisionValue.DENY,
+            request.approvalId,
+        )
+        val deniedKind = approvalDecisionNoticeKind(submittedDeny, tick)
+        assertEquals(ApprovalSheetNoticeKind.DENIED, deniedKind)
+        assertTrue(shouldAnnounceApprovalOutcome(deniedKind!!))
+    }
+
+    @Test
+    fun approvalHostLoopSlowPollsWhileAgentActiveWithoutWake() = runBlocking {
+        val clock = FakeClock()
+        val broker = newBroker(clock)
+        val port = RecordingBrokerPort(RealBrokerPort(broker))
+        val controller = SpatialApprovalController(port, { clock.nowMs })
+        val runtime = SpatialApprovalHostRuntime({ controller }, Dispatchers.Default)
+        val threeTicks = CompletableDeferred<Unit>()
+        var callbacks = 0
+        var callsAtThirdTick = -1
+        val job = launch(Dispatchers.Default) {
+            runApprovalHostLoop(
+                runtime = runtime,
+                wakeSignals = emptyFlow(),
+                isAgentActive = { true },
+                pollIntervalMs = 5L,
+                idlePollIntervalMs = 20L,
+                onTick = {
+                    callbacks++
+                    if (callbacks == 3) {
+                        callsAtThirdTick = port.listPendingCalls
+                        threeTicks.complete(Unit)
+                    }
+                },
+            )
+        }
+        try {
+            withTimeout(2_000L) { threeTicks.await() }
+            assertTrue(
+                "Active agent must slow-poll the broker without wake signals",
+                port.listPendingCalls >= 3,
+            )
+            assertEquals(
+                "Each slow discovery tick must reconcile the broker exactly once",
+                3,
+                callsAtThirdTick,
+            )
+        } finally {
+            job.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun approvalHostLoopActiveSlowPollWakesBeforeInterval() = runBlocking {
+        val clock = FakeClock()
+        val broker = newBroker(clock)
+        val port = RecordingBrokerPort(RealBrokerPort(broker))
+        val controller = SpatialApprovalController(port, { clock.nowMs })
+        val runtime = SpatialApprovalHostRuntime({ controller }, Dispatchers.Default)
+        val wakeChannel = Channel<Unit>(Channel.CONFLATED)
+        val wakeSignals = flow {
+            for (unit in wakeChannel) emit(unit)
+        }
+        val firstTick = CompletableDeferred<Unit>()
+        val secondTick = CompletableDeferred<Unit>()
+        var callbacks = 0
+        val job = launch(Dispatchers.Default) {
+            runApprovalHostLoop(
+                runtime = runtime,
+                wakeSignals = wakeSignals,
+                isAgentActive = { true },
+                pollIntervalMs = 5L,
+                idlePollIntervalMs = 10_000L,
+                onTick = {
+                    callbacks++
+                    if (callbacks == 1) firstTick.complete(Unit)
+                    if (callbacks == 2) secondTick.complete(Unit)
+                },
+            )
+        }
+        try {
+            withTimeout(2_000L) { firstTick.await() }
+            wakeChannel.trySend(Unit)
+            withTimeout(2_000L) { secondTick.await() }
+            assertEquals(2, port.listPendingCalls)
+        } finally {
+            job.cancelAndJoin()
+        }
+    }
+
+    @Test
     fun approvalHostLoopDoesNotPollBrokerWhileIdle() = runBlocking {
         val clock = FakeClock()
         val broker = newBroker(clock)

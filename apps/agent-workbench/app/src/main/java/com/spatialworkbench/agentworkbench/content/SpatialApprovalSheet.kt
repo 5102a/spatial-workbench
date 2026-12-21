@@ -96,6 +96,8 @@ object ApprovalSheetSpec {
         approvedNotice = "已批准本次操作一次，未扩大授权范围。",
         deniedNotice = "已拒绝该操作，未产生任何变更。",
         expiredNotice = "审批已超时，已取消该操作，未产生任何变更。",
+        guardActiveNotice = "防误触保护尚未结束，请稍候片刻再批准本次操作。",
+        noPendingNotice = "当前没有待审批的操作，可能已处理或已失效。",
         rejectedNotice = "未提交本次审批操作：该审批可能已失效、校验失败或审批服务暂不可用，请重试。",
         riskLabels = mapOf(
             RiskTier.T0_READ_LOCAL to "低风险",
@@ -120,6 +122,8 @@ object ApprovalSheetSpec {
         approvedNotice = "Approved once for this action; no broader authorization was granted.",
         deniedNotice = "Action denied. No changes were made.",
         expiredNotice = "Approval timed out; the action was canceled. No changes were made.",
+        guardActiveNotice = "The anti-mis-touch guard is still active; please wait a moment before approving.",
+        noPendingNotice = "There is no pending approval to act on; it may already be handled or expired.",
         rejectedNotice = "Decision not submitted: the approval may be invalid, failed verification, or the approval service is unavailable. Please try again.",
         riskLabels = mapOf(
             RiskTier.T0_READ_LOCAL to "Low",
@@ -143,6 +147,8 @@ object ApprovalSheetSpec {
             ApprovalSheetNoticeKind.DENIED -> copy.deniedNotice
             ApprovalSheetNoticeKind.EXPIRED -> copy.expiredNotice
             ApprovalSheetNoticeKind.APPROVED -> copy.approvedNotice
+            ApprovalSheetNoticeKind.GUARD_ACTIVE -> copy.guardActiveNotice
+            ApprovalSheetNoticeKind.NO_PENDING -> copy.noPendingNotice
             ApprovalSheetNoticeKind.REJECTED -> copy.rejectedNotice
         }
     }
@@ -190,6 +196,8 @@ data class ApprovalSheetCopy(
     val approvedNotice: String,
     val deniedNotice: String,
     val expiredNotice: String,
+    val guardActiveNotice: String,
+    val noPendingNotice: String,
     val rejectedNotice: String,
     val riskLabels: Map<RiskTier, String>,
 )
@@ -198,6 +206,8 @@ enum class ApprovalSheetNoticeKind {
     DENIED,
     EXPIRED,
     APPROVED,
+    GUARD_ACTIVE,
+    NO_PENDING,
     REJECTED,
 }
 
@@ -563,19 +573,45 @@ class SpatialApprovalController internal constructor(
 }
 
 /**
- * Maps a decision outcome to the transient notice shown above/below the sheet. A rejected
- * submission must surface a localized failure notice instead of silently leaving the sheet open.
+ * Maps a decision outcome to the transient notice shown above/below the sheet. Rejected
+ * submissions are split by reason code so guard-active and no-pending races show accurate,
+ * non-misleading copy; only genuine submission failures fall back to the generic notice.
+ *
+ * Accepted residual: if another queued entry expires during the same reconcile as an approve/deny,
+ * the first reconcile's expired list is not surfaced by [SpatialApprovalHostRuntime]; the follow-up
+ * tick usually no longer reports it. The fast pending poll normally announces that expiry first,
+ * and the decision itself is unaffected.
  */
 internal fun approvalDecisionNoticeKind(
     result: ApprovalSheetDecisionResult,
     tick: ApprovalSheetTick,
 ): ApprovalSheetNoticeKind? = when {
-    result is ApprovalSheetDecisionResult.Rejected -> ApprovalSheetNoticeKind.REJECTED
+    result is ApprovalSheetDecisionResult.Rejected -> when (result.reasonCode) {
+        "APPROVAL_GUARD_ACTIVE" -> ApprovalSheetNoticeKind.GUARD_ACTIVE
+        "NO_PENDING_APPROVAL" -> ApprovalSheetNoticeKind.NO_PENDING
+        "APPROVAL_EXPIRED" -> ApprovalSheetNoticeKind.EXPIRED
+        else -> ApprovalSheetNoticeKind.REJECTED
+    }
     result is ApprovalSheetDecisionResult.Expired -> ApprovalSheetNoticeKind.EXPIRED
     tick.expired.isNotEmpty() -> ApprovalSheetNoticeKind.EXPIRED
     result is ApprovalSheetDecisionResult.Submitted &&
         result.decision == ApprovalDecisionValue.DENY -> ApprovalSheetNoticeKind.DENIED
     else -> null
+}
+
+/**
+ * Only denied or timed-out approvals are announced through the chat feed / optional TTS path.
+ * Transient local notices (guard active, no pending, generic rejection) stay on the sheet.
+ * [ApprovalSheetNoticeKind.APPROVED] keeps its historical announce value but is unreachable from
+ * [approvalDecisionNoticeKind].
+ */
+internal fun shouldAnnounceApprovalOutcome(kind: ApprovalSheetNoticeKind): Boolean = when (kind) {
+    ApprovalSheetNoticeKind.DENIED,
+    ApprovalSheetNoticeKind.EXPIRED,
+    ApprovalSheetNoticeKind.APPROVED -> true
+    ApprovalSheetNoticeKind.GUARD_ACTIVE,
+    ApprovalSheetNoticeKind.NO_PENDING,
+    ApprovalSheetNoticeKind.REJECTED -> false
 }
 
 internal data class ApprovalHostDecisionOutcome(
@@ -701,6 +737,8 @@ fun SpatialApprovalHost(
                 ApprovalSheetNoticeKind.DENIED -> colors.danger
                 ApprovalSheetNoticeKind.EXPIRED -> colors.warn
                 ApprovalSheetNoticeKind.APPROVED -> colors.success
+                ApprovalSheetNoticeKind.GUARD_ACTIVE -> colors.warn
+                ApprovalSheetNoticeKind.NO_PENDING -> colors.warn
                 ApprovalSheetNoticeKind.REJECTED -> colors.danger
             }
             val shape = RoundedCornerShape(SpatialDesignTokensV2.radii.cardMdDp.dp)

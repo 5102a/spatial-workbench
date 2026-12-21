@@ -2712,7 +2712,7 @@ internal fun rememberSpatialApprovalHost(language: ResolvedLanguage): SpatialApp
 
     fun publishNotice(kind: ApprovalSheetNoticeKind) {
         noticeKind = kind
-        if (kind != ApprovalSheetNoticeKind.REJECTED) {
+        if (shouldAnnounceApprovalOutcome(kind)) {
             SpatialAgentCoordinator.announceApprovalOutcome(kind, latestLanguage)
         }
     }

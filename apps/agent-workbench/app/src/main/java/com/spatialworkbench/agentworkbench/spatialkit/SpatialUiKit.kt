@@ -14,6 +14,7 @@ import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -1146,6 +1147,7 @@ fun SpatialSegmentedControl(
                         shape = segShape,
                     )
                     .hoverable(interactionSource)
+                    .focusable(interactionSource = interactionSource)
                     .semantics(mergeDescendants = true) {
                         role = Role.Button
                         this.selected = selected
@@ -1191,9 +1193,11 @@ fun SpatialSegmentedControl(
  * a visible bottom indicator on the active tab. Uses the v2 control size matrix and motion tokens.
  *
  * Verification boundary: the pure resolvers ([SpatialPrimitiveSemantics.tab]) and the source
- * wiring are unit-tested, but the Compose runtime semantics tree (`Role.Tab` propagation, selected
- * state readback, indicator visibility at runtime) is NOT verified here — this module has no
- * `compose-ui-test` / Robolectric dependency. Runtime verification belongs to the WP-08 UI harness.
+ * wiring (including the explicit `focusable(interactionSource)` binding and 2 dp focus ring) are
+ * unit-tested, but the Compose runtime semantics tree (`Role.Tab` propagation, selected state
+ * readback, focus traversal, indicator visibility at runtime) is NOT verified here — this module
+ * has no `compose-ui-test` / Robolectric dependency. Runtime verification belongs to the WP-08
+ * UI harness.
  */
 @Composable
 fun SpatialTabs(
@@ -1246,6 +1250,7 @@ fun SpatialTabs(
                 modifier = (if (fillWidth) Modifier.weight(1f) else Modifier)
                     .heightIn(min = control.heightDp.dp)
                     .hoverable(interactionSource)
+                    .focusable(enabled = tabState.enabled, interactionSource = interactionSource)
                     .selectable(
                         selected = tabState.semanticsSelected,
                         interactionSource = interactionSource,

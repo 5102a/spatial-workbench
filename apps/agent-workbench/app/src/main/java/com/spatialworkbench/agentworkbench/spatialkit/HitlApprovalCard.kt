@@ -8,7 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -27,6 +27,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pico.spatial.ui.design.Text
@@ -514,6 +515,7 @@ fun HitlApprovalCard(
                         color = riskColor.rgba.toComposeColor(),
                         style = metaStyle,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 Box(
@@ -538,6 +540,7 @@ fun HitlApprovalCard(
                         color = statusColor.rgba.toComposeColor(),
                         style = metaStyle,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -578,6 +581,7 @@ fun HitlApprovalCard(
                     color = colors.muted.rgba.toComposeColor(),
                     style = metaStyle,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = currentRequest.commandPreview,
@@ -713,7 +717,7 @@ private fun ApprovalActionButton(
     )
     Box(
         modifier = Modifier
-            .height(HitlApprovalSpec.actionButtonHeightDp.dp)
+            .heightIn(min = HitlApprovalSpec.actionButtonHeightDp.dp)
             .clip(shape)
             .background(borderColor.rgba.toComposeColor(alphaScale = backgroundAlpha))
             .border(
@@ -733,7 +737,8 @@ private fun ApprovalActionButton(
             text = label,
             color = textColor.rgba.toComposeColor(),
             style = buttonStyle,
-            maxLines = 1,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

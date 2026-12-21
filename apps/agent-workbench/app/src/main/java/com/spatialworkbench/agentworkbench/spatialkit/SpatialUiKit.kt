@@ -14,6 +14,7 @@ import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
@@ -64,6 +66,7 @@ import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -856,6 +859,7 @@ fun SpatialLoadingPill(
             color = colors.fg.toComposeColor(),
             style = SpatialTypography.buttonCompact,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -1034,6 +1038,7 @@ fun SpatialGlassButton(
                 color = textColor,
                 style = SpatialPrimitiveTokens.controlTextStyle(control),
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -1053,12 +1058,14 @@ fun SpatialSegmentedControl(
     compact: Boolean = false,
     fillWidth: Boolean = false,
     size: SpatialControlSizeV2? = null,
+    scrollable: Boolean = true,
 ) {
     if (options.isEmpty()) return
     val v2 = LocalSpatialV2Tokens.current
     val colors = v2.colors
     val reducedMotion = LocalSpatialReducedMotion.current
     val control = size?.let { SpatialPrimitiveTokens.control(it) } ?: SpatialPrimitiveTokens.controlFor(compact)
+    val scrollState = rememberScrollState()
     val accent = colors.accent.toComposeColor()
     val eyeCursorEnabled = LocalEyeGazeCursorEnabled.current
     val trackCorner = if (control.cornerRadiusDp < 100) (control.cornerRadiusDp + 4).dp else control.cornerRadiusDp.dp
@@ -1083,7 +1090,14 @@ fun SpatialSegmentedControl(
             .clip(trackShape)
             .background(trackBg)
             .border(0.85.dp, colors.border.toComposeColor(alphaScale = 0.52f), trackShape)
-            .padding(3.dp),
+            .padding(3.dp)
+            .then(
+                if (scrollable && !fillWidth) {
+                    Modifier.horizontalScroll(scrollState)
+                } else {
+                    Modifier
+                },
+            ),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1176,6 +1190,7 @@ fun SpatialSegmentedControl(
                     color = textColor,
                     style = SpatialPrimitiveTokens.controlTextStyle(control),
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(
                         horizontal = control.horizontalPaddingDp.dp,
                         vertical = SpatialDesignTokensV2.spacing.scaleDp.first().dp,
@@ -1210,6 +1225,7 @@ fun SpatialTabs(
     modifier: Modifier = Modifier,
     size: SpatialControlSizeV2 = SpatialControlSizeV2.MD,
     fillWidth: Boolean = false,
+    scrollable: Boolean = true,
 ) {
     if (options.isEmpty()) return
     val v2 = LocalSpatialV2Tokens.current
@@ -1218,9 +1234,17 @@ fun SpatialTabs(
     val control = SpatialPrimitiveTokens.control(size)
     val accent = colors.accent.toComposeColor()
     val focusShape = RoundedCornerShape(control.cornerRadiusDp.dp)
+    val scrollState = rememberScrollState()
     Row(
         modifier = modifier
             .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
+            .then(
+                if (scrollable && !fillWidth) {
+                    Modifier.horizontalScroll(scrollState)
+                } else {
+                    Modifier
+                },
+            )
             .selectableGroup(),
         horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1280,6 +1304,7 @@ fun SpatialTabs(
                     color = contentColor,
                     style = SpatialPrimitiveTokens.controlTextStyle(control),
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(
                         horizontal = control.horizontalPaddingDp.dp,
                         vertical = SpatialDesignTokensV2.spacing.scaleDp.first().dp,
@@ -1460,6 +1485,7 @@ fun SpatialGhostIconButton(
                 color = textColor,
                 style = SpatialPrimitiveTokens.controlTextStyle(control),
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -1591,6 +1617,7 @@ fun SpatialToggleRow(
                     color = colors.fg.toComposeColor(),
                     style = SpatialPrimitiveTokens.controlTextStyle(control),
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 if (!subtitle.isNullOrBlank()) {
                     Text(
@@ -1598,6 +1625,7 @@ fun SpatialToggleRow(
                         color = colors.fg2.toComposeColor(),
                         style = SpatialTypography.badge,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -1647,6 +1675,7 @@ fun SpatialSectionHeader(
             color = colors.fg2.toComposeColor(alphaScale = 0.86f),
             style = SpatialTypography.badge,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
         Box(
             modifier = Modifier
@@ -1766,6 +1795,7 @@ fun SpatialThemeSwatchItem(
                 color = if (selected) colors.fg.toComposeColor() else colors.fg2.toComposeColor(),
                 style = SpatialTypography.meta,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -1817,6 +1847,7 @@ fun SpatialStatusTag(
             color = colors.fg.toComposeColor(),
             style = SpatialTypography.badge,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

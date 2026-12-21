@@ -677,6 +677,7 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
                                     .indexOf(aetherState.qualityPreset)
                                     .coerceAtLeast(0),
                                 compact = true,
+                                scrollable = false,
                                 onSelect = { idx ->
                                     aetherSlot?.updateQuality(
                                         AetherTargetValidator.QUALITY_PRESETS[idx],

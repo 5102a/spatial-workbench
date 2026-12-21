@@ -3,12 +3,12 @@ package com.spatialworkbench.agentworkbench.spatialkit
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -24,6 +24,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pico.spatial.ui.design.Text
@@ -257,9 +258,11 @@ fun SpatialErrorBanner(
                         color = accent.rgba.toComposeColor(),
                         style = metaStyle,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 Text(
+                    modifier = Modifier.weight(1f),
                     text = model.title,
                     color = colors.fg.rgba.toComposeColor(),
                     style = titleStyle,
@@ -277,7 +280,9 @@ fun SpatialErrorBanner(
 
         if (model.actions.isNotEmpty()) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(siblingGap),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -326,7 +331,7 @@ private fun ErrorBannerActionButton(
     )
     Box(
         modifier = Modifier
-            .height(SpatialErrorBannerSpec.actionButtonHeightDp.dp)
+            .heightIn(min = SpatialErrorBannerSpec.actionButtonHeightDp.dp)
             .clip(shape)
             .background(borderColor.rgba.toComposeColor(alphaScale = backgroundAlpha))
             .border(
@@ -347,6 +352,7 @@ private fun ErrorBannerActionButton(
             color = textColor.rgba.toComposeColor(),
             style = buttonStyle,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

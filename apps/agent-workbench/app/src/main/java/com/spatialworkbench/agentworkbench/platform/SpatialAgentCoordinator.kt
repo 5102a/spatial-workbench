@@ -45,6 +45,9 @@ import com.spatialworkbench.agentcore.loop.SpokenSpeechRewriter
 import com.spatialworkbench.agentcore.security.ExecutionContext
 import com.spatialworkbench.agentcore.security.SensitiveRedactor
 import com.spatialworkbench.agentcore.loop.WakeDecisionClassifier
+import com.spatialworkbench.agentworkbench.content.ApprovalSheetNoticeKind
+import com.spatialworkbench.agentworkbench.content.ApprovalSheetSpec
+import com.spatialworkbench.agentworkbench.content.SpatialApprovalController
 import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialWorkspaceStore
 import com.spatialworkbench.agentworkbench.spatialkit.openPicoInteractionModeDialog
@@ -580,6 +583,43 @@ object SpatialAgentCoordinator {
     internal val auditLogger: TamperEvidentAuditLogger
         get() = securityWiring.auditLogger
 
+    private val approvalSheetControllerLock = Any()
+
+    @Volatile
+    private var approvalSheetControllerRef: SpatialApprovalController? = null
+
+    /**
+     * Returns the single trusted host approval controller bound to the current real
+     * [ApprovalBroker]. Recreated lazily if the security wiring is replaced during init.
+     */
+    internal fun approvalSheetController(): SpatialApprovalController {
+        approvalSheetControllerRef?.let { return it }
+        return synchronized(approvalSheetControllerLock) {
+            approvalSheetControllerRef?.let { return@synchronized it }
+            SpatialApprovalController(broker = securityWiring.approvalBroker)
+                .also { approvalSheetControllerRef = it }
+        }
+    }
+
+    /**
+     * Announces a denied or timed-out approval through the existing chat feed and optional TTS
+     * path. Never mints or submits an approval decision.
+     */
+    fun announceApprovalOutcome(kind: ApprovalSheetNoticeKind, language: ResolvedLanguage) {
+        val text = ApprovalSheetSpec.noticeText(kind, language)
+        appendChat(
+            AgentChatEntry(
+                role = AgentMessageRole.SYSTEM,
+                text = text,
+                meta = "HITL",
+            ),
+        )
+        val settings = _state.value.settings
+        if (settings.ttsReplyEnabled) {
+            voiceAssistant?.speakSummary(text, settings, language.bcp47Tag)
+        }
+    }
+
     private fun initializeSecurityWiring(context: Context) {
         val auditDir = File(context.filesDir, "security-audit")
         val fileSink: AuditLogSink = runCatching {
@@ -605,6 +645,7 @@ object SpatialAgentCoordinator {
                 auditSink = UnavailableAuditSink(err),
             )
         }
+        approvalSheetControllerRef = null
     }
 
     private val rewriterAiClient: HttpPiAiClient = HttpPiAiClient()

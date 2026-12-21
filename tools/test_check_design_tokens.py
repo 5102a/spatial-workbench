@@ -238,6 +238,49 @@ class RepositoryPassTests(CheckerTestCase):
             [(1, "Color.Red")],
         )
 
+    def test_scanner_detects_chained_companion_named_colors_and_preserves_exclusions(self):
+        root = self.make_temp_root(copy_default_whitelist=False)
+        self.write_text(
+            root / "apps/demo/src/main/Chained.kt",
+            'package demo\n'
+            'val a = Color.Companion.White\n'
+            'val b = Color.Companion.Black\n'
+            'val c = Color . Companion . Transparent\n'
+            'val d = Color.Companion.White.copy(alpha = 0.5f)\n'
+            'val e = Color.Companion\n'
+            'val f = Color.copy(alpha = 0.5f)\n'
+            'val g = Color.red\n'
+            'val h = MyColor.Red\n'
+            'val i = MyColor.Companion.White\n'
+            '// Color.Companion.White\n'
+            '/* Color.Companion.Black */\n'
+            'val s1 = "Color.Companion.White"\n'
+            'val s2 = """Color.Companion.Black"""\n'
+            'val t1 = "${Color.Companion.White}"\n',
+        )
+        self.write_text(
+            root / "apps/demo/src/main/Legacy.java",
+            "class Legacy { Object c = Color.Companion.White; }\n",
+        )
+        failures = []
+        scan = self.checker.scan_hardcoded_colors(root / "apps", root, failures)
+        self.assertEqual(failures, [])
+        self.assertEqual(scan["scannedFiles"], 2)
+        self.assertEqual(
+            scan["byPattern"],
+            {"color_int": 0, "rgba_literal": 0, "hex_literal": 0, "named_color": 4},
+        )
+        named = [item for item in scan["occurrences"] if item["pattern"] == "named_color"]
+        self.assertEqual(
+            [(item["file"], item["line"], item["column"], item["literal"]) for item in named],
+            [
+                ("apps/demo/src/main/Chained.kt", 2, 9, "Color.White"),
+                ("apps/demo/src/main/Chained.kt", 3, 9, "Color.Black"),
+                ("apps/demo/src/main/Chained.kt", 4, 9, "Color.Transparent"),
+                ("apps/demo/src/main/Chained.kt", 5, 9, "Color.White"),
+            ],
+        )
+
 
 class TokenMutationTests(CheckerTestCase):
     def test_kotlin_color_and_alpha_mutations_fail(self):
@@ -628,6 +671,54 @@ class ColorGateTests(CheckerTestCase):
             payload, "stale_whitelist_entry", path=f"whitelist:{FIXTURE_FILE}:Color.White"
         )
         self.write_text(fixture, "val c = Color.White\nval d = Color.Black\n")
+        self.write_json(
+            root / WHITELIST_RELATIVE,
+            self.single_whitelist_entry({"Color.White": 1}),
+        )
+        code, payload = self.invoke("--root", root, "--today", "2027-03-30", "--json")
+        self.assertEqual(code, 1)
+        violations = [
+            item for item in payload["hardcodedColors"]["violations"]
+            if item["code"] == "hardcoded_color_unwaived"
+        ]
+        self.assertEqual(len(violations), 1)
+        self.assertEqual(violations[0]["pattern"], "named_color")
+        self.assertEqual(violations[0]["literal"], "Color.Black")
+        self.assertEqual(violations[0]["waiver"], "none")
+
+    def test_chained_companion_named_color_whitelist_stale_and_unwaived_json(self):
+        root = self.make_temp_root(copy_default_whitelist=False)
+        fixture = root / FIXTURE_FILE
+        self.write_text(fixture, "val c = Color.Companion.White\n")
+        self.write_json(
+            root / WHITELIST_RELATIVE,
+            self.single_whitelist_entry({"Color.White": 1}),
+        )
+        code, payload = self.invoke("--root", root, "--today", "2027-03-30", "--json")
+        self.assertEqual(code, 0, payload["failures"])
+        colors = payload["hardcodedColors"]
+        self.assertEqual(colors["baselineCount"], 1)
+        self.assertEqual(colors["waivedCount"], 1)
+        self.assertEqual(colors["byPattern"]["named_color"], 1)
+        self.assertEqual(colors["occurrences"][0]["pattern"], "named_color")
+        self.assertEqual(colors["occurrences"][0]["literal"], "Color.White")
+        self.write_json(
+            root / WHITELIST_RELATIVE,
+            self.single_whitelist_entry({"Color.White": 2}),
+        )
+        code, payload = self.invoke("--root", root, "--today", "2027-03-30", "--json")
+        self.assertEqual(code, 1)
+        self.assert_has_failure(
+            payload, "stale_whitelist_entry", path=f"whitelist:{FIXTURE_FILE}:Color.White"
+        )
+        self.assertEqual(
+            payload["hardcodedColors"]["staleWhitelistEntries"],
+            [{"file": FIXTURE_FILE, "literal": "Color.White", "allowed": 2, "actual": 1}],
+        )
+        self.write_text(
+            fixture,
+            "val c = Color.Companion.White\nval d = Color.Companion.Black\n",
+        )
         self.write_json(
             root / WHITELIST_RELATIVE,
             self.single_whitelist_entry({"Color.White": 1}),

@@ -157,7 +157,7 @@ class SpatialErrorBannerTest {
         assertTrue(source.contains("actionHandler.invoke(action.kind)"))
         assertFalse(source.contains("onAction(action.kind)"))
         assertTrue(
-            source.contains(".height(SpatialErrorBannerSpec.actionButtonHeightDp.dp)"),
+            source.contains(".heightIn(min = SpatialErrorBannerSpec.actionButtonHeightDp.dp)"),
         )
         assertEquals(32, SpatialErrorBannerSpec.actionButtonHeightDp)
         assertEquals(

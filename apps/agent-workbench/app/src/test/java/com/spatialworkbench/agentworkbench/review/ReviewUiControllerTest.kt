@@ -1,5 +1,6 @@
 package com.spatialworkbench.agentworkbench.review
 
+import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
 import java.io.File
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
@@ -551,6 +552,105 @@ class ReviewUiControllerTest {
         } finally {
             dir.toFile().deleteRecursively()
         }
+    }
+
+    @Test
+    fun englishWireErrorNoticesLocalizeModelDetailAndPreserveErrorState() {
+        val workspace = ReviewFixtures.workspaceWithTwoVersions()
+        val remoteWork = WorkRecord(
+            workId = "work-remote",
+            title = "远端任务作品",
+            versions = listOf(ReviewFixtures.remoteVersion("work-remote", "work-remote@v1")),
+        )
+        assertTrue(workspace.registerWork(remoteWork) is WorkRegistrationResult.Accepted)
+        val missingWork = WorkRecord(
+            workId = "work-missing",
+            title = "缺失版本作品",
+            versions = listOf(
+                ReviewFixtures.localVersion(
+                    workId = "work-missing",
+                    versionId = "work-missing@v1",
+                    versionNumber = 1,
+                    availability = VersionAvailability.MISSING,
+                ),
+            ),
+        )
+        assertTrue(workspace.registerWork(missingWork) is WorkRegistrationResult.Accepted)
+        val han = Regex("\\p{IsHan}")
+        val enUi = ReviewWorkspaceUiController(workspace = workspace, language = ResolvedLanguage.EN_US)
+
+        assertTrue(enUi.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1))
+        assertFalse(enUi.openVersion("work-remote", "work-remote@v1"))
+        val remoteNotice = enUi.uiState.notice!!
+        assertTrue(remoteNotice.isError)
+        assertTrue(remoteNotice.message.contains(ReviewOpenError.REMOTE_TASK_NOT_CONNECTED.wireId))
+        assertFalse(han.containsMatchIn(remoteNotice.message))
+        assertEquals(ReviewFixtures.VERSION_V1, enUi.uiState.selectedVersionId)
+        assertEquals(listOf(ReviewFixtures.VERSION_V1), enUi.uiState.viewedVersionIds)
+
+        assertFalse(enUi.openVersion("work-missing", "work-missing@v1"))
+        val missingNotice = enUi.uiState.notice!!
+        assertTrue(missingNotice.isError)
+        assertTrue(missingNotice.message.contains(ReviewOpenError.SOURCE_UNAVAILABLE.wireId))
+        assertFalse(han.containsMatchIn(missingNotice.message))
+
+        assertFalse(enUi.openVersion("work-unknown", ReviewFixtures.VERSION_V1))
+        val unknownNotice = enUi.uiState.notice!!
+        assertTrue(unknownNotice.isError)
+        assertTrue(unknownNotice.message.contains(ReviewOpenError.WORK_NOT_FOUND.wireId))
+        assertFalse(han.containsMatchIn(unknownNotice.message))
+
+        enUi.setCursor(6_000L, isPaused = true)
+        enUi.updateDraftText("English issue")
+        assertFalse(enUi.submitIssue())
+        val timeNotice = enUi.uiState.notice!!
+        assertTrue(timeNotice.isError)
+        assertTrue(timeNotice.message.contains(IssueInputError.TIME_OUT_OF_RANGE.wireId))
+        assertFalse(han.containsMatchIn(timeNotice.message))
+        val pending = enUi.uiState.pendingCorrection
+        assertNotNull(pending)
+        assertEquals(IssueInputError.TIME_OUT_OF_RANGE, pending!!.error)
+        assertEquals(4_000L, pending.suggestedTimeMs)
+
+        assertTrue(enUi.applyPendingCorrection())
+        assertTrue(enUi.submitIssue())
+        val savedNotice = enUi.uiState.notice!!
+        assertFalse(savedNotice.isError)
+        assertFalse(han.containsMatchIn(savedNotice.message))
+
+        assertFalse(enUi.submitChangeRequest())
+        val issuesRequired = enUi.uiState.notice!!
+        assertTrue(issuesRequired.isError)
+        assertTrue(issuesRequired.message.contains(ChangeRequestError.ISSUES_REQUIRED.wireId))
+        assertFalse(han.containsMatchIn(issuesRequired.message))
+
+        enUi.toggleIssueChecked("issue-1")
+        enUi.updateRoundId("round-1")
+        assertTrue(enUi.submitChangeRequest())
+        assertFalse(enUi.attachTargetVersion(ReviewFixtures.VERSION_V1))
+        val attachNotice = enUi.uiState.notice!!
+        assertTrue(attachNotice.isError)
+        assertTrue(attachNotice.message.contains(ChangeRequestError.TARGET_VERSION_SAME_AS_SOURCE.wireId))
+        assertFalse(han.containsMatchIn(attachNotice.message))
+        val request = enUi.uiState.changeRequests.single()
+        assertEquals(ChangeRequestStatus.WAITING_FOR_NEW_VERSION, request.status)
+        assertNull(request.targetVersionId)
+        assertNull(request.comparison)
+
+        enUi.setLanguage(ResolvedLanguage.ZH_CN)
+        val zhRendered = enUi.uiState.notice!!
+        assertTrue(zhRendered.isError)
+        assertTrue(zhRendered.message.contains("目标版本不能与源版本相同"))
+
+        val zhUi = ReviewWorkspaceUiController(workspace = ReviewFixtures.workspaceWithTwoVersions())
+        assertTrue(zhUi.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1))
+        zhUi.setCursor(6_000L, isPaused = true)
+        zhUi.updateDraftText("中文意见")
+        assertFalse(zhUi.submitIssue())
+        assertEquals(
+            "time_out_of_range: 时间点 6000ms 超出时长 4000ms",
+            zhUi.uiState.notice!!.message,
+        )
     }
 
     @Test

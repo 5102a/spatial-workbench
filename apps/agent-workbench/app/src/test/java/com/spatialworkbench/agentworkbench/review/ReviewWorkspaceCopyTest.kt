@@ -215,6 +215,159 @@ class ReviewWorkspaceCopyTest {
     }
 
     @Test
+    fun comparisonAlignmentNoticeNeverFallsBackToModelFreeText() {
+        val exact = VersionComparison(
+            beforeVersionId = "v1",
+            afterVersionId = "v2",
+            durationBeforeMs = 4_000L,
+            durationAfterMs = 4_000L,
+            durationDeltaMs = 0L,
+            timeAlignment = TimeAlignment.EXACT,
+            alignmentNotice = "模型自由文本：时长由 4000ms 变为 5000ms，时间点不能直接对齐",
+            widthChanged = false,
+            heightChanged = false,
+            frameCountChanged = false,
+            sampleCount = 4,
+            changedSampleIndices = emptyList(),
+            unchangedSampleCount = 4,
+            digest = "abcdef0123456789ffff",
+        )
+        assertNull(zh.comparisonAlignmentNotice(exact))
+        assertNull(en.comparisonAlignmentNotice(exact))
+
+        val durationChanged = exact.copy(
+            durationAfterMs = 5_000L,
+            durationDeltaMs = 1_000L,
+            timeAlignment = TimeAlignment.UNAVAILABLE_DURATION_CHANGED,
+            alignmentNotice = "模型自由文本",
+        )
+        assertEquals(
+            "时长由 4000ms 变为 5000ms，时间点不能直接对齐",
+            zh.comparisonAlignmentNotice(durationChanged),
+        )
+        val enNotice = en.comparisonAlignmentNotice(durationChanged)
+        assertNotNull(enNotice)
+        assertFalse(han.containsMatchIn(enNotice!!))
+        assertTrue(enNotice.contains("Duration changed from 4000ms to 5000ms"))
+        assertFalse(enNotice.contains("模型自由文本"))
+    }
+
+    @Test
+    fun persistedExactComparisonWithModelNoticeDoesNotLeakIntoUiCopy() {
+        val workspace = ReviewFixtures.workspaceWithTwoVersions()
+        assertTrue(
+            workspace.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1) is ReviewOpenResult.Opened,
+        )
+        val cursor = PauseCursor(ReviewFixtures.VERSION_V1, 1_000L, isPaused = true)
+        val submitted = workspace.submitIssue(
+            IssueDraft(
+                versionId = ReviewFixtures.VERSION_V1,
+                timeMs = 1_000L,
+                spatial = null,
+                text = "issue",
+            ),
+            cursor,
+        )
+        assertTrue(submitted is IssueSubmitResult.Accepted)
+        assertTrue(
+            workspace.submitChangeRequest("round-1", listOf("issue-1")) is ChangeRequestSubmitResult.Accepted,
+        )
+        val request = workspace.changeRequests().single()
+        assertTrue(
+            workspace.attachTargetVersion(request.requestId, ReviewFixtures.VERSION_V2) is
+                ChangeRequestAttachResult.Attached,
+        )
+        val persisted = workspace.toJson()
+        assertTrue(persisted.contains("\"timeAlignment\":\"unavailable_duration_changed\""))
+        val tampered = persisted
+            .replace("\"timeAlignment\":\"unavailable_duration_changed\"", "\"timeAlignment\":\"exact\"")
+            .replace(
+                "\"alignmentNotice\":\"时长由 4000ms 变为 5000ms，时间点不能直接对齐\"",
+                "\"alignmentNotice\":\"模型自由文本\"",
+            )
+        val decoded = ReviewWorkspace.fromJson(tampered)
+        assertNotNull(decoded)
+        val comparison = decoded!!.changeRequests().single().comparison
+        assertNotNull(comparison)
+        assertEquals(TimeAlignment.EXACT, comparison!!.timeAlignment)
+        assertEquals("模型自由文本", comparison.alignmentNotice)
+        assertNull(zh.comparisonAlignmentNotice(comparison))
+        assertNull(en.comparisonAlignmentNotice(comparison))
+    }
+
+    @Test
+    fun englishWireErrorsLocalizeChineseModelDetailWithoutDroppingCodes() {
+        val wireIds = listOf(
+            "task_not_found",
+            "remote_task_not_connected",
+            "work_not_found",
+            "version_not_found",
+            "version_not_in_work",
+            "source_unavailable",
+            "invalid_work",
+            "duplicate_work_id",
+            "duplicate_version_id",
+            "task_id_required",
+            "task_duplicate",
+            "origin_not_local_synthetic",
+            "version_required",
+            "version_not_selected",
+            "issue_version_mismatch",
+            "unknown_version",
+            "remote_version_not_connected",
+            "cursor_version_mismatch",
+            "not_paused",
+            "negative_time",
+            "time_out_of_range",
+            "location_required",
+            "empty_text",
+            "non_finite_coordinate",
+            "point_out_of_bounds",
+            "region_out_of_bounds",
+            "region_invalid",
+            "issue_id_invalid",
+            "duplicate_issue_id",
+            "issue_not_found",
+            "no_selected_version",
+            "round_id_required",
+            "issues_required",
+            "unknown_issue",
+            "duplicate_issue_ids",
+            "request_not_found",
+            "source_version_not_found",
+            "target_version_not_found",
+            "target_version_wrong_work",
+            "target_version_same_as_source",
+            "target_version_unavailable",
+            "version_unavailable",
+            "human_trigger_required",
+            "explicit_confirmation_required",
+            "empty_report_id",
+            "empty_report_summary",
+            "duplicate_report_id",
+        )
+        val chineseDetail = "模型层中文详情：版本 work-demo@v1 不可访问（missing）"
+        wireIds.forEach { wireId ->
+            assertEquals("$wireId: $chineseDetail", zh.wireError(wireId, chineseDetail))
+            val enMessage = en.wireError(wireId, chineseDetail)
+            assertTrue(enMessage, enMessage.startsWith("$wireId: "))
+            assertFalse("expected mapped detail for $wireId", enMessage.endsWith(": operation rejected"))
+            assertFalse("en wire error must not contain Chinese text: $enMessage", han.containsMatchIn(enMessage))
+            assertFalse(enMessage.contains(chineseDetail))
+        }
+        assertEquals(
+            "invalid_work: title must not be blank",
+            en.wireError("invalid_work", "title must not be blank"),
+        )
+        val unknown = en.wireError("future_error_code", chineseDetail)
+        assertTrue(unknown.startsWith("future_error_code: "))
+        assertFalse(han.containsMatchIn(unknown))
+        val unknownEmpty = en.wireError("future_error_code", "")
+        assertTrue(unknownEmpty.startsWith("future_error_code: "))
+        assertFalse(han.containsMatchIn(unknownEmpty))
+    }
+
+    @Test
     fun controllerNoticesAndBoundaryActionsLocalizeWithoutResettingState() {
         val workspace = ReviewFixtures.workspaceWithTwoVersions()
         val controller = ReviewWorkspaceUiController(

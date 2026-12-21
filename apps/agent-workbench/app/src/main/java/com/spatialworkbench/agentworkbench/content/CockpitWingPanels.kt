@@ -12,7 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -32,6 +32,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.material.backgroundMaterial
@@ -151,6 +152,7 @@ fun FlagshipTopStatusPill(
                 color = colors.fg.toComposeColor(),
                 style = SpatialTypography.buttonCompact,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         } else {
             SpatialStatusDot(color = healthColor, sizeDp = 7.dp)
@@ -164,12 +166,14 @@ fun FlagshipTopStatusPill(
                 color = colors.fg.toComposeColor(),
                 style = SpatialTypography.buttonCompact,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = "· ${if (isZh) "运行" else "Active"} ${summary.runningAgents} · ${if (isZh) "待批" else "Pending"} ${summary.pendingApprovals}",
                 color = colors.fg2.toComposeColor(),
                 style = SpatialTypography.meta,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -245,6 +249,7 @@ fun FlagshipWingSlotPanel(
                 color = colors.fg.toComposeColor(),
                 style = SpatialTypography.sectionTitle,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Row(
                 horizontalArrangement = Arrangement.spacedBy(spacing.scaleDp.first().dp),
@@ -367,6 +372,7 @@ private fun AgentQueueWingContent(
                 color = colors.fg2.toComposeColor(),
                 style = SpatialTypography.meta,
                 maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
             SpatialProgressBar(progress = progress, accent = accent)
             if (agent.status == AgentSessionStatus.AWAITING_APPROVAL) {
@@ -519,7 +525,7 @@ private fun PcStreamPreviewWingContent(
         onPopOutWindow = { onOpenAuxWindow(WorkspaceContainerId.AUX_LOG_PLANAR) },
         modifier = Modifier
             .fillMaxWidth()
-            .height(250.dp),
+            .heightIn(min = 200.dp, max = 250.dp),
     )
     SpatialGlassCard(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -686,6 +692,7 @@ private fun TelemetrySummaryWingContent(
             color = colors.fg2.toComposeColor(),
             style = SpatialTypography.meta,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
         SpacePlaybackPositionLine(state = state, isZh = isZh)
         Row(

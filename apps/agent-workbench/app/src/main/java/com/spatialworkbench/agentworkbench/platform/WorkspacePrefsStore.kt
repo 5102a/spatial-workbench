@@ -1,8 +1,11 @@
 package com.spatialworkbench.agentworkbench.platform
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.util.Log
 import com.spatialworkbench.agentworkbench.i18n.AppLanguage
+import com.spatialworkbench.agentworkbench.media.SavedPlaybackCodec
+import com.spatialworkbench.agentworkbench.media.SavedPlaybackState
 import com.spatialworkbench.agentworkbench.spatialkit.CenterDeckModule
 import com.spatialworkbench.agentworkbench.spatialkit.CustomLayoutCodec
 import com.spatialworkbench.agentworkbench.spatialkit.CustomLayoutConfig
@@ -15,6 +18,8 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
 import com.spatialworkbench.agentworkbench.spatialkit.WingSlotModule
 import com.spatialworkbench.agentworkbench.spatialkit.WorkspaceWindowTopology
+import com.spatialworkbench.agentworkbench.workspace.SpaceDecodeFailure
+import com.spatialworkbench.agentworkbench.workspace.SpaceSnapshot
 import com.spatialworkbench.agentworkbench.workspace.StreamControlMode
 import com.spatialworkbench.agentworkbench.workspace.WorkspacePreset
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
@@ -59,6 +64,7 @@ object WorkspacePrefsStore {
     private const val KEY_AETHER_RELAY_URL = "aether_relay_url"
     private const val KEY_AETHER_AUTO_CONNECT = "aether_auto_connect"
     private const val KEY_AETHER_AUTOPAIR_MTIME = "aether_autopair_mtime"
+    private const val KEY_CINEMA_MEDIA_SNAPSHOT = "cinema_media_snapshot_v1"
     private const val AUTOPAIR_FILENAME = "aether_autopair.json"
 
     data class RestoredAetherTarget(
@@ -96,6 +102,7 @@ object WorkspacePrefsStore {
         val streamControlMode: StreamControlMode,
         val longPinchRightClickEnabled: Boolean,
         val hybridOverlayMode: Boolean,
+        val savedPlayback: SavedPlaybackState? = null,
     )
 
     fun load(context: Context): RestoredPrefs {
@@ -148,6 +155,7 @@ object WorkspacePrefsStore {
             ?: StreamControlMode.EYE_GAZE_PINCH
         val longPinchRight = prefs.getBoolean(KEY_LONG_PINCH_RIGHT_CLICK, true)
         val hybridOverlay = prefs.getBoolean(KEY_HYBRID_OVERLAY_MODE, false)
+        val savedPlayback = SavedPlaybackCodec.decode(prefs.getString(KEY_CINEMA_MEDIA_SNAPSHOT, null))
         return RestoredPrefs(
             language = lang,
             theme = theme,
@@ -175,6 +183,7 @@ object WorkspacePrefsStore {
             streamControlMode = controlMode,
             longPinchRightClickEnabled = longPinchRight,
             hybridOverlayMode = hybridOverlay,
+            savedPlayback = savedPlayback,
         )
     }
 
@@ -206,6 +215,14 @@ object WorkspacePrefsStore {
             .putBoolean(KEY_LONG_PINCH_RIGHT_CLICK, state.longPinchRightClickEnabled)
             .putBoolean(KEY_HYBRID_OVERLAY_MODE, state.hybridOverlayMode)
             .apply {
+                val encodedPlayback = com.spatialworkbench.agentworkbench.media.CinemaPlaybackMapping
+                    .savedFromPlayback(state.cinemaState)
+                    ?.let(SavedPlaybackCodec::encode)
+                if (encodedPlayback != null) {
+                    putString(KEY_CINEMA_MEDIA_SNAPSHOT, encodedPlayback)
+                } else {
+                    remove(KEY_CINEMA_MEDIA_SNAPSHOT)
+                }
                 if (state.wingCurveDegreesOverride != null) {
                     putFloat(KEY_WING_CURVE_DEG, state.wingCurveDegreesOverride!!)
                 } else {
@@ -284,6 +301,53 @@ object WorkspacePrefsStore {
             if (parsed != null) return parsed
         }
         return null
+    }
+
+    /**
+     * Persists a leave snapshot under versioned keys without touching any other preference.
+     * Incomplete snapshots are rejected fail-closed so a corrupt capture never replaces a
+     * previously valid leave snapshot.
+     */
+    internal fun saveSpaceSnapshot(prefs: SharedPreferences, snapshot: SpaceSnapshot) {
+        if (!snapshot.isComplete) return
+        prefs.edit()
+            .putInt(SpaceSnapshotPrefsCodec.KEY_VERSION, SpaceSnapshotPrefsCodec.VERSION)
+            .putString(SpaceSnapshotPrefsCodec.KEY_PAYLOAD, SpaceSnapshotPrefsCodec.encode(snapshot))
+            .apply()
+    }
+
+    /**
+     * Reads the versioned leave snapshot. Missing storage is [SpaceSnapshotLoadResult.Absent];
+     * corrupt, legacy-version or incomplete records degrade without throwing and without
+     * modifying stored preferences.
+     */
+    internal fun loadSpaceSnapshot(prefs: SharedPreferences): SpaceSnapshotLoadResult = runCatching {
+        val version = if (prefs.contains(SpaceSnapshotPrefsCodec.KEY_VERSION)) {
+            prefs.getInt(SpaceSnapshotPrefsCodec.KEY_VERSION, -1)
+        } else {
+            null
+        }
+        val payload = if (prefs.contains(SpaceSnapshotPrefsCodec.KEY_PAYLOAD)) {
+            prefs.getString(SpaceSnapshotPrefsCodec.KEY_PAYLOAD, null)
+        } else {
+            null
+        }
+        SpaceSnapshotPrefsCodec.decode(version, payload)
+    }.getOrElse {
+        SpaceSnapshotLoadResult.Degraded(SpaceDecodeFailure.MALFORMED)
+    }
+
+    fun saveSpaceSnapshot(context: Context, snapshot: SpaceSnapshot) {
+        saveSpaceSnapshot(
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+            snapshot,
+        )
+    }
+
+    fun loadSpaceSnapshot(context: Context): SpaceSnapshotLoadResult = runCatching {
+        loadSpaceSnapshot(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+    }.getOrElse {
+        SpaceSnapshotLoadResult.Degraded(SpaceDecodeFailure.MALFORMED)
     }
 
     /** Persists non-secret AetherDesk target coordinates (tokens are intentionally never stored). */

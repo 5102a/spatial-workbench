@@ -47,16 +47,16 @@ class DevToolsWindowTest {
 
     @Test
     fun telemetryTypographyAndTabularSettingsComeFromV2Tokens() {
-        val token = DevToolsDiagnosticsSpec.telemetryTypography
-        assertEquals(SpatialDesignTokensV2.typographyAndroidPico.telemetryMono, token)
+        val token = SpatialDesignTokensV2.typographyAndroidPico.telemetryMono
         assertTrue(token.usesMonospace)
         assertTrue(token.tabularNums)
         assertEquals(11f, SpatialDesignTokensV2.typography.telemetryMono.fontSizeSp, 0f)
         assertEquals(12.5f, token.fontSizeSp, 0f)
+        assertEquals(1.42f, token.lineHeightMultiplier, 0f)
+        assertEquals(-0.01f, token.letterSpacingEm, 0f)
 
         val style = DevToolsDiagnosticsSpec.telemetryStyle()
         assertEquals(FontFamily.Monospace, style.fontFamily)
-        assertEquals(DevToolsDiagnosticsSpec.TELEMETRY_FONT_FEATURE_SETTINGS, style.fontFeatureSettings)
         assertEquals("tnum", style.fontFeatureSettings)
         assertEquals(token.fontSizeSp, style.fontSize.value, 0f)
         assertEquals(token.fontSizeSp * token.lineHeightMultiplier, style.lineHeight.value, 0.01f)
@@ -121,16 +121,16 @@ class DevToolsWindowTest {
 
     @Test
     fun alwaysDarkRouteLogPaletteIsStableAcrossDualModes() {
-        val dark = DevToolsDiagnosticsSpec.routeLogPalette(SpatialDesignThemeV2.SPATIAL_DARK)
-        val light = DevToolsDiagnosticsSpec.routeLogPalette(SpatialDesignThemeV2.PORCELAIN_LIGHT)
+        val palette = DevToolsDiagnosticsSpec.routeLogPalette()
 
-        assertEquals(dark, light)
-        assertEquals(SpatialAlwaysDarkTokensV2.TELEMETRY_BG, dark.background)
-        assertEquals(SpatialDesignTokensV2.dark.colors.border, dark.border)
-        assertEquals(SpatialDesignTokensV2.dark.colors.muted, dark.muted)
-        assertEquals(SpatialDesignTokensV2.dark.colors.success, dark.delivered)
-        assertEquals(SpatialDesignTokensV2.dark.colors.danger, dark.failed)
-        assertNotEquals(SpatialDesignTokensV2.light.colors.bg, dark.background)
+        assertEquals(SpatialAlwaysDarkTokensV2.TELEMETRY_BG, palette.background)
+        assertEquals(SpatialDesignTokensV2.dark.colors.border, palette.border)
+        assertEquals(SpatialDesignTokensV2.dark.colors.muted, palette.muted)
+        assertEquals(SpatialDesignTokensV2.dark.colors.success, palette.delivered)
+        assertEquals(SpatialDesignTokensV2.dark.colors.danger, palette.failed)
+        assertNotEquals(SpatialDesignTokensV2.light.colors.bg, palette.background)
+        assertNotEquals(SpatialDesignTokensV2.light.colors.border, palette.border)
+        assertNotEquals(SpatialDesignTokensV2.light.colors.danger, palette.failed)
     }
 
     @Test
@@ -150,8 +150,9 @@ class DevToolsWindowTest {
             assertEquals(expected.getValue(themeId), v2Theme)
             assertEquals(v2Theme, tokens.theme)
             assertEquals(
-                DevToolsDiagnosticsSpec.routeLogPalette(v2Theme),
-                DevToolsDiagnosticsSpec.routeLogPalette(tokens.theme),
+                "legacy theme $themeId must keep an always-dark route log",
+                SpatialAlwaysDarkTokensV2.TELEMETRY_BG,
+                DevToolsDiagnosticsSpec.routeLogPalette().background,
             )
         }
     }

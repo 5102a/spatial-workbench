@@ -1,5 +1,6 @@
 package com.spatialworkbench.agentworkbench.content
 
+import android.os.Bundle
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -56,6 +57,7 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialGhostIconButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassCard
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialLayoutProfile
+import com.spatialworkbench.agentworkbench.spatialkit.SpaceReentryUiState
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialLoadingTask
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialPanelScaffold
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialProgressBar
@@ -78,6 +80,7 @@ import com.spatialworkbench.agentworkbench.spatialkit.openPicoSystemEnvironmentP
 import com.spatialworkbench.agentworkbench.spatialkit.spatialInteractiveHover
 import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
+import com.spatialworkbench.agentworkbench.workspace.SpaceWorkspaceBridge
 import com.spatialworkbench.agentworkbench.workspace.StageImmersionMode
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerForm
@@ -186,6 +189,7 @@ fun FlagshipWingSlotPanel(
     aetherHost: AetherPairedHostSummary,
     loadingTask: SpatialLoadingTask?,
     strings: WorkbenchStrings,
+    spaceReentry: SpaceReentryUiState = SpaceReentryUiState(),
     onSelectScene: (String) -> Unit,
     onSelectTheme: (SpatialUiThemeId) -> Unit,
     onSelectTopology: (WorkspaceWindowTopology) -> Unit,
@@ -293,6 +297,10 @@ fun FlagshipWingSlotPanel(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(spacing.bentoGridGapMobileDp.dp),
         ) {
+            SpaceReentryNoticeCard(
+                uiState = spaceReentry,
+                strings = strings,
+            )
             when (module) {
                 WingSlotModule.AGENT_QUEUE -> AgentQueueWingContent(state, strings, onApproveAgent)
                 WingSlotModule.ENVIRONMENT_CONTROLS -> ThreeAxisConfigWingContent(
@@ -568,6 +576,7 @@ private fun CinemaNowPlayingWingContent(
 ) {
     val colors = LocalSpatialV2Tokens.current.colors
     val cinema = state.cinemaState
+    val isZh = strings.language == ResolvedLanguage.ZH_CN
     SpatialGlassCard(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = cinema.activeTitle,
@@ -579,6 +588,7 @@ private fun CinemaNowPlayingWingContent(
             color = colors.fg2.toComposeColor(),
             style = SpatialTypography.meta,
         )
+        SpacePlaybackPositionLine(state = state, isZh = isZh)
         Row(horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp)) {
             SpatialGlassButton(
                 text = if (cinema.isPlaying) strings.pauseButton else strings.playButton,
@@ -598,6 +608,20 @@ private fun CinemaNowPlayingWingContent(
             )
         }
     }
+}
+
+@Composable
+private fun SpacePlaybackPositionLine(
+    state: WorkspaceState,
+    isZh: Boolean,
+) {
+    val checkpoint = SpaceWorkspaceBridge.capturePlayback(state) ?: return
+    val colors = LocalSpatialV2Tokens.current.colors
+    Text(
+        text = "${if (isZh) "播放位置" else "Playback"} ${formatSpacePlaybackPosition(checkpoint.positionMs, checkpoint.durationMs)}",
+        color = colors.fg2.toComposeColor(),
+        style = SpatialTypography.meta,
+    )
 }
 
 @Composable
@@ -663,6 +687,7 @@ private fun TelemetrySummaryWingContent(
             style = SpatialTypography.meta,
             maxLines = 1,
         )
+        SpacePlaybackPositionLine(state = state, isZh = isZh)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
@@ -736,6 +761,7 @@ fun DetachedWingWindow(side: WingSlotSide) {
     val state by SpatialWorkspaceStore.state.collectAsState()
     val loadingTask by SpatialWorkspaceStore.loadingTask.collectAsState()
     val aetherHost by SpatialWorkspaceStore.aetherHost.collectAsState()
+    val spaceReentry by SpatialWorkspaceStore.spaceReentry.collectAsState()
     val strings = remember(state.language) { WorkbenchLocalizer.stringsFor(state.language) }
     val navigator = LocalSpatialNavigator.current
     val coroutineScope = rememberCoroutineScope()
@@ -760,6 +786,7 @@ fun DetachedWingWindow(side: WingSlotSide) {
             aetherHost = aetherHost,
             loadingTask = loadingTask,
             strings = strings,
+            spaceReentry = spaceReentry,
             fillContainerWidth = true,
             docked = false,
             onSelectScene = { packId ->
@@ -784,7 +811,21 @@ fun DetachedWingWindow(side: WingSlotSide) {
                     labelZh = if (targetMode == StageImmersionMode.MIXED) "正在切换 MR 实景透视…" else "正在加载全景场景 · ${targetPack.nameZh}…",
                     labelEn = if (targetMode == StageImmersionMode.MIXED) "Switching to MR Passthrough…" else "Loading Scene · ${targetPack.nameEn}…",
                 )
+                val sceneState = SpatialWorkspaceStore.switchSpaceScene(
+                    targetSceneId = packId,
+                    pendingDecision = SpatialWorkspaceStore.pendingSpaceDecision(),
+                )
                 SpatialWorkspaceStore.dispatch(WorkspaceAction.SwitchSceneOnly(packId))
+                SpatialWorkspaceStore.spaceSceneActions(sceneState).forEach { sceneAction ->
+                    dispatchSpaceRestoreAction(
+                        action = sceneAction,
+                        dispatch = { SpatialWorkspaceStore.dispatch(it) },
+                        openWindowContainer = { baseId, tag ->
+                            navigator.openWindowContainer(baseId, tag, Bundle().apply { putInt("STREAM_INDEX", 1) })
+                        },
+                        closeWindowContainer = { baseId -> navigator.closeWindowContainer(baseId) },
+                    )
+                }
                 val style = if (targetMode == StageImmersionMode.MIXED) StageStyle.Mixed else StageStyle.Full
                 val stageId = if (targetMode == StageImmersionMode.MIXED) WorkspaceContainerId.MR_MIXED_STAGE else WorkspaceContainerId.IMMERSIVE_STAGE
                 coroutineScope.launch {

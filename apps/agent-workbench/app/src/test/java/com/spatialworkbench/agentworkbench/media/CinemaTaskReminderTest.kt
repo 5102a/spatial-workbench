@@ -409,6 +409,9 @@ class CinemaTaskReminderTest {
         )
         for (forbidden in listOf(
             "onApprove",
+            "onPublish",
+            "onSend",
+            "onDelete",
             "approveReminder",
             "HitlApproval",
             "WorkspaceAction",
@@ -473,11 +476,90 @@ class CinemaTaskReminderTest {
         assertTrue(engine.contains("fun dismissReminder("))
     }
 
-    private fun parameterNames(signature: String): List<String> =
-        Regex("""(?m)^\s*(?:(?:private|val)\s+)*([A-Za-z_]\w*)\s*:""")
-            .findAll(signature)
-            .map { it.groupValues[1] }
-            .toList()
+    private fun parameterNames(signature: String): List<String> {
+        val open = signature.indexOf('(')
+        if (open < 0) return emptyList()
+        val parameters = mutableListOf<String>()
+        val current = StringBuilder()
+        var parens = 0
+        var angles = 0
+        var braces = 0
+        var brackets = 0
+        var inString = false
+        var escaped = false
+        for (index in open + 1 until signature.length) {
+            val ch = signature[index]
+            if (inString) {
+                current.append(ch)
+                when {
+                    escaped -> escaped = false
+                    ch == '\\' -> escaped = true
+                    ch == '"' -> inString = false
+                }
+                continue
+            }
+            when (ch) {
+                '"' -> {
+                    inString = true
+                    current.append(ch)
+                }
+                '(' -> {
+                    parens += 1
+                    current.append(ch)
+                }
+                ')' -> {
+                    if (parens == 0) break
+                    parens -= 1
+                    current.append(ch)
+                }
+                '<' -> {
+                    angles += 1
+                    current.append(ch)
+                }
+                '>' -> {
+                    if (angles > 0) angles -= 1
+                    current.append(ch)
+                }
+                '{' -> {
+                    braces += 1
+                    current.append(ch)
+                }
+                '}' -> {
+                    if (braces > 0) braces -= 1
+                    current.append(ch)
+                }
+                '[' -> {
+                    brackets += 1
+                    current.append(ch)
+                }
+                ']' -> {
+                    if (brackets > 0) brackets -= 1
+                    current.append(ch)
+                }
+                ',' -> {
+                    if (parens == 0 && angles == 0 && braces == 0 && brackets == 0) {
+                        parameters += current.toString()
+                        current.setLength(0)
+                    } else {
+                        current.append(ch)
+                    }
+                }
+                else -> current.append(ch)
+            }
+        }
+        parameters += current.toString()
+        return parameters.mapNotNull { parameterName(it) }
+    }
+
+    private fun parameterName(parameter: String): String? {
+        val declaration = parameter.substringBefore('=').trim()
+        val colon = declaration.indexOf(':')
+        if (colon < 0) return null
+        return Regex("""([A-Za-z_]\w*)$""")
+            .find(declaration.substring(0, colon).trim())
+            ?.groupValues
+            ?.get(1)
+    }
 
     private fun readSource(relativePath: String): String {
         val relative = "src/main/java/com/spatialworkbench/agentworkbench/$relativePath"

@@ -232,6 +232,46 @@ class ReviewWorkspaceUiWiringTest {
             dir.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun panelFactoryDegradesSafelyWhenStateLoadThrows() {
+        val dir = Files.createTempDirectory("review-ui-load-failure-")
+        try {
+            // isFile() reports true while the underlying path does not exist, so readText() fails.
+            val unreadable = object : File(dir.toFile(), "review_state.json") {
+                override fun isFile(): Boolean = true
+            }
+            val store = ReviewStateFileStore(unreadable)
+
+            val zh = createReviewWorkspaceController(store = store)
+            assertTrue(zh.uiState.works.isEmpty())
+            assertNull(zh.uiState.selectedVersionId)
+            val zhNotice = zh.uiState.notice
+            assertNotNull("state load failure must surface an error notice", zhNotice)
+            assertTrue("state load failure notice must be marked as an error", zhNotice!!.isError)
+            assertTrue(
+                "state load failure notice must report the read failure: ${zhNotice.message}",
+                zhNotice.message.startsWith("读取本地审阅状态失败："),
+            )
+            assertTrue(
+                "state load failure notice must keep the current state unchanged",
+                zhNotice.message.endsWith("；保持当前状态不变"),
+            )
+            assertFalse(
+                "state load failure must not degrade into the missing-state notice",
+                zhNotice.message.contains("未找到本地审阅状态文件"),
+            )
+
+            val en = createReviewWorkspaceController(store = store, language = ResolvedLanguage.EN_US)
+            val enNotice = en.uiState.notice
+            assertNotNull("English state load failure must surface an error notice", enNotice)
+            assertTrue(enNotice!!.isError)
+            assertTrue(enNotice.message.startsWith("Failed to read local review state: "))
+            assertTrue(enNotice.message.endsWith("; current state kept unchanged"))
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
 }
 
 private const val REVIEW_CONTENT_DIR = "src/main/java/com/spatialworkbench/agentworkbench/content/"

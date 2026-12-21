@@ -24,34 +24,35 @@ class ReviewResponsiveSourceTest {
     fun panelClassifiesWidthAndBranchesSectionLayouts() {
         assertTrue(
             "ReviewWorkspaceUi.kt must import BoxWithConstraints",
-            source.contains("import androidx.compose.foundation.layout.BoxWithConstraints"),
+            code.contains("import androidx.compose.foundation.layout.BoxWithConstraints"),
         )
         assertTrue(
             "ReviewWorkspaceUi.kt must import SpatialResponsiveWidthV2",
-            source.contains("import com.spatialworkbench.agentworkbench.spatialkit.SpatialResponsiveWidthV2"),
+            code.contains("import com.spatialworkbench.agentworkbench.spatialkit.SpatialResponsiveWidthV2"),
         )
         assertTrue(
             "ReviewWorkspaceUi.kt must import SpatialWidthClassV2",
-            source.contains("import com.spatialworkbench.agentworkbench.spatialkit.SpatialWidthClassV2"),
+            code.contains("import com.spatialworkbench.agentworkbench.spatialkit.SpatialWidthClassV2"),
         )
         val panelBody = functionBody(source, "fun ReviewWorkspacePanel(")
-        assertTrue("panel must use BoxWithConstraints", panelBody.contains("BoxWithConstraints("))
+        val panelCode = codeOnly(panelBody)
+        assertTrue("panel must use BoxWithConstraints", panelCode.contains("BoxWithConstraints("))
         assertTrue(
             "panel must classify width with SpatialResponsiveWidthV2.fromWidthDp(maxWidth.value)",
-            panelBody.contains(
+            panelCode.contains(
                 "SpatialResponsiveWidthV2.fromWidthDp(maxWidth.value) == SpatialWidthClassV2.COMPACT",
             ),
         )
-        assertTrue("panel must derive a compactLayout flag", panelBody.contains("val compactLayout ="))
-        assertTrue("panel must branch its header on compactLayout", panelBody.contains("if (compactLayout)"))
+        assertTrue("panel must derive a compactLayout flag", panelCode.contains("val compactLayout ="))
+        assertTrue("panel must branch its header on compactLayout", panelCode.contains("if (compactLayout)"))
         assertTrue(
             "compact header must stack the status tag below the title column",
-            Regex("""if \(compactLayout\) \{\s*Column\([\s\S]*?SpatialStatusTag\(text = statusText, accent = statusAccent\)""")
-                .containsMatchIn(panelBody),
+            Regex("""if\s*\(compactLayout\)\s*\{\s*Column\([\s\S]*?SpatialStatusTag\(text = statusText, accent = statusAccent\)""")
+                .containsMatchIn(panelCode),
         )
         assertTrue(
             "non-compact header must keep the weighted title column",
-            codeOnly(panelBody).contains("Column(modifier = Modifier.weight(1f))"),
+            panelCode.contains("Column(modifier = Modifier.weight(1f))"),
         )
         val sectionCalls = listOf(
             "ReviewCatalogSection",
@@ -64,11 +65,11 @@ class ReviewResponsiveSourceTest {
         sectionCalls.forEach { name ->
             assertTrue(
                 "panel must pass compact = compactLayout to $name",
-                Regex("""$name\([^)]*compact = compactLayout\)""").containsMatchIn(codeOnly(panelBody)),
+                Regex("""$name\([^)]*compact = compactLayout\)""").containsMatchIn(panelCode),
             )
             assertTrue(
                 "$name must accept compact: Boolean",
-                Regex("""fun $name\([\s\S]*?compact: Boolean""").containsMatchIn(codeOnly(source)),
+                Regex("""fun $name\([\s\S]*?compact: Boolean""").containsMatchIn(code),
             )
         }
     }
@@ -97,17 +98,17 @@ class ReviewResponsiveSourceTest {
 
     @Test
     fun compactBranchesCoverEveryHorizontalRowGroup() {
-        val catalogBody = functionBody(source, "fun ReviewCatalogSection(")
-        val issueBody = functionBody(source, "fun ReviewIssueSection(")
-        val changeRequestBody = functionBody(source, "fun ReviewChangeRequestSection(")
-        val decisionBody = functionBody(source, "fun ReviewDecisionSection(")
-        val boundaryBody = functionBody(source, "fun ReviewBoundarySection(")
-        val persistenceBody = functionBody(source, "fun ReviewPersistenceSection(")
+        val catalogBody = codeOnly(functionBody(source, "fun ReviewCatalogSection("))
+        val issueBody = codeOnly(functionBody(source, "fun ReviewIssueSection("))
+        val changeRequestBody = codeOnly(functionBody(source, "fun ReviewChangeRequestSection("))
+        val decisionBody = codeOnly(functionBody(source, "fun ReviewDecisionSection("))
+        val boundaryBody = codeOnly(functionBody(source, "fun ReviewBoundarySection("))
+        val persistenceBody = codeOnly(functionBody(source, "fun ReviewPersistenceSection("))
 
         assertTrue("catalog version row must branch on compact", catalogBody.contains("if (compact)"))
         assertTrue(
             "issue section must branch five horizontal groups on compact",
-            Regex("""if \(compact\) \{""").findAll(codeOnly(issueBody)).count() >= 5,
+            Regex("""if \(compact\) \{""").findAll(issueBody).count() >= 5,
         )
         assertStacksUnderCompact(issueBody, "fields.chunked(2)")
         assertStacksUnderCompact(issueBody, "value = ui.draftText")
@@ -115,7 +116,7 @@ class ReviewResponsiveSourceTest {
         assertStacksUnderCompact(issueBody, "text = view.issue.text")
         assertTrue(
             "change request section must branch two horizontal groups on compact",
-            Regex("""if \(compact\) \{""").findAll(codeOnly(changeRequestBody)).count() >= 2,
+            Regex("""if \(compact\) \{""").findAll(changeRequestBody).count() >= 2,
         )
         assertStacksUnderCompact(changeRequestBody, "copy.changeRequestSubmitButton")
         assertStacksUnderCompact(changeRequestBody, "copy.compareTargetButton(")
@@ -258,14 +259,23 @@ class ReviewResponsiveSourceTest {
             "hardcoded Color(0x...) literals must trip the color gate",
             Regex("""Color\s*\(\s*0x[0-9A-Fa-f]+\s*\)""").containsMatchIn(codeOnly("val x = Color(0xFF112233)")),
         )
+        assertFalse(
+            "comment-only compact branch must not satisfy code-only scans",
+            codeOnly("/* if (compact) { Column( } */ value = ui.draftText").contains("if (compact)"),
+        )
+        assertFalse(
+            "commented-out horizontalScroll must not satisfy code-only scans",
+            codeOnly("/* .horizontalScroll(rememberScrollState()) */").contains(".horizontalScroll(rememberScrollState())"),
+        )
     }
 
     private fun assertStacksUnderCompact(body: String, marker: String) {
-        val markerIndex = body.indexOf(marker)
+        val bodyCode = codeOnly(body)
+        val markerIndex = bodyCode.indexOf(marker)
         assertTrue("Missing marker $marker", markerIndex >= 0)
-        val compactIndex = body.lastIndexOf("if (compact)", markerIndex)
+        val compactIndex = bodyCode.lastIndexOf("if (compact)", markerIndex)
         assertTrue("$marker must sit inside an if (compact) branch", compactIndex >= 0)
-        val compactSnippet = body.substring(compactIndex, markerIndex)
+        val compactSnippet = bodyCode.substring(compactIndex, markerIndex)
         assertTrue("$marker compact branch must stack with Column", compactSnippet.contains("Column("))
         assertTrue(
             "$marker compact branch must not squeeze with Row weight",
@@ -274,7 +284,8 @@ class ReviewResponsiveSourceTest {
     }
 
     private fun assertNoteMovesBelow(callMarker: String, body: String) {
-        val calls = textCalls(body).map { it.second }.filter { it.contains(callMarker) }
+        val bodyCode = codeOnly(body)
+        val calls = textCalls(bodyCode).map { it.second }.filter { it.contains(callMarker) }
         assertEquals("$callMarker must render in compact and expanded branches", 2, calls.size)
         assertTrue(
             "$callMarker must take full width in the compact branch",

@@ -424,52 +424,207 @@ class SpatialUiKitTokenTest {
         assertTrue(indicatorWindow.contains(".background(indicatorColor)"))
     }
 
+    private data class BoxCall(
+        val args: String,
+        val body: String?,
+    )
+
     @Test
     fun tabIndicatorIsNestedInMatchParentOverlaySoWrapContentTabsKeepTheirWidth() {
         val source = locateAppFile(MAIN_SPATIALKIT + "SpatialUiKit.kt").readText()
         val tabsBody = functionBody(source, "fun SpatialTabs(")
+        val tabsCode = codeOnly(tabsBody)
 
         // A bare fillMaxWidth() indicator child expands to the Row's remaining max width, so in
         // wrap-content mode the first tab swallowed the whole row (on the PICO 16:9 panel only
         // 控制端 rendered and search/close collapsed to zero width). The indicator must be hosted
         // in a matchParentSize() overlay that does not feed the tab's own width measurement.
-        val overlayMarker = "Box(modifier = Modifier.matchParentSize())"
-        val overlayIndex = tabsBody.indexOf(overlayMarker)
-        assertTrue(
-            "SpatialTabs must host the indicator in a matchParentSize overlay",
-            overlayIndex > 0,
+        val bottomAlign = Regex("""\.\s*align\s*\(\s*Alignment\.BottomCenter\s*\)""")
+        val fullWidth = Regex("""\.\s*fillMaxWidth\s*\(\s*\)""")
+        val indicatorHeight = Regex("""\.\s*height\s*\(\s*2\.dp\s*\)""")
+        val indicatorBackground = Regex("""\.\s*background\s*\(\s*indicatorColor\s*\)""")
+        val matchParent = Regex("""\.\s*matchParentSize\s*\(\s*\)""")
+
+        val overlayHosts = boxCalls(tabsCode).filter { box ->
+            val body = box.body ?: return@filter false
+            matchParent.containsMatchIn(box.args) &&
+                bottomAlign.containsMatchIn(body) &&
+                fullWidth.containsMatchIn(body) &&
+                indicatorHeight.containsMatchIn(body) &&
+                indicatorBackground.containsMatchIn(body)
+        }
+        assertEquals(
+            "SpatialTabs must host the indicator in exactly one matchParentSize overlay",
+            1,
+            overlayHosts.size,
         )
-        val overlayOpen = tabsBody.indexOf('{', overlayIndex)
-        val overlayClose = matchingBrace(tabsBody, overlayOpen)
-        assertTrue(overlayOpen in overlayIndex until overlayClose)
-        val indicatorIndex = tabsBody.indexOf(".align(Alignment.BottomCenter)")
-        assertTrue(
-            "Indicator must stay inside the matchParentSize overlay",
-            indicatorIndex in overlayOpen until overlayClose,
+        val overlay = overlayHosts.single()
+        val overlayBody = overlay.body!!
+        assertTrue("Overlay must carry matchParentSize()", matchParent.containsMatchIn(overlay.args))
+        assertTrue("Overlay must anchor its indicator at the bottom center", bottomAlign.containsMatchIn(overlayBody))
+        assertTrue("Overlay must size its indicator to full width", fullWidth.containsMatchIn(overlayBody))
+        assertTrue("Overlay must give its indicator 2dp height", indicatorHeight.containsMatchIn(overlayBody))
+        assertTrue("Overlay must tint its indicator with indicatorColor", indicatorBackground.containsMatchIn(overlayBody))
+        val indicatorBoxes = boxCalls(overlayBody).filter { box ->
+            bottomAlign.containsMatchIn(box.args) &&
+                fullWidth.containsMatchIn(box.args) &&
+                indicatorHeight.containsMatchIn(box.args) &&
+                indicatorBackground.containsMatchIn(box.args)
+        }
+        assertEquals(
+            "Indicator inside the matchParentSize overlay must be a single full-width 2dp bottom Box",
+            1,
+            indicatorBoxes.size,
         )
-        val indicatorWindow = tabsBody.substring(indicatorIndex, minOf(overlayClose, indicatorIndex + 300))
-        assertTrue(indicatorWindow.contains(".fillMaxWidth()"))
-        assertTrue(indicatorWindow.contains(".height(2.dp)"))
-        assertTrue(indicatorWindow.contains(".background(indicatorColor)"))
+        val indicatorBox = indicatorBoxes.single()
+        assertTrue("Indicator must align to bottom center", bottomAlign.containsMatchIn(indicatorBox.args))
+        assertTrue("Indicator must fill the overlay width", fullWidth.containsMatchIn(indicatorBox.args))
+        assertTrue("Indicator must be 2dp tall", indicatorHeight.containsMatchIn(indicatorBox.args))
+        assertTrue("Indicator must use indicatorColor", indicatorBackground.containsMatchIn(indicatorBox.args))
+
+        // Comment decoys must not satisfy or hide the structural Box scan.
+        assertTrue(
+            "Comment-only Box decoys must be stripped before structural scanning",
+            codeOnly("// Box(modifier = Modifier.matchParentSize()) { Box(Modifier.fillMaxWidth()) }").isBlank(),
+        )
 
         // The tab box itself must not carry the fillMaxWidth() indicator; its wrap-content width
         // comes from the label Text only.
-        val tabBox = callArguments(tabsBody, "Box(")
+        val tabBox = callArguments(tabsCode, "Box(")
         assertFalse(tabBox.contains(".fillMaxWidth()"))
     }
 
-    private fun matchingBrace(text: String, openIndex: Int): Int {
-        var depth = 0
-        for (index in openIndex until text.length) {
-            when (text[index]) {
-                '{' -> depth++
-                '}' -> {
-                    depth--
-                    if (depth == 0) return index
+    private fun boxCalls(code: String): List<BoxCall> {
+        val pattern = Regex("""(?<![A-Za-z0-9_])Box\s*\(""")
+        val calls = mutableListOf<BoxCall>()
+        pattern.findAll(code).forEach { match ->
+            val openParen = match.range.last
+            val closeParen = scanBalancedCode(code, openParen + 1, '(', ')') - 1
+            if (closeParen <= openParen || code.getOrNull(closeParen) != ')') return@forEach
+            var cursor = closeParen + 1
+            while (cursor < code.length && code[cursor].isWhitespace()) cursor++
+            var body: String? = null
+            if (code.getOrNull(cursor) == '{') {
+                val closeBrace = scanBalancedCode(code, cursor + 1, '{', '}') - 1
+                if (closeBrace > cursor && code.getOrNull(closeBrace) == '}') {
+                    body = code.substring(cursor + 1, closeBrace)
                 }
             }
+            calls += BoxCall(
+                args = code.substring(openParen + 1, closeParen),
+                body = body,
+            )
         }
-        error("Unbalanced braces from index $openIndex")
+        return calls
+    }
+
+    private fun codeOnly(source: String): String {
+        val builder = StringBuilder(source.length)
+        var i = 0
+        while (i < source.length) {
+            val skipped = skipCodeLiteralOrComment(source, i)
+            if (skipped != null && skipped > i) {
+                repeat(skipped - i) { builder.append(' ') }
+                i = skipped
+            } else {
+                builder.append(source[i])
+                i++
+            }
+        }
+        return builder.toString()
+    }
+
+    private fun skipCodeLiteralOrComment(source: String, index: Int): Int? {
+        if (source.startsWith("//", index)) {
+            val newline = source.indexOf('\n', index + 2)
+            return if (newline < 0) source.length else newline + 1
+        }
+        if (source.startsWith("/*", index)) {
+            var depth = 1
+            var i = index + 2
+            while (i < source.length && depth > 0) {
+                when {
+                    source.startsWith("/*", i) -> {
+                        depth++
+                        i += 2
+                    }
+                    source.startsWith("*/", i) -> {
+                        depth--
+                        i += 2
+                    }
+                    else -> i++
+                }
+            }
+            return i
+        }
+        return when (source[index]) {
+            '"' -> skipCodeString(source, index)
+            '\'' -> skipCodeChar(source, index)
+            else -> null
+        }
+    }
+
+    private fun skipCodeString(source: String, quoteIndex: Int): Int {
+        if (source.startsWith("\"\"\"", quoteIndex)) {
+            var i = quoteIndex + 3
+            while (i < source.length) {
+                if (source[i] == '$' && i + 1 < source.length && source[i + 1] == '{') {
+                    i = scanBalancedCode(source, i + 2, '{', '}')
+                } else if (source.startsWith("\"\"\"", i)) {
+                    return i + 3
+                } else {
+                    i++
+                }
+            }
+            return source.length
+        }
+        var i = quoteIndex + 1
+        while (i < source.length) {
+            when {
+                source[i] == '\\' && i + 1 < source.length -> i += 2
+                source[i] == '"' -> return i + 1
+                source[i] == '\n' -> return i
+                source[i] == '$' && i + 1 < source.length && source[i + 1] == '{' -> {
+                    i = scanBalancedCode(source, i + 2, '{', '}')
+                }
+                else -> i++
+            }
+        }
+        return source.length
+    }
+
+    private fun skipCodeChar(source: String, quoteIndex: Int): Int {
+        var i = quoteIndex + 1
+        while (i < source.length) {
+            when (source[i]) {
+                '\\' -> i += 2
+                '\'' -> return i + 1
+                '\n' -> return i
+                else -> i++
+            }
+        }
+        return source.length
+    }
+
+    private fun scanBalancedCode(source: String, startAfterOpen: Int, open: Char, close: Char): Int {
+        var depth = 1
+        var i = startAfterOpen
+        while (i < source.length) {
+            val skipped = skipCodeLiteralOrComment(source, i)
+            if (skipped != null && skipped > i) {
+                i = skipped
+                continue
+            }
+            val c = source[i]
+            if (c == open) {
+                depth++
+            } else if (c == close) {
+                depth--
+                if (depth == 0) return i + 1
+            }
+            i++
+        }
+        return source.length
     }
 
     @Test

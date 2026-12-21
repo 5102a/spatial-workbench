@@ -51,6 +51,7 @@ data class ReviewUnavailableAction(
 data class ReviewUiNotice(
     val message: String,
     val isError: Boolean,
+    val isWarning: Boolean = false,
 )
 
 data class ReviewUiState(
@@ -144,6 +145,7 @@ class ReviewWorkspaceUiController(
     private var comparisonRequestId: String? = null
     private var noticeRender: ((ReviewWorkspaceCopy) -> String)? = null
     private var noticeIsError: Boolean = false
+    private var noticeIsWarning: Boolean = false
     private var language: ResolvedLanguage = language
 
     var uiState: ReviewUiState = buildState()
@@ -160,9 +162,14 @@ class ReviewWorkspaceUiController(
         }
     }
 
-    private fun setNotice(isError: Boolean, render: (ReviewWorkspaceCopy) -> String) {
+    private fun setNotice(
+        isError: Boolean,
+        isWarning: Boolean = false,
+        render: (ReviewWorkspaceCopy) -> String,
+    ) {
         noticeRender = render
         noticeIsError = isError
+        noticeIsWarning = isWarning
     }
 
     // ---- REVIEW-01: catalog / version switching ----
@@ -513,7 +520,7 @@ class ReviewWorkspaceUiController(
             return false
         }
         if (raw == null) {
-            setNotice(isError = false) { copy -> copy.missingStateNotice() }
+            setNotice(isError = false, isWarning = true) { copy -> copy.missingStateNotice() }
             refresh()
             return false
         }
@@ -576,8 +583,14 @@ class ReviewWorkspaceUiController(
         }
         val decision = selectedVersionId?.let(workspace::decisionFor) ?: ReviewDecision(versionId = "")
         val requests = workspace.changeRequests().filter { selectedWorkId == null || it.workId == selectedWorkId }
-        val comparison = (comparisonRequestId?.let { id -> requests.firstOrNull { it.requestId == id } }
-            ?: requests.lastOrNull { it.comparison != null })?.comparison
+        val currentVersionRequests = if (selectedVersionId == null) {
+            emptyList()
+        } else {
+            requests.filter { it.sourceVersionId == selectedVersionId }
+        }
+        val comparison = (comparisonRequestId?.let { id ->
+            currentVersionRequests.firstOrNull { it.requestId == id }
+        } ?: currentVersionRequests.lastOrNull { it.comparison != null })?.comparison
         val hasSelectedSourceRequest = selectedVersionId != null && requests.any {
             it.workId == selectedWorkId && it.sourceVersionId == selectedVersionId
         }
@@ -603,7 +616,7 @@ class ReviewWorkspaceUiController(
             comparison = comparison,
             decisionConfirmation = decisionConfirmation,
             decisionNote = decisionNote,
-            notice = noticeRender?.let { render -> ReviewUiNotice(render(copy), noticeIsError) },
+            notice = noticeRender?.let { render -> ReviewUiNotice(render(copy), noticeIsError, noticeIsWarning) },
             unavailableActions = ReviewUiBoundary.unavailableActions(language),
             attachCandidates = if (!hasSelectedSourceRequest) {
                 emptyList()

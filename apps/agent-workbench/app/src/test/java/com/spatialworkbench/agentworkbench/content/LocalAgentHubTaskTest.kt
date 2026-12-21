@@ -545,11 +545,26 @@ class LocalAgentHubTaskTest {
         assertTrue(uiCode.contains("approvalSheetState.items.size"))
         assertFalse(introducesApprovalEntry(uiCode))
         assertFalse(uiCode.contains("ApprovalSheetUiState("))
-        // The raw source mentions the overlay only in KDoc; the code never hosts one itself.
-        assertTrue(uiSource.contains("SpatialApprovalHost"))
-        assertTrue(uiSource.contains("SpatialApprovalSheet"))
-        assertFalse(uiCode.contains("SpatialApprovalHost"))
-        assertFalse(uiCode.contains("SpatialApprovalSheet"))
+        // KDoc mentions of the shared overlay are not code: the task surface only consumes the
+        // passed-in sheet state and never hosts or instantiates the overlay itself.
+        assertFalse(containsIdentifier(uiCode, "SpatialApprovalHost"))
+        assertFalse(containsIdentifier(uiCode, "SpatialApprovalSheet"))
+        assertFalse(
+            "Comment-only overlay mentions must not trip the code-only detector",
+            introducesApprovalEntry(
+                stripKotlinCommentsAndStrings("$uiSource\n// SpatialApprovalHost SpatialApprovalSheet"),
+            ),
+        )
+        assertFalse(
+            "Block-comment overlay mentions must not trip the code-only detector",
+            introducesApprovalEntry(
+                stripKotlinCommentsAndStrings("$uiSource\n/* SpatialApprovalHost(state) */"),
+            ),
+        )
+        assertFalse(
+            "Detector must match whole identifiers, not longer names",
+            containsIdentifier("SpatialApprovalHostExtra", "SpatialApprovalHost"),
+        )
         // Non-vacuous negative detector: adding any approval entry flips it to true.
         assertTrue(
             introducesApprovalEntry(

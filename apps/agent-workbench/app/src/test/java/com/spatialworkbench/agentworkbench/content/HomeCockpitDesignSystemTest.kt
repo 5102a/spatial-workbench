@@ -14,7 +14,6 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialQualityPresetV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialRoleDomainV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeAliasesV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
-import com.spatialworkbench.agentworkbench.spatialkit.functionBody
 import com.spatialworkbench.agentworkbench.spatialkit.locateAppFile
 import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
 import com.spatialworkbench.agentworkbench.workspace.AgentSessionStatus
@@ -342,6 +341,24 @@ class HomeCockpitDesignSystemTest {
     }
 
     @Test
+    fun scannerHandlesNestedCommentsAndTemplateStrings() {
+        val dollar = "$"
+        val synthetic = """
+            /* outer /* inner Color(0xFF111111) */ Color(0xFF222222) */
+            val msg = "prefix ${dollar}{if (true) "Color(0xFF333333)" else "ok"} suffix"
+            val raw = ${"\"\"\""}${dollar}{listOf("Color(0xFF444444)").size}${"\"\"\""}
+            val marker = '}'
+            val real = Color(0xFF555555)
+        """.trimIndent()
+        assertEquals(listOf("Color(0xFF555555)"), findHardcodedColorLiterals(synthetic))
+        val stripped = stripKotlinCommentsAndStrings(synthetic)
+        assertEquals(synthetic.length, stripped.length)
+        assertEquals(synthetic.count { it == '\n' }, stripped.count { it == '\n' })
+        assertEquals(1, Regex("""Color\s*\(0x""").findAll(stripped).count())
+        assertTrue(stripped.contains("Color(0xFF555555)"))
+    }
+
+    @Test
     fun homeWiresV2TabsDialogFocusSpacingAndTokens() {
         val homeCode = stripKotlinCommentsAndStrings(locateAppFile(CONTENT_DIR + "HomePage.kt").readText().replace("\r\n", "\n"))
 
@@ -378,35 +395,64 @@ class HomeCockpitDesignSystemTest {
     @Test
     fun controlCenterDomainBodyScrollsAndKeepsAllFourDomainsReachable() {
         val rawHome = locateAppFile(CONTENT_DIR + "HomePage.kt").readText().replace("\r\n", "\n")
-        val dropdownBody = functionBody(rawHome, "fun LowFrequencySettingsDropdown(")
+        val homeCode = stripKotlinCommentsAndStrings(rawHome)
+        val dropdownRange = sourceFunctionRange(homeCode, "fun LowFrequencySettingsDropdown(")
+        val dropdown = rawHome.substring(dropdownRange.first, dropdownRange.last + 1)
+        val dropdownCode = homeCode.substring(dropdownRange.first, dropdownRange.last + 1)
 
         // Header row still wires the search field, the 4 role-domain tabs and the close button.
-        assertTrue(dropdownBody.contains("TextField("))
-        assertTrue(dropdownBody.contains("SpatialTabs("))
-        assertTrue(dropdownBody.contains("SpatialGhostIconButton("))
-        assertTrue(dropdownBody.contains("contentDesc = if (isZh) \"关闭控制中心\" else \"Close Control Center\""))
+        assertTrue(dropdownCode.contains("TextField("))
+        assertTrue(dropdownCode.contains("SpatialTabs("))
+        assertTrue(dropdownCode.contains("SpatialGhostIconButton("))
+        assertTrue(dropdown.contains("contentDesc = if (isZh) \"关闭控制中心\" else \"Close Control Center\""))
 
         // Domain body is a bounded vertical scroll region inside the card, so tall domains
         // (APP's 智能体 & A2A section, DIAGNOSTICS) can scroll to their last element instead of
         // being clipped by the 16:9 panel bottom.
-        val scrollIndex = dropdownBody.indexOf(".verticalScroll(rememberScrollState())")
-        assertTrue("Control center domain body must be vertically scrollable", scrollIndex > 0)
-        val scrollWindow = dropdownBody.substring(maxOf(0, scrollIndex - 400), scrollIndex)
-        assertTrue("Scroll region must be bounded via weight(1f, fill = false)", scrollWindow.contains(".weight(1f, fill = false)"))
-        assertTrue("Scroll region must fill the card width", scrollWindow.contains(".fillMaxWidth()"))
+        val (scrollArgs, scrollBody) = scrollColumnRegion(dropdownCode)
+        val scrollModifierArgs = topLevelArguments(scrollArgs).filter { it.contains(".verticalScroll(") }
+        assertEquals(
+            "Control center domain body must keep exactly one verticalScroll modifier argument",
+            1,
+            scrollModifierArgs.size,
+        )
+        val scrollModifier = scrollModifierArgs.single()
+        assertTrue(
+            "Scroll region must be bounded via weight(1f, fill = false) on the same modifier chain",
+            Regex("""\.\s*weight\s*\(\s*1f\s*,\s*fill\s*=\s*false\s*\)""").containsMatchIn(scrollModifier),
+        )
+        assertTrue(
+            "Scroll region must fill the card width on the same modifier chain",
+            Regex("""\.\s*fillMaxWidth\s*\(\s*\)""").containsMatchIn(scrollModifier),
+        )
+        assertTrue(
+            "Scroll region must chain verticalScroll(rememberScrollState())",
+            Regex("""\.\s*verticalScroll\s*\(\s*rememberScrollState\s*\(\s*\)\s*\)""").containsMatchIn(scrollModifier),
+        )
 
         // Every role domain renders inside that scroll region, including diagnostics.
-        assertTrue(dropdownBody.contains("ViewerDomainContent("))
-        assertTrue(dropdownBody.contains("HostDomainContent("))
-        assertTrue(dropdownBody.contains("AppDomainContent("))
-        assertTrue(dropdownBody.contains("DiagnosticsDomainContent("))
-        val diagnosticsIndex = dropdownBody.indexOf("SpatialRoleDomainV2.DIAGNOSTICS -> DiagnosticsDomainContent(")
-        assertTrue("Diagnostics domain must be wired inside the scroll region", diagnosticsIndex > scrollIndex)
+        assertTrue(
+            "Scroll region body must dispatch the when over role domains",
+            Regex("""\bwhen\s*\(\s*domain\.roleDomain\s*\)""").containsMatchIn(scrollBody),
+        )
+        listOf("ViewerDomainContent", "HostDomainContent", "AppDomainContent", "DiagnosticsDomainContent").forEach { name ->
+            assertTrue(
+                "$name must render inside the scroll region",
+                Regex("""(?<![A-Za-z0-9_])$name\s*\(""").containsMatchIn(scrollBody),
+            )
+        }
+        assertTrue(
+            "Diagnostics domain must be wired inside the scroll region",
+            Regex("""SpatialRoleDomainV2\s*\.\s*DIAGNOSTICS\s*->\s*DiagnosticsDomainContent\s*\(""")
+                .containsMatchIn(scrollBody),
+        )
 
         // The APP domain must not trap 智能体 & A2A in a nested 320dp scroll pane.
-        val appBody = functionBody(rawHome, "fun AppDomainContent(")
+        val appRange = sourceFunctionRange(homeCode, "fun AppDomainContent(")
+        val appBody = rawHome.substring(appRange.first, appRange.last + 1)
+        val appCode = homeCode.substring(appRange.first, appRange.last + 1)
         assertTrue(appBody.contains("SpatialSectionHeader(title = if (isZh) \"智能体 & A2A\" else \"AGENT & A2A\")"))
-        assertTrue(appBody.contains("AgentAndA2aSettingsSection(strings = strings, approvalSheetState = approvalSheetState)"))
+        assertTrue(appCode.contains("AgentAndA2aSettingsSection(strings = strings, approvalSheetState = approvalSheetState)"))
         assertFalse(
             "App domain must not wrap 智能体 & A2A in a nested heightIn(max = 320.dp) scroller",
             appBody.contains("heightIn(max = 320.dp)"),
@@ -436,8 +482,9 @@ class HomeCockpitDesignSystemTest {
 private const val CONTENT_DIR = "src/main/java/com/spatialworkbench/agentworkbench/content/"
 
 /**
- * Replaces Kotlin comments, string literals (including raw strings) and char literals with
- * spaces while preserving newlines, so identifier/literal scans never match comment or string text.
+ * Replaces Kotlin comments, string literals (including raw strings and `${...}` templates) and
+ * char literals with spaces while preserving newlines and length, so identifier/literal scans never
+ * match comment or string text.
  */
 internal fun stripKotlinCommentsAndStrings(source: String): String {
     val out = StringBuilder(source.length)
@@ -445,84 +492,127 @@ internal fun stripKotlinCommentsAndStrings(source: String): String {
     val n = source.length
     while (i < n) {
         val c = source[i]
-        when {
+        val skipTo = when {
             c == '/' && i + 1 < n && source[i + 1] == '/' -> {
-                while (i < n && source[i] != '\n') {
-                    out.append(' ')
-                    i++
-                }
+                var end = i + 2
+                while (end < n && source[end] != '\n') end++
+                end
             }
             c == '/' && i + 1 < n && source[i + 1] == '*' -> {
-                var depth = 0
-                while (i < n) {
-                    if (i + 1 < n && source[i] == '/' && source[i + 1] == '*') {
-                        depth++
-                        out.append("  ")
-                        i += 2
-                    } else if (i + 1 < n && source[i] == '*' && source[i + 1] == '/') {
-                        depth--
-                        out.append("  ")
-                        i += 2
-                        if (depth == 0) break
-                    } else {
-                        out.append(if (source[i] == '\n') '\n' else ' ')
-                        i++
+                var depth = 1
+                var end = i + 2
+                while (end < n && depth > 0) {
+                    when {
+                        source.startsWith("/*", end) -> {
+                            depth++
+                            end += 2
+                        }
+                        source.startsWith("*/", end) -> {
+                            depth--
+                            end += 2
+                        }
+                        else -> end++
                     }
                 }
+                end
             }
-            c == '"' && i + 2 < n && source.startsWith("\"\"\"", i) -> {
-                out.append("   ")
-                i += 3
-                while (i < n && !source.startsWith("\"\"\"", i)) {
-                    out.append(if (source[i] == '\n') '\n' else ' ')
-                    i++
-                }
-                if (i < n) {
-                    out.append("   ")
-                    i += 3
-                }
+            c == '"' && source.startsWith("\"\"\"", i) -> skipKotlinStringLiteral(source, i, raw = true)
+            c == '"' -> skipKotlinStringLiteral(source, i, raw = false)
+            c == '\'' -> skipKotlinCharLiteral(source, i)
+            else -> -1
+        }
+        if (skipTo > i) {
+            for (index in i until skipTo) {
+                out.append(if (source[index] == '\n') '\n' else ' ')
             }
-            c == '"' -> {
-                out.append(' ')
-                i++
-                while (i < n && source[i] != '"') {
-                    if (source[i] == '\\' && i + 1 < n) {
-                        out.append("  ")
-                        i += 2
-                    } else {
-                        out.append(if (source[i] == '\n') '\n' else ' ')
-                        i++
-                    }
-                }
-                if (i < n) {
-                    out.append(' ')
-                    i++
-                }
-            }
-            c == '\'' -> {
-                out.append(' ')
-                i++
-                while (i < n && source[i] != '\'') {
-                    if (source[i] == '\\' && i + 1 < n) {
-                        out.append("  ")
-                        i += 2
-                    } else {
-                        out.append(' ')
-                        i++
-                    }
-                }
-                if (i < n) {
-                    out.append(' ')
-                    i++
-                }
-            }
-            else -> {
-                out.append(c)
-                i++
-            }
+            i = skipTo
+        } else {
+            out.append(c)
+            i++
         }
     }
     return out.toString()
+}
+
+private fun skipKotlinStringLiteral(source: String, quoteIndex: Int, raw: Boolean): Int {
+    var i = if (raw) quoteIndex + 3 else quoteIndex + 1
+    while (i < source.length) {
+        val c = source[i]
+        if (raw) {
+            if (source.startsWith("\"\"\"", i)) return i + 3
+        } else {
+            if (c == '\\' && i + 1 < source.length) {
+                i += 2
+                continue
+            }
+            if (c == '"') return i + 1
+            if (c == '\n') return i
+        }
+        if (c == '$' && i + 1 < source.length && source[i + 1] == '{') {
+            i = skipKotlinInterpolation(source, i + 2)
+        } else {
+            i++
+        }
+    }
+    return source.length
+}
+
+private fun skipKotlinInterpolation(source: String, startAfterOpenBrace: Int): Int {
+    var depth = 1
+    var i = startAfterOpenBrace
+    while (i < source.length) {
+        val c = source[i]
+        when {
+            source.startsWith("//", i) -> {
+                val newline = source.indexOf('\n', i + 2)
+                i = if (newline < 0) source.length else newline + 1
+            }
+            source.startsWith("/*", i) -> {
+                var commentDepth = 1
+                i += 2
+                while (i < source.length && commentDepth > 0) {
+                    when {
+                        source.startsWith("/*", i) -> {
+                            commentDepth++
+                            i += 2
+                        }
+                        source.startsWith("*/", i) -> {
+                            commentDepth--
+                            i += 2
+                        }
+                        else -> i++
+                    }
+                }
+            }
+            source.startsWith("\"\"\"", i) -> i = skipKotlinStringLiteral(source, i, raw = true)
+            c == '"' -> i = skipKotlinStringLiteral(source, i, raw = false)
+            c == '\'' -> i = skipKotlinCharLiteral(source, i)
+            c == '{' -> {
+                depth++
+                i++
+            }
+            c == '}' -> {
+                depth--
+                i++
+                if (depth == 0) return i
+            }
+            else -> i++
+        }
+    }
+    return source.length
+}
+
+private fun skipKotlinCharLiteral(source: String, quoteIndex: Int): Int {
+    var i = quoteIndex + 1
+    while (i < source.length) {
+        when (source[i]) {
+            '\\' -> i += 2
+            '\'' -> return i + 1
+            '\n' -> return i
+            else -> i++
+        }
+    }
+    return source.length
 }
 
 internal fun findHardcodedColorLiterals(source: String): List<String> {
@@ -537,3 +627,105 @@ internal fun findHardcodedColorLiterals(source: String): List<String> {
 
 internal fun containsIdentifier(source: String, identifier: String): Boolean =
     Regex("(?<![A-Za-z0-9_])${Regex.escape(identifier)}(?![A-Za-z0-9_])").containsMatchIn(source)
+
+private fun sourceFunctionRange(code: String, declaration: String): IntRange {
+    val start = code.indexOf(declaration)
+    assertTrue("Missing declaration $declaration", start >= 0)
+    val bodyStart = if (declaration.endsWith("(")) {
+        val openParen = start + declaration.length - 1
+        var depth = 0
+        var index = openParen
+        while (index < code.length) {
+            when (code[index]) {
+                '(' -> depth++
+                ')' -> {
+                    depth--
+                    if (depth == 0) break
+                }
+            }
+            index++
+        }
+        assertTrue("Unbalanced parameters for $declaration", index < code.length)
+        index + 1
+    } else {
+        start + declaration.length
+    }
+    val openBrace = code.indexOf('{', bodyStart)
+    assertTrue("Missing body for $declaration", openBrace >= bodyStart)
+    var depth = 0
+    for (index in openBrace until code.length) {
+        when (code[index]) {
+            '{' -> depth++
+            '}' -> {
+                depth--
+                if (depth == 0) return start..index
+            }
+        }
+    }
+    error("Unbalanced body for $declaration")
+}
+
+private fun matchingDelimiter(code: String, openIndex: Int, open: Char, close: Char): Int {
+    var depth = 0
+    for (index in openIndex until code.length) {
+        when (code[index]) {
+            open -> depth++
+            close -> {
+                depth--
+                if (depth == 0) return index
+            }
+        }
+    }
+    error("Unbalanced $open...$close from offset $openIndex")
+}
+
+private fun scrollColumnRegion(code: String): Pair<String, String> {
+    val scrollMarker = Regex("""\.\s*verticalScroll\s*\(\s*rememberScrollState\s*\(\s*\)\s*\)""").find(code)
+    assertTrue("Control center domain body must be vertically scrollable", scrollMarker != null)
+    val scrollStart = scrollMarker!!.range.first
+    var depth = 0
+    var cursor = scrollStart - 1
+    while (cursor >= 0) {
+        when (code[cursor]) {
+            ')' -> depth++
+            '(' -> if (depth == 0) break else depth--
+        }
+        cursor--
+    }
+    assertTrue("verticalScroll must be chained inside a Column modifier", cursor >= 0)
+    val openParen = cursor
+    var nameCursor = openParen - 1
+    while (nameCursor >= 0 && code[nameCursor].isWhitespace()) nameCursor--
+    val nameEnd = nameCursor + 1
+    while (nameCursor >= 0 && (code[nameCursor].isLetterOrDigit() || code[nameCursor] == '_')) nameCursor--
+    val callee = code.substring(nameCursor + 1, nameEnd)
+    assertEquals("verticalScroll must be applied to a Column", "Column", callee)
+    val closeParen = matchingDelimiter(code, openParen, '(', ')')
+    val args = code.substring(openParen + 1, closeParen)
+    var blockStart = closeParen + 1
+    while (blockStart < code.length && code[blockStart].isWhitespace()) blockStart++
+    assertTrue(
+        "Scroll Column body must directly follow its modifier arguments",
+        code.getOrNull(blockStart) == '{',
+    )
+    val blockEnd = matchingDelimiter(code, blockStart, '{', '}')
+    return args to code.substring(blockStart + 1, blockEnd)
+}
+
+private fun topLevelArguments(args: String): List<String> {
+    val result = mutableListOf<String>()
+    var depth = 0
+    var start = 0
+    for (index in args.indices) {
+        when (args[index]) {
+            '(', '{', '[' -> depth++
+            ')', '}', ']' -> depth--
+            ',' -> if (depth == 0) {
+                result += args.substring(start, index)
+                start = index + 1
+            }
+        }
+    }
+    result += args.substring(start)
+    return result.filter { it.isNotBlank() }
+}

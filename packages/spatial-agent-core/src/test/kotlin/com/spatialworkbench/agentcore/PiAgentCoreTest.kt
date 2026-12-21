@@ -846,6 +846,198 @@ class PiAgentCoreTest {
     }
 
     @Test
+    fun m13SensitiveRedactorStripsUrlUserInfoAndKeepsDiagnosticUrlParts() {
+        val cases = listOf(
+            Triple(
+                "https://alice:s3cr3tPass@mcp.example.com:8443/rpc?token=urlTok1&v=1#section?token=urlTok2",
+                "https://[REDACTED]@mcp.example.com:8443/rpc?token=[REDACTED]&v=1#section?token=[REDACTED]",
+                listOf("alice", "s3cr3tPass", "urlTok1", "urlTok2"),
+            ),
+            Triple(
+                "http://only-user@example.com/path",
+                "http://[REDACTED]@example.com/path",
+                listOf("only-user"),
+            ),
+            Triple(
+                "https://user%40corp:p%40ss%3Aword@example.com/a@b",
+                "https://[REDACTED]@example.com/a@b",
+                listOf("user%40corp", "p%40ss%3Aword", "user@corp"),
+            ),
+            Triple(
+                "https://first@second@example.com/mcp",
+                "https://[REDACTED]@example.com/mcp",
+                listOf("first", "second"),
+            ),
+            Triple(
+                "https://alice:pass@[::1]:9443/mcp?x=1",
+                "https://[REDACTED]@[::1]:9443/mcp?x=1",
+                listOf("alice", "pass"),
+            ),
+            Triple(
+                "https://mcp.example.com/mcp",
+                "https://mcp.example.com/mcp",
+                emptyList(),
+            ),
+            Triple(
+                "https://example.com/users/@alice?token=urlTok3",
+                "https://example.com/users/@alice?token=[REDACTED]",
+                listOf("urlTok3"),
+            ),
+        )
+        for ((raw, expected, secrets) in cases) {
+            val redacted = SensitiveRedactor.redactUrl(raw)
+            assertEquals("Unexpected redaction for $raw", expected, redacted)
+            for (secret in secrets) {
+                assertFalse("Leaked $secret in $redacted", redacted.contains(secret))
+            }
+        }
+        assertEquals("HTTPS://[REDACTED]@mcp.example.com/mcp", SensitiveRedactor.redactUrl("HTTPS://alice:pass@mcp.example.com/mcp"))
+        assertEquals("//[REDACTED]@example.com/path", SensitiveRedactor.redactUrl("//alice:pass@example.com/path"))
+
+        val text = SensitiveRedactor.redactText(
+            "connect https://alice:s3cr3t@mcp.example.com/rpc?token=urlTok4 failed",
+        )
+        assertFalse(text.contains("alice"))
+        assertFalse(text.contains("s3cr3t"))
+        assertFalse(text.contains("urlTok4"))
+        assertTrue(text.contains("https://[REDACTED]@mcp.example.com/rpc?token=[REDACTED]"))
+
+        val json = SensitiveRedactor.redactJsonString(
+            """{"endpointUrl":"https://svc-user:svc-pass@api.example.com/mcp?token=jsonTok5","label":"ok"}""",
+        )
+        assertFalse(json.contains("svc-user"))
+        assertFalse(json.contains("svc-pass"))
+        assertFalse(json.contains("jsonTok5"))
+        assertTrue(json.contains("https://[REDACTED]@api.example.com/mcp?token=[REDACTED]"))
+        assertTrue(json.contains("\"label\":\"ok\""))
+    }
+
+    @Test
+    fun m13SensitiveRedactorHandlesLeadingWhitespaceAndEmbeddedUrlUserInfo() {
+        val leadingCases = listOf(
+            " https://svc-user:svc-pass@mcp.example.com/rpc?token=leadTok1&v=1",
+            "\thttps://svc-user:svc-pass@mcp.example.com/rpc?token=leadTok2&v=1",
+            "\nhttps://svc-user:svc-pass@mcp.example.com/rpc?token=leadTok3&v=1",
+            "\r\nhttps://svc-user:svc-pass@mcp.example.com/rpc?token=leadTok4&v=1",
+            "\uFEFFhttps://svc-user:svc-pass@mcp.example.com/rpc?token=leadTok5&v=1",
+            "\u00A0https://svc-user:svc-pass@mcp.example.com/rpc?token=leadTok6&v=1",
+            " //svc-user:svc-pass@mcp.example.com/rpc?token=leadTok7&v=1",
+            "\t//svc-user:svc-pass@mcp.example.com/rpc?token=leadTok8&v=1",
+        )
+        for (raw in leadingCases) {
+            val redacted = SensitiveRedactor.redactUrl(raw)
+            assertTrue("Missing redaction marker for $raw: $redacted", redacted.contains("[REDACTED]"))
+            assertFalse("Leaked user in $redacted", redacted.contains("svc-user"))
+            assertFalse("Leaked pass in $redacted", redacted.contains("svc-pass"))
+            assertFalse("Leaked token in $redacted", redacted.contains("leadTok"))
+            val first = redacted.firstOrNull()
+            assertFalse(
+                "Leading whitespace/BOM survived redaction: $redacted",
+                first != null && (first.isWhitespace() || first == '\uFEFF' || Character.isSpaceChar(first)),
+            )
+        }
+        assertEquals(
+            "https://[REDACTED]@mcp.example.com/rpc?token=[REDACTED]&v=1",
+            SensitiveRedactor.redactUrl(" https://svc-user:svc-pass@mcp.example.com/rpc?token=leadTok9&v=1"),
+        )
+        assertEquals(
+            "//[REDACTED]@mcp.example.com/rpc",
+            SensitiveRedactor.redactUrl(" //svc-user:svc-pass@mcp.example.com/rpc"),
+        )
+        assertEquals(
+            "https://[REDACTED]@mcp.example.com/rpc  ",
+            SensitiveRedactor.redactUrl("https://svc-user:svc-pass@mcp.example.com/rpc  "),
+        )
+
+        val preview = SensitiveRedactor.redactArgsJson(
+            "web.fetch",
+            """{"url":" https://svc-user:svc-pass@mcp.example.com/rpc?token=previewTok"}""",
+        )
+        assertFalse(preview.contains("svc-user"))
+        assertFalse(preview.contains("svc-pass"))
+        assertFalse(preview.contains("previewTok"))
+        assertTrue(preview.contains("https://[REDACTED]@mcp.example.com/rpc?token=[REDACTED]"))
+
+        val embedded = listOf(
+            "err //svc-user:svc-pass@mcp.example.com/rpc end" to "//[REDACTED]@mcp.example.com/rpc",
+            "err ftp://svc-user:svc-pass@mcp.example.com/rpc end" to "ftp://[REDACTED]@mcp.example.com/rpc",
+            "err ws://svc-user:svc-pass@mcp.example.com/rpc end" to "ws://[REDACTED]@mcp.example.com/rpc",
+            "err wss://svc-user:svc-pass@mcp.example.com/rpc end" to "wss://[REDACTED]@mcp.example.com/rpc",
+            "err ssh://svc-user:svc-pass@mcp.example.com/repo end" to "ssh://[REDACTED]@mcp.example.com/repo",
+            "err redis://svc-user:svc-pass@cache.example.com:6379/0 end" to "redis://[REDACTED]@cache.example.com:6379/0",
+            "err\n//svc-user:svc-pass@mcp.example.com/rpc end" to "//[REDACTED]@mcp.example.com/rpc",
+        )
+        for ((raw, expectedUrl) in embedded) {
+            val redacted = SensitiveRedactor.redactText(raw)
+            assertTrue("Missing sanitized URL in $redacted", redacted.contains(expectedUrl))
+            assertFalse("Leaked user in $redacted", redacted.contains("svc-user"))
+            assertFalse("Leaked pass in $redacted", redacted.contains("svc-pass"))
+        }
+
+        val benign = listOf(
+            "contact a@b.com",
+            "asset src/main@2x.png",
+            "path foo/bar@baz",
+            "file path/to/@alice/readme.md",
+            "text // not a url",
+            "mailto:user@example.com",
+        )
+        for (raw in benign) {
+            assertEquals(raw, SensitiveRedactor.redactText(raw))
+        }
+    }
+
+    @Test
+    fun m13SensitiveRedactorStripsLeadingUnicodeFormatCharsBeforeUrlUserInfo() {
+        val formatLeading = listOf(
+            "\u200B",
+            "\u200C",
+            "\u200D",
+            "\u2060",
+            "\u180E",
+            "\uFEFF",
+            "\u00AD",
+            "\u200E",
+            "\uD80D\uDC30",
+        )
+        for (prefix in formatLeading) {
+            val label = "U+%04X".format(prefix.codePointAt(0))
+            val rawUrl = prefix + "https://svc-user:svc-pass@mcp.example.com:8443/rpc?token=cfTok1&v=1#frag"
+            val redacted = SensitiveRedactor.redactUrl(rawUrl)
+            assertEquals(
+                "Unexpected redaction for leading $label",
+                "https://[REDACTED]@mcp.example.com:8443/rpc?token=[REDACTED]&v=1#frag",
+                redacted,
+            )
+            assertFalse("Leaked user for $label", redacted.contains("svc-user"))
+            assertFalse("Leaked pass for $label", redacted.contains("svc-pass"))
+            assertFalse("Leaked token for $label", redacted.contains("cfTok1"))
+
+            assertEquals(
+                "Unexpected protocol-relative redaction for $label",
+                "//[REDACTED]@mcp.example.com/rpc",
+                SensitiveRedactor.redactUrl(prefix + "//svc-user:svc-pass@mcp.example.com/rpc"),
+            )
+
+            val preview = SensitiveRedactor.redactArgsJson(
+                "web.fetch",
+                "{\"url\":\"${prefix}https://svc-user:svc-pass@mcp.example.com/rpc?token=cfTok2\"}",
+            )
+            assertFalse("Leaked user in $preview", preview.contains("svc-user"))
+            assertFalse("Leaked pass in $preview", preview.contains("svc-pass"))
+            assertFalse("Leaked token in $preview", preview.contains("cfTok2"))
+            assertTrue(
+                "Missing redacted URL in $preview",
+                preview.contains("https://[REDACTED]@mcp.example.com/rpc?token=[REDACTED]"),
+            )
+        }
+        assertEquals(
+            "https://mcp.example.com:8443/rpc?v=1#frag",
+            SensitiveRedactor.redactUrl("https://mcp.example.com:8443/rpc?v=1#frag"),
+        )
+    }
+
+    @Test
     fun m5SanitizeApprovalWireDataRecursesIntoArraysAndNormalizesKeys() {
         val runtime = PiAgentRuntime(
             initialConfig = PiAgentConfig(llmConfig = LlmEndpointConfig(apiKey = "")),

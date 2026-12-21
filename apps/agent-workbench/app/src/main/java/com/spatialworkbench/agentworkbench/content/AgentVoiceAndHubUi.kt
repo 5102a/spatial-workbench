@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -43,6 +44,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -53,7 +55,17 @@ import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TextField
 import com.pico.spatial.ui.graphics.SpatialHoverStyle
+import com.spatialworkbench.acp.ApprovalDecisionValue
 import com.spatialworkbench.agentcore.ai.LlmProviderKind
+import com.spatialworkbench.agentcore.json.JsonArray
+import com.spatialworkbench.agentcore.json.JsonBool
+import com.spatialworkbench.agentcore.json.JsonNull
+import com.spatialworkbench.agentcore.json.JsonNumber
+import com.spatialworkbench.agentcore.json.JsonObject
+import com.spatialworkbench.agentcore.json.JsonParseException
+import com.spatialworkbench.agentcore.json.JsonString
+import com.spatialworkbench.agentcore.json.MiniJson
+import com.spatialworkbench.agentcore.json.jsonObject
 import com.spatialworkbench.agentcore.ai.LlmReasoningEffort
 import com.spatialworkbench.agentworkbench.platform.WakeWordMatcher
 import com.spatialworkbench.agentworkbench.i18n.ResolvedLanguage
@@ -62,6 +74,8 @@ import com.spatialworkbench.agentworkbench.platform.A2aTaskState
 import com.spatialworkbench.agentworkbench.platform.AgentChatEntry
 import com.spatialworkbench.agentworkbench.platform.AgentCoordinatorUiState
 import com.spatialworkbench.agentworkbench.platform.AgentMessageRole
+import com.spatialworkbench.agentworkbench.platform.AgentRuntimePrefsStore
+import com.spatialworkbench.agentworkbench.platform.AgentRuntimeSettings
 import com.spatialworkbench.agentworkbench.platform.SpatialAgentCoordinator
 import com.spatialworkbench.agentworkbench.platform.VoiceAssistantPhase
 import com.spatialworkbench.agentworkbench.platform.VoiceAssistantUiState
@@ -102,6 +116,7 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialTypography
 import com.spatialworkbench.agentworkbench.spatialkit.spatialInteractiveHover
 import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 /** Color role resolved against the active WP-01 v2 semantic palette (never a raw literal). */
 enum class AgentHubColorRole {
@@ -128,7 +143,393 @@ enum class AgentHubColorRole {
 }
 
 /**
- * Agent Hub status matrix for the local Nova agent. Every state carries a label, a marker and a
+ * Pure state layer for HUB-02/HUB-04 local synthetic task display. It intentionally reuses the
+ * WP-06 [AgentHubStateMatrix]/[AgentHubAgentStatus] matrix and never claims an upstream
+ * connection: real task records, live voice ingress, tool receipts and remote artifact delivery
+ * are explicitly marked `NOT_IMPLEMENTED_UPSTREAM` / `NOT_AVAILABLE_UPSTREAM`.
+ */
+object AgentHubUpstreamBoundary {
+    const val NOT_IMPLEMENTED_UPSTREAM = "NOT_IMPLEMENTED_UPSTREAM"
+    const val NOT_AVAILABLE_UPSTREAM = "NOT_AVAILABLE_UPSTREAM"
+
+    data class Entry(
+        val key: String,
+        val labelZh: String,
+        val labelEn: String,
+        val marker: String,
+    ) {
+        init {
+            require(key.isNotBlank()) { "upstream boundary key must not be blank" }
+            require(marker == NOT_IMPLEMENTED_UPSTREAM || marker == NOT_AVAILABLE_UPSTREAM) {
+                "unsupported upstream marker: $marker"
+            }
+        }
+    }
+
+    val entries: List<Entry> = listOf(
+        Entry("target_task_records", "目标端任务记录", "Target task records", NOT_AVAILABLE_UPSTREAM),
+        Entry("voice_ingress", "真实语音入口", "Live voice ingress", NOT_IMPLEMENTED_UPSTREAM),
+        Entry("tool_receipts", "工具回执", "Tool receipts", NOT_IMPLEMENTED_UPSTREAM),
+        Entry("remote_artifacts", "远端成果返回", "Remote artifact delivery", NOT_AVAILABLE_UPSTREAM),
+        Entry("task_actions", "任务操作与重试", "Task actions & retry", NOT_IMPLEMENTED_UPSTREAM),
+    )
+}
+
+/** A local synthetic artifact placeholder; always marked not connected to upstream. */
+data class AgentHubLocalArtifact(
+    val artifactId: String,
+    val title: String,
+    val placeholderSummary: String,
+) {
+    init {
+        require(artifactId.isNotBlank()) { "artifactId must not be blank" }
+        require(title.isNotBlank()) { "artifact title must not be blank" }
+    }
+
+    val marker: String
+        get() = AgentHubUpstreamBoundary.NOT_AVAILABLE_UPSTREAM
+
+    val synthetic: Boolean
+        get() = true
+}
+
+/**
+ * Local synthetic task view record. `synthetic` must stay true: real target records are not
+ * available in this slice and are surfaced as [AgentHubUpstreamBoundary.NOT_AVAILABLE_UPSTREAM].
+ * [updatedAtUnixMs] / [remoteState] may be null so missing fields can be tested as fail-closed.
+ */
+data class AgentHubLocalTask(
+    val taskId: String,
+    val title: String = "",
+    val remoteState: A2aTaskState? = null,
+    val updatedAtUnixMs: Long? = null,
+    val expiresAtUnixMs: Long? = null,
+    val offline: Boolean = false,
+    val synthetic: Boolean = true,
+    val artifacts: List<AgentHubLocalArtifact> = emptyList(),
+) {
+    init {
+        require(taskId.isNotBlank()) { "taskId must not be blank" }
+        require(synthetic) { "Only local synthetic tasks are representable in HUB-04" }
+    }
+}
+
+/** Stable taskId-keyed binding; no title/index fallback exists. */
+data class AgentHubTaskBinding(
+    val taskId: String,
+    val sessionId: String,
+    val windowId: String,
+    val owner: String,
+) {
+    init {
+        require(taskId.isNotBlank()) { "taskId must not be blank" }
+        require(sessionId.isNotBlank()) { "sessionId must not be blank" }
+        require(windowId.isNotBlank()) { "windowId must not be blank" }
+        require(owner.isNotBlank()) { "owner must not be blank" }
+    }
+}
+
+sealed interface AgentHubTaskBindingResolution {
+    data class Mapped(val binding: AgentHubTaskBinding) : AgentHubTaskBindingResolution
+    data class Unmapped(val taskId: String) : AgentHubTaskBindingResolution
+}
+
+/**
+ * Stable local task -> session/window/owner book. Bindings are keyed only by taskId and the first
+ * binding for a taskId wins; conflicting rebinds are rejected so reorder/reopen cannot drift.
+ */
+class AgentHubTaskBindingBook(bindings: List<AgentHubTaskBinding> = emptyList()) {
+    private val byTaskId = LinkedHashMap<String, AgentHubTaskBinding>()
+
+    init {
+        for (binding in bindings) {
+            check(bind(binding)) { "Conflicting duplicate binding for ${binding.taskId}" }
+        }
+    }
+
+    fun bind(binding: AgentHubTaskBinding): Boolean {
+        val existing = byTaskId[binding.taskId]
+        if (existing != null) return existing == binding
+        byTaskId[binding.taskId] = binding
+        return true
+    }
+
+    fun resolve(taskId: String?): AgentHubTaskBindingResolution {
+        val id = taskId?.trim().orEmpty()
+        if (id.isEmpty()) return AgentHubTaskBindingResolution.Unmapped("")
+        val binding = byTaskId[id] ?: return AgentHubTaskBindingResolution.Unmapped(id)
+        return AgentHubTaskBindingResolution.Mapped(binding)
+    }
+
+    fun bindings(): List<AgentHubTaskBinding> = byTaskId.values.toList()
+}
+
+data class AgentHubLocalTaskRow(
+    val task: AgentHubLocalTask,
+    val status: AgentHubAgentStatus,
+    val binding: AgentHubTaskBindingResolution,
+)
+
+/** Pure projection of tasks to status + stable taskId binding; order never selects a binding. */
+object AgentHubLocalTaskProjection {
+    fun project(
+        tasks: List<AgentHubLocalTask>,
+        bindings: AgentHubTaskBindingBook,
+        nowUnixMs: Long,
+        staleAfterMs: Long = AgentHubStateMatrix.LOCAL_TASK_STALE_AFTER_MS,
+    ): List<AgentHubLocalTaskRow> = tasks.map { task ->
+        AgentHubLocalTaskRow(
+            task = task,
+            status = AgentHubStateMatrix.resolveLocalTaskStatus(task, nowUnixMs, staleAfterMs),
+            binding = bindings.resolve(task.taskId),
+        )
+    }
+}
+
+data class AgentHubLocalTaskSnapshot(
+    val tasks: List<AgentHubLocalTask>,
+    val bindings: List<AgentHubTaskBinding>,
+)
+
+/**
+ * Pure-JVM JSON codec for local task snapshots (used to prove reopen/reorder stability). Malformed
+ * or ambiguous input fails closed with `null`; no network, disk or Android dependency is used.
+ */
+object AgentHubLocalTaskCodec {
+    const val SCHEMA_VERSION: Int = 1
+    private val STRICT_INTEGER_LITERAL: Regex = Regex("""-?(?:0|[1-9][0-9]*)""")
+
+    /**
+     * Strict integer field parser: only canonical JSON integer literals that fit in [Long] are
+     * accepted. Fractions, exponents, out-of-range values and non-finite forms fail closed.
+     */
+    private fun strictLong(field: JsonNumber): Long? {
+        val raw = field.rawText ?: return null
+        if (!STRICT_INTEGER_LITERAL.matches(raw)) return null
+        return raw.toLongOrNull()
+    }
+
+    fun encode(snapshot: AgentHubLocalTaskSnapshot): String {
+        val tasks = snapshot.tasks.map { task ->
+            jsonObject {
+                put("taskId", task.taskId)
+                put("title", task.title)
+                put("state", task.remoteState?.wireId)
+                put("updatedAtUnixMs", task.updatedAtUnixMs?.let { JsonNumber(it) } ?: JsonNull)
+                put("expiresAtUnixMs", task.expiresAtUnixMs?.let { JsonNumber(it) } ?: JsonNull)
+                put("offline", task.offline)
+                put("synthetic", task.synthetic)
+                putArray(
+                    "artifacts",
+                    task.artifacts.map { artifact ->
+                        jsonObject {
+                            put("artifactId", artifact.artifactId)
+                            put("title", artifact.title)
+                            put("placeholderSummary", artifact.placeholderSummary)
+                        }
+                    },
+                )
+            }
+        }
+        val bindings = snapshot.bindings.map { binding ->
+            jsonObject {
+                put("taskId", binding.taskId)
+                put("sessionId", binding.sessionId)
+                put("windowId", binding.windowId)
+                put("owner", binding.owner)
+            }
+        }
+        return MiniJson.stringify(
+            jsonObject {
+                put("schema", SCHEMA_VERSION)
+                putArray("tasks", tasks)
+                putArray("bindings", bindings)
+            },
+        )
+    }
+
+    fun decode(raw: String): AgentHubLocalTaskSnapshot? {
+        if (raw.isBlank()) return null
+        val root = try {
+            MiniJson.parseObject(raw)
+        } catch (_: JsonParseException) {
+            return null
+        }
+        val schema = (root["schema"] as? JsonNumber)?.let { strictLong(it) } ?: return null
+        if (schema != SCHEMA_VERSION.toLong()) return null
+        val taskArray = root.arr("tasks") ?: return null
+        val bindingArray = root.arr("bindings") ?: return null
+        val tasks = ArrayList<AgentHubLocalTask>()
+        val seenTasks = HashSet<String>()
+        for (item in taskArray.items) {
+            val obj = item as? JsonObject ?: return null
+            val taskId = obj.str("taskId")?.takeIf { it.isNotBlank() } ?: return null
+            if (!seenTasks.add(taskId)) return null
+            val title = when (val field = obj["title"]) {
+                null, JsonNull -> ""
+                is JsonString -> field.value
+                else -> return null
+            }
+            val state = when (val field = obj["state"]) {
+                null, JsonNull -> null
+                is JsonString -> A2aTaskState.fromWire(field.value)
+                else -> return null
+            }
+            val updatedAt = when (val field = obj["updatedAtUnixMs"]) {
+                null, JsonNull -> null
+                is JsonNumber -> strictLong(field) ?: return null
+                else -> return null
+            }
+            val expiresAt = when (val field = obj["expiresAtUnixMs"]) {
+                null, JsonNull -> null
+                is JsonNumber -> strictLong(field) ?: return null
+                else -> return null
+            }
+            val offline = when (val field = obj["offline"]) {
+                null, JsonNull -> false
+                is JsonBool -> field.value
+                else -> return null
+            }
+            val synthetic = when (val field = obj["synthetic"]) {
+                is JsonBool -> field.value
+                else -> return null
+            }
+            if (!synthetic) return null
+            val artifactArray = when (val field = obj["artifacts"]) {
+                null, JsonNull -> JsonArray()
+                is JsonArray -> field
+                else -> return null
+            }
+            val artifacts = ArrayList<AgentHubLocalArtifact>()
+            for (artifactItem in artifactArray.items) {
+                val artifactObj = artifactItem as? JsonObject ?: return null
+                val artifactId = artifactObj.str("artifactId")?.takeIf { it.isNotBlank() } ?: return null
+                val artifactTitle = artifactObj.str("title")?.takeIf { it.isNotBlank() } ?: return null
+                val summary = artifactObj.str("placeholderSummary") ?: ""
+                artifacts += AgentHubLocalArtifact(artifactId, artifactTitle, summary)
+            }
+            tasks += AgentHubLocalTask(
+                taskId = taskId,
+                title = title,
+                remoteState = state,
+                updatedAtUnixMs = updatedAt,
+                expiresAtUnixMs = expiresAt,
+                offline = offline,
+                synthetic = true,
+                artifacts = artifacts,
+            )
+        }
+        val bindings = ArrayList<AgentHubTaskBinding>()
+        val seenBindings = HashSet<String>()
+        for (item in bindingArray.items) {
+            val obj = item as? JsonObject ?: return null
+            val taskId = obj.str("taskId")?.takeIf { it.isNotBlank() } ?: return null
+            if (!seenBindings.add(taskId)) return null
+            bindings += AgentHubTaskBinding(
+                taskId = taskId,
+                sessionId = obj.str("sessionId")?.takeIf { it.isNotBlank() } ?: return null,
+                windowId = obj.str("windowId")?.takeIf { it.isNotBlank() } ?: return null,
+                owner = obj.str("owner")?.takeIf { it.isNotBlank() } ?: return null,
+            )
+        }
+        return AgentHubLocalTaskSnapshot(tasks = tasks, bindings = bindings)
+    }
+}
+
+/** Deterministic synthetic fixtures covering every HUB-02 state and incomplete-data fallback. */
+object AgentHubLocalSampleData {
+    fun syntheticTasks(nowUnixMs: Long): List<AgentHubLocalTask> = listOf(
+        AgentHubLocalTask(
+            taskId = "local-task-queued",
+            title = "整理本地检查清单（合成）",
+            remoteState = A2aTaskState.SUBMITTED,
+            updatedAtUnixMs = nowUnixMs - 30_000L,
+            expiresAtUnixMs = nowUnixMs + 600_000L,
+        ),
+        AgentHubLocalTask(
+            taskId = "local-task-running",
+            title = "生成工作台概览（合成）",
+            remoteState = A2aTaskState.WORKING,
+            updatedAtUnixMs = nowUnixMs - 20_000L,
+            expiresAtUnixMs = nowUnixMs + 600_000L,
+        ),
+        AgentHubLocalTask(
+            taskId = "local-task-awaiting",
+            title = "等待人工确认的受控操作（合成）",
+            remoteState = A2aTaskState.INPUT_REQUIRED,
+            updatedAtUnixMs = nowUnixMs - 10_000L,
+            expiresAtUnixMs = nowUnixMs + 300_000L,
+        ),
+        AgentHubLocalTask(
+            taskId = "local-task-completed",
+            title = "合成报告与占位成果",
+            remoteState = A2aTaskState.COMPLETED,
+            updatedAtUnixMs = nowUnixMs - 45_000L,
+            expiresAtUnixMs = nowUnixMs + 900_000L,
+            artifacts = listOf(
+                AgentHubLocalArtifact(
+                    artifactId = "artifact-local-report",
+                    title = "本地合成报告占位",
+                    placeholderSummary = "本地合成占位；未连接远端成果返回。",
+                ),
+                AgentHubLocalArtifact(
+                    artifactId = "artifact-local-clip",
+                    title = "本地合成片段占位",
+                    placeholderSummary = "本地合成占位，不含真实媒体；未连接远端成果返回。",
+                ),
+            ),
+        ),
+        AgentHubLocalTask(
+            taskId = "local-task-failed",
+            title = "失败的本地合成任务",
+            remoteState = A2aTaskState.FAILED,
+            updatedAtUnixMs = nowUnixMs - 60_000L,
+            expiresAtUnixMs = nowUnixMs + 600_000L,
+        ),
+        AgentHubLocalTask(
+            taskId = "local-task-expired",
+            title = "已过期/陈旧的本地合成任务",
+            remoteState = A2aTaskState.INPUT_REQUIRED,
+            updatedAtUnixMs = nowUnixMs - AgentHubStateMatrix.LOCAL_TASK_STALE_AFTER_MS - 1_000L,
+            expiresAtUnixMs = nowUnixMs + 600_000L,
+        ),
+        AgentHubLocalTask(
+            taskId = "local-task-offline",
+            title = "离线目标上的本地合成任务",
+            remoteState = A2aTaskState.WORKING,
+            updatedAtUnixMs = nowUnixMs - 15_000L,
+            expiresAtUnixMs = nowUnixMs + 600_000L,
+            offline = true,
+        ),
+        AgentHubLocalTask(
+            taskId = "local-task-unknown",
+            title = "字段缺失的本地合成任务",
+            remoteState = null,
+            updatedAtUnixMs = null,
+            expiresAtUnixMs = null,
+        ),
+    )
+
+    fun bindings(): AgentHubTaskBindingBook = AgentHubTaskBindingBook(
+        listOf(
+            AgentHubTaskBinding("local-task-queued", "session-alpha-01", "window-hub-queue", "owner-pico-01"),
+            AgentHubTaskBinding("local-task-running", "session-alpha-01", "window-arena-main", "owner-pico-01"),
+            AgentHubTaskBinding("local-task-awaiting", "session-beta-02", "window-approval-sheet", "owner-host-pc"),
+            AgentHubTaskBinding("local-task-completed", "session-beta-02", "window-results", "owner-host-pc"),
+            AgentHubTaskBinding("local-task-failed", "session-gamma-03", "window-trace", "owner-pico-02"),
+            AgentHubTaskBinding("local-task-expired", "session-gamma-03", "window-hub-queue", "owner-pico-02"),
+            AgentHubTaskBinding("local-task-offline", "session-delta-04", "window-remote-desktop", "owner-host-offline"),
+        ),
+    )
+
+    fun snapshot(nowUnixMs: Long): AgentHubLocalTaskSnapshot =
+        AgentHubLocalTaskSnapshot(tasks = syntheticTasks(nowUnixMs), bindings = bindings().bindings())
+}
+
+/**
+ * Single Agent Hub status matrix shared by the local Nova agent and the HUB-02 local task
+ * projection. The three local task display states [QUEUED], [EXPIRED] and [OFFLINE] extend the
+ * WP-06 matrix instead of creating a second one. Every state carries a label, a marker and a
  * v2 token role (triple-coded), and [UNKNOWN] is never treated as success or completion.
  */
 enum class AgentHubAgentStatus(
@@ -139,6 +540,7 @@ enum class AgentHubAgentStatus(
     val terminal: Boolean,
 ) {
     IDLE("idle", "IDLE", "clock-counter-clockwise", AgentHubColorRole.MUTED, false),
+    QUEUED("queued", "QUEUED", "list-bullets", AgentHubColorRole.CYAN, false),
     WORKING("working", "WORK", "arrows-clockwise", AgentHubColorRole.SUCCESS, false),
     LISTENING("listening", "LISTEN", "broadcast", AgentHubColorRole.CYAN, false),
     SPEAKING("speaking", "SPEAK", "speaker-high", AgentHubColorRole.ACCENT, false),
@@ -146,6 +548,8 @@ enum class AgentHubAgentStatus(
     COMPLETED("completed", "DONE", "check-circle", AgentHubColorRole.CYAN, true),
     FAILED("failed", "FAILED", "warning-circle", AgentHubColorRole.DANGER, true),
     CANCELED("canceled", "CANCELED", "stop", AgentHubColorRole.MUTED, true),
+    EXPIRED("expired", "EXPIRED", "x", AgentHubColorRole.WARN, true),
+    OFFLINE("offline", "OFFLINE", "power", AgentHubColorRole.MUTED, false),
     UNKNOWN("unknown", "UNKNOWN", "info", AgentHubColorRole.MUTED, false),
     ;
 
@@ -164,8 +568,12 @@ enum class AgentHubAgentStatus(
  * state (never success); unrecognized A2A states map to `UNKNOWN` and must not be shown as success.
  */
 object AgentHubStateMatrix {
+    /** Freshness window for local synthetic task snapshots; older records are shown as expired. */
+    const val LOCAL_TASK_STALE_AFTER_MS: Long = 5 * 60 * 1000L
+
     fun agentLabel(status: AgentHubAgentStatus, isZh: Boolean): String = when (status) {
         AgentHubAgentStatus.IDLE -> if (isZh) "空闲" else "Idle"
+        AgentHubAgentStatus.QUEUED -> if (isZh) "排队中" else "Queued"
         AgentHubAgentStatus.WORKING -> if (isZh) "工作中" else "Working"
         AgentHubAgentStatus.LISTENING -> if (isZh) "聆听中" else "Listening"
         AgentHubAgentStatus.SPEAKING -> if (isZh) "说话中" else "Speaking"
@@ -173,11 +581,14 @@ object AgentHubStateMatrix {
         AgentHubAgentStatus.COMPLETED -> if (isZh) "已完成" else "Completed"
         AgentHubAgentStatus.FAILED -> if (isZh) "失败" else "Failed"
         AgentHubAgentStatus.CANCELED -> if (isZh) "已取消" else "Canceled"
+        AgentHubAgentStatus.EXPIRED -> if (isZh) "已过期" else "Expired"
+        AgentHubAgentStatus.OFFLINE -> if (isZh) "离线" else "Offline"
         AgentHubAgentStatus.UNKNOWN -> if (isZh) "未知" else "Unknown"
     }
 
     fun agentDescription(status: AgentHubAgentStatus, isZh: Boolean): String = when (status) {
         AgentHubAgentStatus.IDLE -> if (isZh) "等待语音或任务输入" else "Waiting for voice or task input"
+        AgentHubAgentStatus.QUEUED -> if (isZh) "已排队，尚未开始执行" else "Queued; not running yet"
         AgentHubAgentStatus.WORKING -> if (isZh) "正在执行本地工具或任务" else "Running a local tool or task"
         AgentHubAgentStatus.LISTENING -> if (isZh) "正在采集语音" else "Capturing voice input"
         AgentHubAgentStatus.SPEAKING -> if (isZh) "正在播报回复" else "Speaking a reply"
@@ -186,7 +597,70 @@ object AgentHubStateMatrix {
         AgentHubAgentStatus.COMPLETED -> if (isZh) "任务已成功完成" else "Task completed successfully"
         AgentHubAgentStatus.FAILED -> if (isZh) "任务失败，可重试" else "Task failed and can be retried"
         AgentHubAgentStatus.CANCELED -> if (isZh) "任务已取消，可重新发起" else "Task canceled and can be restarted"
+        AgentHubAgentStatus.EXPIRED ->
+            if (isZh) "已过期或时间戳陈旧，不代表仍在执行或成功" else "Expired or stale timestamp; not running and not a success"
+        AgentHubAgentStatus.OFFLINE ->
+            if (isZh) "目标离线，无法确认当前状态，不代表在线或进行中" else "Target offline; state unconfirmed and never online or in progress"
         AgentHubAgentStatus.UNKNOWN -> if (isZh) "状态未知，不代表成功" else "State unknown; must not be read as success"
+    }
+
+    /** Task-facing labels layered on the same [AgentHubAgentStatus] matrix (no second state enum). */
+    fun taskLabel(status: AgentHubAgentStatus, isZh: Boolean): String = when (status) {
+        AgentHubAgentStatus.IDLE -> agentLabel(status, isZh)
+        AgentHubAgentStatus.QUEUED -> if (isZh) "排队中" else "Queued"
+        AgentHubAgentStatus.WORKING -> if (isZh) "进行中" else "Running"
+        AgentHubAgentStatus.LISTENING -> agentLabel(status, isZh)
+        AgentHubAgentStatus.SPEAKING -> agentLabel(status, isZh)
+        AgentHubAgentStatus.AWAITING_APPROVAL -> if (isZh) "等待人工" else "Awaiting human"
+        AgentHubAgentStatus.COMPLETED -> if (isZh) "已完成" else "Completed"
+        AgentHubAgentStatus.FAILED -> if (isZh) "失败" else "Failed"
+        AgentHubAgentStatus.CANCELED -> if (isZh) "已取消" else "Canceled"
+        AgentHubAgentStatus.EXPIRED -> if (isZh) "已过期" else "Expired"
+        AgentHubAgentStatus.OFFLINE -> if (isZh) "离线" else "Offline"
+        AgentHubAgentStatus.UNKNOWN -> if (isZh) "未知" else "Unknown"
+    }
+
+    fun taskDescription(status: AgentHubAgentStatus, isZh: Boolean): String = when (status) {
+        AgentHubAgentStatus.AWAITING_APPROVAL ->
+            if (isZh) {
+                "等待本机人工确认；仅可经既有审批浮层物理按钮处理，本区域不自动批准"
+            } else {
+                "Waiting for local human confirmation; handled only by the physical-button approval sheet, never auto-approved here"
+            }
+        else -> agentDescription(status, isZh)
+    }
+
+    /**
+     * Local task projection into the shared WP-06 status matrix. Precedence is fail-closed:
+     * missing task -> UNKNOWN; offline -> OFFLINE (never online/running); missing/invalid
+     * timestamps -> UNKNOWN; stale or past-expiry -> EXPIRED; only then map the A2A wire state.
+     */
+    fun resolveLocalTaskStatus(
+        task: AgentHubLocalTask?,
+        nowUnixMs: Long,
+        staleAfterMs: Long = LOCAL_TASK_STALE_AFTER_MS,
+    ): AgentHubAgentStatus {
+        if (task == null || task.taskId.isBlank()) return AgentHubAgentStatus.UNKNOWN
+        if (task.offline) return AgentHubAgentStatus.OFFLINE
+        val updatedAt = task.updatedAtUnixMs ?: return AgentHubAgentStatus.UNKNOWN
+        if (updatedAt <= 0L || nowUnixMs <= 0L) return AgentHubAgentStatus.UNKNOWN
+        if (updatedAt > nowUnixMs) return AgentHubAgentStatus.UNKNOWN
+        if (staleAfterMs < 0L) return AgentHubAgentStatus.UNKNOWN
+        if (nowUnixMs - updatedAt > staleAfterMs) return AgentHubAgentStatus.EXPIRED
+        val expiresAt = task.expiresAtUnixMs
+        if (expiresAt != null && (expiresAt <= 0L || nowUnixMs >= expiresAt)) {
+            return AgentHubAgentStatus.EXPIRED
+        }
+        return when (task.remoteState) {
+            A2aTaskState.SUBMITTED -> AgentHubAgentStatus.QUEUED
+            A2aTaskState.WORKING -> AgentHubAgentStatus.WORKING
+            A2aTaskState.INPUT_REQUIRED -> AgentHubAgentStatus.AWAITING_APPROVAL
+            A2aTaskState.COMPLETED -> AgentHubAgentStatus.COMPLETED
+            A2aTaskState.FAILED -> AgentHubAgentStatus.FAILED
+            A2aTaskState.CANCELED -> AgentHubAgentStatus.CANCELED
+            A2aTaskState.UNKNOWN -> AgentHubAgentStatus.UNKNOWN
+            null -> AgentHubAgentStatus.UNKNOWN
+        }
     }
 
     fun a2aLabel(state: A2aTaskState, isZh: Boolean): String = when (state) {
@@ -1190,12 +1664,36 @@ fun AgentAndA2aSettingsSection(
     pendingApprovals: List<AgentHubApprovalRequest> = emptyList(),
     approvalNowUnixMs: Long = System.currentTimeMillis(),
     onSubmitApproval: ((HitlApprovalRequest, HitlApprovalDecision) -> HitlApprovalStatus)? = null,
+    approvalSheetState: ApprovalSheetUiState = ApprovalSheetUiState.EMPTY,
 ) {
     val colors = LocalSpatialV2Tokens.current.colors
     val isZh = strings.language == ResolvedLanguage.ZH_CN
     val agentState by SpatialAgentCoordinator.state.collectAsState()
     val voiceState by SpatialAgentCoordinator.voiceState.collectAsState()
     val settings = agentState.settings
+    val context = LocalContext.current
+    val upgradeGate = remember(context) {
+        SecurityUpgradeNoticeGate(
+            isPending = { AgentRuntimePrefsStore.isSecurityUpgradeNoticePending(context) },
+            consume = { AgentRuntimePrefsStore.consumeSecurityUpgradeNotice(context) },
+        )
+    }
+    var showSecurityUpgradeNotice by remember { mutableStateOf(false) }
+    LaunchedEffect(upgradeGate) {
+        if (upgradeGate.shouldPresentOnLoad()) {
+            showSecurityUpgradeNotice = true
+        }
+    }
+    var securityToggleUi by remember { mutableStateOf(SecurityToggleUiState()) }
+    fun dispatchSecurityToggle(event: SecurityToggleEvent) {
+        val (next, effect) = SecurityToggleSpec.reduce(securityToggleUi, event)
+        securityToggleUi = next
+        if (effect is SecurityToggleEffect.DisableNow || effect is SecurityToggleEffect.EnableNow) {
+            SpatialAgentCoordinator.updateSettings { current ->
+                SecurityToggleSpec.apply(current, effect)
+            }
+        }
+    }
 
     var baseUrlDraft by remember(settings.llmConfig.baseUrl) { mutableStateOf(settings.llmConfig.baseUrl) }
     var apiKeyDraft by remember(settings.llmConfig.apiKey) { mutableStateOf(settings.llmConfig.apiKey) }
@@ -1211,6 +1709,30 @@ fun AgentAndA2aSettingsSection(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.bentoGridGapDp.dp),
     ) {
+        if (showSecurityUpgradeNotice) {
+            SpatialGlassCard(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = if (isZh) "安全升级提示（仅显示一次）" else "Security Upgrade Notice (shown once)",
+                    color = colors.warn.toComposeColor(),
+                    style = SpatialTypography.cardTitle,
+                )
+                Text(
+                    text = if (isZh) {
+                        "为防误用，升级后「向 AetherDesk A2A Hub 注册本机智能体」与「允许智能体操控串流、MCP 与远端 Agent」已默认关闭（fail-closed）。如确需使用，请在下方设置中逐项显式开启并二次确认，自行承担远程访问与操控风险。"
+                    } else {
+                        "To prevent accidental exposure, \"Register Built-in Agent to A2A Hub\" and \"Allow Remote Stream, MCP & A2A Control\" are off by default after the upgrade (fail-closed). If needed, explicitly enable each toggle below and confirm the risk yourself."
+                    },
+                    color = colors.fg.toComposeColor(),
+                    style = SpatialTypography.body,
+                )
+                SpatialGhostIconButton(
+                    text = if (isZh) "我知道了" else "Got it",
+                    compact = true,
+                    onClick = { showSecurityUpgradeNotice = false },
+                )
+            }
+        }
+
         // 1. Built-in Pi-Core LLM API Configuration
         SpatialSectionHeader(if (isZh) "星澜（Nova）· 大模型 API 与思考强度" else "Nova · LLM API & Reasoning Effort")
         val providers = LlmProviderKind.entries
@@ -1555,7 +2077,12 @@ fun AgentAndA2aSettingsSection(
                 subtitle = if (isZh) "授权 PC 可自动发现 Pico-Spatial-Workbench:${settings.a2aAgentId} 并经 E2EE QUIC 调用" else "Allows paired PC AetherDesk Hub to discover & invoke this headset agent over QUIC",
                 checked = settings.a2aHostEnabled,
                 onToggle = {
-                    SpatialAgentCoordinator.updateSettings { it.copy(a2aHostEnabled = !it.a2aHostEnabled) }
+                    dispatchSecurityToggle(
+                        SecurityToggleEvent.ToggleRequested(
+                            kind = SecurityToggleKind.A2A_HOST,
+                            currentlyEnabled = settings.a2aHostEnabled,
+                        ),
+                    )
                 },
             )
             SpatialToggleRow(
@@ -1567,14 +2094,72 @@ fun AgentAndA2aSettingsSection(
                 },
                 checked = settings.allowRemoteControl,
                 onToggle = {
-                    SpatialAgentCoordinator.updateSettings { it.copy(allowRemoteControl = !it.allowRemoteControl) }
+                    dispatchSecurityToggle(
+                        SecurityToggleEvent.ToggleRequested(
+                            kind = SecurityToggleKind.ALLOW_REMOTE_CONTROL,
+                            currentlyEnabled = settings.allowRemoteControl,
+                        ),
+                    )
                 },
             )
+            securityToggleUi.pending?.let { pendingKind ->
+                val enablingA2aHub = pendingKind == SecurityToggleKind.A2A_HOST
+                SpatialGlassCard(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = if (enablingA2aHub) {
+                            if (isZh) "确认开启 A2A Hub 注册？（二次确认）" else "Enable A2A Hub registration? (confirm)"
+                        } else {
+                            if (isZh) "确认允许远程操控？（二次确认）" else "Allow remote control? (confirm)"
+                        },
+                        color = colors.warn.toComposeColor(),
+                        style = SpatialTypography.cardTitle,
+                    )
+                    Text(
+                        text = if (enablingA2aHub) {
+                            if (isZh) {
+                                "开启后，已配对主机或远端 Agent 可能自动发现并调用本机智能体，存在远程访问风险。关闭会立即生效。"
+                            } else {
+                                "Once enabled, paired hosts or remote agents may discover and invoke this device's agent, creating remote access risk. Turning it off takes effect immediately."
+                            }
+                        } else {
+                            if (isZh) {
+                                "开启后允许本机工具执行串流输入注入、MCP 调用与远端 A2A 委派，存在远程操控风险。关闭会立即生效。"
+                            } else {
+                                "Once enabled, tools may inject stream input, call MCP servers and delegate to remote A2A peers, creating remote control risk. Turning it off takes effect immediately."
+                            }
+                        },
+                        color = colors.fg2.toComposeColor(),
+                        style = SpatialTypography.meta,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SpatialGlassButton(
+                            text = if (isZh) "取消" else "Cancel",
+                            variant = GlassButtonVariant.SECONDARY,
+                            compact = true,
+                            onClick = {
+                                dispatchSecurityToggle(SecurityToggleEvent.Cancel)
+                            },
+                        )
+                        SpatialGlassButton(
+                            text = if (isZh) "我已了解风险，确认开启" else "I understand the risk, enable",
+                            variant = GlassButtonVariant.PRIMARY,
+                            compact = true,
+                            onClick = {
+                                dispatchSecurityToggle(SecurityToggleEvent.ConfirmEnable)
+                            },
+                        )
+                    }
+                }
+            }
             Text(
                 text = if (isZh) {
-                    "${HitlApprovalSpec.BOUNDARY_NOTICE_ZH}。ToolApprovalRequest / pendingApprovals 目前仅存在于前端 TS 合约，Rust Gateway 尚未强制拦截；不得宣称安全闭环，也不能视为服务端安全边界。"
+                    "${HitlApprovalSpec.BOUNDARY_NOTICE_ZH}。本机 Kotlin PEP 的原始审批浮层（SpatialApprovalSheet）已接线，但 Rust Gateway 尚未强制拦截；不得宣称安全闭环，也不能视为服务端安全边界。"
                 } else {
-                    "${HitlApprovalSpec.BOUNDARY_NOTICE_EN}. ToolApprovalRequest / pendingApprovals currently exist only in the frontend TS contract and the Rust Gateway does not enforce them; never claim a security closed loop and do not treat this as a server-side security boundary."
+                    "${HitlApprovalSpec.BOUNDARY_NOTICE_EN}. The local Kotlin PEP now ships the native SpatialApprovalSheet, but the Rust Gateway does not enforce approvals yet; never claim a security closed loop and do not treat this as a server-side security boundary."
                 },
                 color = colors.warn.toComposeColor(),
                 style = SpatialTypography.badge,
@@ -1882,5 +2467,171 @@ fun AgentAndA2aSettingsSection(
             nowUnixMs = approvalNowUnixMs,
             onSubmit = onSubmitApproval,
         )
+        AgentHubLocalTasksSection(
+            strings = strings,
+            approvalSheetState = approvalSheetState,
+            nowUnixMs = approvalNowUnixMs,
+        )
+    }
+}
+
+private const val APPROVAL_HOST_POLL_MS = 100L
+private const val APPROVAL_NOTICE_DURATION_MS = 4_000L
+
+/**
+ * Polls the real [ApprovalBroker]-backed [SpatialApprovalController] and exposes the trusted
+ * approval sheet state to the top-most HomePage augment layer. Approval and denial callbacks
+ * are physical UI button paths only; voice utterances never reach this controller.
+ */
+@Composable
+internal fun rememberSpatialApprovalHost(language: ResolvedLanguage): SpatialApprovalHostState {
+    val latestLanguage by rememberUpdatedState(language)
+    var sheetState by remember { mutableStateOf(ApprovalSheetUiState.EMPTY) }
+    var noticeKind by remember { mutableStateOf<ApprovalSheetNoticeKind?>(null) }
+
+    fun publishNotice(kind: ApprovalSheetNoticeKind) {
+        noticeKind = kind
+        SpatialAgentCoordinator.announceApprovalOutcome(kind, latestLanguage)
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            val controller = SpatialAgentCoordinator.approvalSheetController()
+            val tick = controller.tick()
+            sheetState = tick.state
+            if (tick.expired.isNotEmpty()) {
+                publishNotice(ApprovalSheetNoticeKind.EXPIRED)
+            }
+            delay(APPROVAL_HOST_POLL_MS)
+        }
+    }
+
+    LaunchedEffect(noticeKind) {
+        val kind = noticeKind ?: return@LaunchedEffect
+        delay(APPROVAL_NOTICE_DURATION_MS)
+        if (noticeKind == kind) {
+            noticeKind = null
+        }
+    }
+
+    val onApprove: () -> Unit = {
+        val controller = SpatialAgentCoordinator.approvalSheetController()
+        val result = controller.approve(source = ApprovalInputSource.PHYSICAL_UI_BUTTON)
+        val tick = controller.tick()
+        sheetState = tick.state
+        if (result is ApprovalSheetDecisionResult.Expired || tick.expired.isNotEmpty()) {
+            publishNotice(ApprovalSheetNoticeKind.EXPIRED)
+        }
+    }
+    val onDeny: () -> Unit = {
+        val controller = SpatialAgentCoordinator.approvalSheetController()
+        val result = controller.deny(source = ApprovalInputSource.PHYSICAL_UI_BUTTON)
+        val tick = controller.tick()
+        sheetState = tick.state
+        when {
+            result is ApprovalSheetDecisionResult.Expired || tick.expired.isNotEmpty() ->
+                publishNotice(ApprovalSheetNoticeKind.EXPIRED)
+            result is ApprovalSheetDecisionResult.Submitted &&
+                result.decision == ApprovalDecisionValue.DENY ->
+                publishNotice(ApprovalSheetNoticeKind.DENIED)
+        }
+    }
+
+    return SpatialApprovalHostState(
+        sheetState = sheetState,
+        noticeKind = noticeKind,
+        onApprove = onApprove,
+        onDeny = onDeny,
+    )
+}
+
+/**
+ * Shows the one-time fail-closed security upgrade notice at most once per process after a
+ * migrated install. Consuming the pending flag is bound to presenting the notice.
+ */
+class SecurityUpgradeNoticeGate(
+    private val isPending: () -> Boolean,
+    private val consume: () -> Unit,
+) {
+    private var presented = false
+
+    fun shouldPresentOnLoad(): Boolean {
+        if (presented) return false
+        if (!isPending()) return false
+        presented = true
+        consume()
+        return true
+    }
+}
+
+enum class SecurityToggleKind {
+    A2A_HOST,
+    ALLOW_REMOTE_CONTROL,
+}
+
+data class SecurityToggleUiState(
+    val pending: SecurityToggleKind? = null,
+)
+
+sealed interface SecurityToggleEvent {
+    data class ToggleRequested(
+        val kind: SecurityToggleKind,
+        val currentlyEnabled: Boolean,
+    ) : SecurityToggleEvent
+
+    object ConfirmEnable : SecurityToggleEvent
+
+    object Cancel : SecurityToggleEvent
+}
+
+sealed interface SecurityToggleEffect {
+    data class DisableNow(val kind: SecurityToggleKind) : SecurityToggleEffect
+    data class EnableNow(val kind: SecurityToggleKind) : SecurityToggleEffect
+    data class ShowConfirmation(val kind: SecurityToggleKind) : SecurityToggleEffect
+    object DismissConfirmation : SecurityToggleEffect
+}
+
+/**
+ * Pure reducer for the Settings security toggles:
+ * - Default-off toggles are never enabled by a single tap; enabling emits [ShowConfirmation] and
+ *   only a subsequent [SecurityToggleEvent.ConfirmEnable] emits [EnableNow].
+ * - Disabling an enabled toggle takes effect immediately with no confirmation step.
+ */
+object SecurityToggleSpec {
+    fun reduce(
+        state: SecurityToggleUiState,
+        event: SecurityToggleEvent,
+    ): Pair<SecurityToggleUiState, SecurityToggleEffect?> = when (event) {
+        is SecurityToggleEvent.ToggleRequested ->
+            if (event.currentlyEnabled) {
+                SecurityToggleUiState(pending = null) to SecurityToggleEffect.DisableNow(event.kind)
+            } else {
+                SecurityToggleUiState(pending = event.kind) to SecurityToggleEffect.ShowConfirmation(event.kind)
+            }
+        SecurityToggleEvent.ConfirmEnable -> {
+            val kind = state.pending
+            if (kind == null) {
+                SecurityToggleUiState() to null
+            } else {
+                SecurityToggleUiState() to SecurityToggleEffect.EnableNow(kind)
+            }
+        }
+        SecurityToggleEvent.Cancel -> SecurityToggleUiState() to SecurityToggleEffect.DismissConfirmation
+    }
+
+    fun apply(
+        settings: AgentRuntimeSettings,
+        effect: SecurityToggleEffect,
+    ): AgentRuntimeSettings = when (effect) {
+        is SecurityToggleEffect.DisableNow -> when (effect.kind) {
+            SecurityToggleKind.A2A_HOST -> settings.copy(a2aHostEnabled = false)
+            SecurityToggleKind.ALLOW_REMOTE_CONTROL -> settings.copy(allowRemoteControl = false)
+        }
+        is SecurityToggleEffect.EnableNow -> when (effect.kind) {
+            SecurityToggleKind.A2A_HOST -> settings.copy(a2aHostEnabled = true)
+            SecurityToggleKind.ALLOW_REMOTE_CONTROL -> settings.copy(allowRemoteControl = true)
+        }
+        is SecurityToggleEffect.ShowConfirmation,
+        SecurityToggleEffect.DismissConfirmation -> settings
     }
 }

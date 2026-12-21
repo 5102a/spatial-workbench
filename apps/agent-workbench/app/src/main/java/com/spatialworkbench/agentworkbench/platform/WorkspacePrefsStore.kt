@@ -1,6 +1,7 @@
 package com.spatialworkbench.agentworkbench.platform
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.util.Log
 import com.spatialworkbench.agentworkbench.i18n.AppLanguage
 import com.spatialworkbench.agentworkbench.media.SavedPlaybackCodec
@@ -17,6 +18,8 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialBackdropTheme
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialUiThemeId
 import com.spatialworkbench.agentworkbench.spatialkit.WingSlotModule
 import com.spatialworkbench.agentworkbench.spatialkit.WorkspaceWindowTopology
+import com.spatialworkbench.agentworkbench.workspace.SpaceDecodeFailure
+import com.spatialworkbench.agentworkbench.workspace.SpaceSnapshot
 import com.spatialworkbench.agentworkbench.workspace.StreamControlMode
 import com.spatialworkbench.agentworkbench.workspace.WorkspacePreset
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
@@ -298,6 +301,53 @@ object WorkspacePrefsStore {
             if (parsed != null) return parsed
         }
         return null
+    }
+
+    /**
+     * Persists a leave snapshot under versioned keys without touching any other preference.
+     * Incomplete snapshots are rejected fail-closed so a corrupt capture never replaces a
+     * previously valid leave snapshot.
+     */
+    internal fun saveSpaceSnapshot(prefs: SharedPreferences, snapshot: SpaceSnapshot) {
+        if (!snapshot.isComplete) return
+        prefs.edit()
+            .putInt(SpaceSnapshotPrefsCodec.KEY_VERSION, SpaceSnapshotPrefsCodec.VERSION)
+            .putString(SpaceSnapshotPrefsCodec.KEY_PAYLOAD, SpaceSnapshotPrefsCodec.encode(snapshot))
+            .apply()
+    }
+
+    /**
+     * Reads the versioned leave snapshot. Missing storage is [SpaceSnapshotLoadResult.Absent];
+     * corrupt, legacy-version or incomplete records degrade without throwing and without
+     * modifying stored preferences.
+     */
+    internal fun loadSpaceSnapshot(prefs: SharedPreferences): SpaceSnapshotLoadResult = runCatching {
+        val version = if (prefs.contains(SpaceSnapshotPrefsCodec.KEY_VERSION)) {
+            prefs.getInt(SpaceSnapshotPrefsCodec.KEY_VERSION, -1)
+        } else {
+            null
+        }
+        val payload = if (prefs.contains(SpaceSnapshotPrefsCodec.KEY_PAYLOAD)) {
+            prefs.getString(SpaceSnapshotPrefsCodec.KEY_PAYLOAD, null)
+        } else {
+            null
+        }
+        SpaceSnapshotPrefsCodec.decode(version, payload)
+    }.getOrElse {
+        SpaceSnapshotLoadResult.Degraded(SpaceDecodeFailure.MALFORMED)
+    }
+
+    fun saveSpaceSnapshot(context: Context, snapshot: SpaceSnapshot) {
+        saveSpaceSnapshot(
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+            snapshot,
+        )
+    }
+
+    fun loadSpaceSnapshot(context: Context): SpaceSnapshotLoadResult = runCatching {
+        loadSpaceSnapshot(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+    }.getOrElse {
+        SpaceSnapshotLoadResult.Degraded(SpaceDecodeFailure.MALFORMED)
     }
 
     /** Persists non-secret AetherDesk target coordinates (tokens are intentionally never stored). */

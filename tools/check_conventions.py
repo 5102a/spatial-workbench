@@ -52,6 +52,7 @@ JS_SUPPRESSIONS = (
 JVM_SUPPRESSIONS = (("ktlint_disable", re.compile(r"ktlint-disable\b")),)
 JVM_ANNOTATION = re.compile(r"@(?:file:)?(?:kotlin\.|java\.lang\.)?Suppress(?:Warnings)?\s*\(")
 JVM_SKIP = re.compile(r"@(?:(?:org\.junit\.|kotlin\.test\.)?Ignore|(?:org\.junit\.jupiter\.api\.)?Disabled)\b")
+JVM_ASSUME_SKIP = re.compile(r"\b(?:assumeTrue\s*\(\s*false|assumeFalse\s*\(\s*true)\s*[,)]")
 JS_SKIP = re.compile(r"\b(?:it|test|describe|suite|context)\s*\.\s*skip\b")
 SECRET_PATTERNS = (
     ("private_key", re.compile(r"-----BEGIN [A-Z ]*" + r"PRIVATE KEY-----")),
@@ -203,7 +204,15 @@ def source_checks(path, text):
         markers[("lint/type suppression", "kotlin_suppress", "")] = len(JVM_ANNOTATION.findall(code))
     label, pattern = ("junit_skip", JVM_SKIP) if jvm else ("js_skip", JS_SKIP)
     markers[("test skip", label, "")] = len(pattern.findall(code))
+    if jvm:
+        markers[("test skip", "junit_assume_skip", "")] = len(JVM_ASSUME_SKIP.findall(code))
     return sum(1 for line in code.splitlines() if ASSERTION_PATTERN.search(line)), markers
+
+
+def jvm_assume_skips(text):
+    code = C_STYLE_TOKENS.sub(lambda match: " " + "\n" * match[0].count("\n"), text)
+    for match in JVM_ASSUME_SKIP.finditer(code):
+        yield code.count("\n", 0, match.start()) + 1, match.group(0).strip()
 
 
 def file_errors(base, head):
@@ -235,7 +244,11 @@ def file_errors(base, head):
             before, old_markers = source_checks(path, old)
             after, new_markers = source_checks(path, new)
             for category, label, _ in new_markers - old_markers:
-                yield f"{name!r}: prohibited {category} ({label})"
+                if label == "junit_assume_skip":
+                    for line, snippet in jvm_assume_skips(new):
+                        yield f"{name!r}:{line}: prohibited {category} ({label}): {snippet}"
+                else:
+                    yield f"{name!r}: prohibited {category} ({label})"
             if is_test_file(path) and after < before:
                 yield f"{name!r}: net assertion decrease ({before} -> {after})"
         if name not in present:

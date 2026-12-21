@@ -44,7 +44,6 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialAlwaysDarkTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialAnchorBinding
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialColorTokenV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialDensityV2
-import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignThemeV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassCard
@@ -52,7 +51,6 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialPanelScaffold
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialPrimitiveTokens
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialRoleDomainV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSceneLayout
-import com.spatialworkbench.agentworkbench.spatialkit.SpatialTextStyleTokenV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeProvider
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialTypography
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialVec3
@@ -84,12 +82,8 @@ object DevToolsDiagnosticsSpec {
     const val MUTATES_HOST_DEFAULTS: Boolean = false
     const val COMPOSE_SEMANTICS_TREE_VERIFIED: Boolean = false
     const val VISUAL_SNAPSHOT_VERIFIED: Boolean = false
-    const val TELEMETRY_FONT_FEATURE_SETTINGS: String = "tnum"
     const val TELEMETRY_SOFT_WRAP: Boolean = true
     const val TELEMETRY_MAX_LINES: Int = Int.MAX_VALUE
-
-    val telemetryTypography: SpatialTextStyleTokenV2 =
-        SpatialDesignTokensV2.typographyAndroidPico.telemetryMono
 
     fun telemetryStyle() = SpatialTypography.telemetryMono
 
@@ -118,11 +112,11 @@ object DevToolsDiagnosticsSpec {
     }
 
     /**
-     * Always-Dark routed-event log palette. It mirrors SpatialTelemetryHudSpec's frozen always-dark
-     * boundary: [SpatialAlwaysDarkTokensV2.TELEMETRY_BG] plus the dark semantic status tokens are
-     * returned for both global themes so the log stays readable without a light canvas.
+     * Always-Dark routed-event log palette shared by both global themes. It mirrors
+     * SpatialTelemetryHudSpec's frozen always-dark boundary: [SpatialAlwaysDarkTokensV2.TELEMETRY_BG]
+     * plus the dark semantic status tokens keep the log readable without a light canvas.
      */
-    fun routeLogPalette(theme: SpatialDesignThemeV2): RouteLogPalette {
+    fun routeLogPalette(): RouteLogPalette {
         val dark = SpatialDesignTokensV2.dark.colors
         return RouteLogPalette(
             background = SpatialAlwaysDarkTokensV2.TELEMETRY_BG,
@@ -189,7 +183,7 @@ fun DevToolsWindow() {
         val radii = SpatialDesignTokensV2.radii
         val cardRecipe = SpatialPrimitiveTokens.cardRecipe(SpatialDensityV2.REGULAR)
         val telemetryStyle = DevToolsDiagnosticsSpec.telemetryStyle()
-        val routePalette = DevToolsDiagnosticsSpec.routeLogPalette(v2.theme)
+        val routePalette = DevToolsDiagnosticsSpec.routeLogPalette()
         val containers = state.openWindowIds.size + if (state.isInImmersiveSpace) 1 else 0
         val telemetryLine = DevToolsDiagnosticsSpec.telemetryLine(
             fps = state.devTools.fps,

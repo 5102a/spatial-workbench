@@ -1,6 +1,8 @@
 package com.spatialworkbench.agentworkbench.content
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -38,10 +40,12 @@ import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGhostIconButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassCard
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialResponsiveWidthV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSegmentedControl
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialSectionHeader
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialStatusTag
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialTypography
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialWidthClassV2
 import com.spatialworkbench.agentworkbench.spatialkit.toComposeColor
 import java.io.File
 
@@ -88,59 +92,88 @@ fun ReviewWorkspacePanel(
     val spacing = SpatialDesignTokensV2.spacing
 
     SpatialGlassCard(modifier = modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = copy.panelTitle,
-                    color = colors.fg.toComposeColor(),
-                    style = SpatialTypography.cardTitle,
-                )
-                Text(
-                    text = copy.boundarySummary(
-                        remoteDispatch = ui.remoteDispatchStatusLabel,
-                        remoteReceipt = ui.remoteReceiptStatusLabel,
-                    ),
-                    color = colors.fg2.toComposeColor(),
-                    style = SpatialTypography.meta,
-                )
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val compactLayout =
+                SpatialResponsiveWidthV2.fromWidthDp(maxWidth.value) == SpatialWidthClassV2.COMPACT
+            val statusText = ui.selectedVersionId?.let { copy.selectedVersionTag(it) } ?: copy.noVersionSelected
+            val statusAccent = if (ui.selectedVersionId != null) {
+                colors.accent.toComposeColor()
+            } else {
+                colors.muted.toComposeColor()
             }
-            SpatialStatusTag(
-                text = ui.selectedVersionId?.let { copy.selectedVersionTag(it) } ?: copy.noVersionSelected,
-                accent = if (ui.selectedVersionId != null) {
-                    colors.accent.toComposeColor()
+            Column(modifier = Modifier.fillMaxWidth()) {
+                if (compactLayout) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(spacing.inlineIconTextDp.dp),
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = copy.panelTitle,
+                                color = colors.fg.toComposeColor(),
+                                style = SpatialTypography.cardTitle,
+                            )
+                            Text(
+                                text = copy.boundarySummary(
+                                    remoteDispatch = ui.remoteDispatchStatusLabel,
+                                    remoteReceipt = ui.remoteReceiptStatusLabel,
+                                ),
+                                color = colors.fg2.toComposeColor(),
+                                style = SpatialTypography.meta,
+                            )
+                        }
+                        SpatialStatusTag(text = statusText, accent = statusAccent)
+                    }
                 } else {
-                    colors.muted.toComposeColor()
-                },
-            )
-        }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = copy.panelTitle,
+                                color = colors.fg.toComposeColor(),
+                                style = SpatialTypography.cardTitle,
+                            )
+                            Text(
+                                text = copy.boundarySummary(
+                                    remoteDispatch = ui.remoteDispatchStatusLabel,
+                                    remoteReceipt = ui.remoteReceiptStatusLabel,
+                                ),
+                                color = colors.fg2.toComposeColor(),
+                                style = SpatialTypography.meta,
+                            )
+                        }
+                        SpatialStatusTag(text = statusText, accent = statusAccent)
+                    }
+                }
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 520.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(spacing.bentoGridGapMobileDp.dp),
-        ) {
-            ReviewCatalogSection(ui = ui, copy = copy, run = run)
-            ReviewIssueSection(ui = ui, copy = copy, run = run)
-            ReviewChangeRequestSection(ui = ui, copy = copy, run = run)
-            ReviewDecisionSection(ui = ui, copy = copy, run = run)
-            ReviewBoundarySection(ui = ui, copy = copy)
-            ReviewPersistenceSection(ui = ui, copy = copy, run = run)
-            ui.notice?.let { notice ->
-                Text(
-                    text = notice.message,
-                    color = if (notice.isError) {
-                        colors.danger.toComposeColor()
-                    } else {
-                        colors.success.toComposeColor()
-                    },
-                    style = SpatialTypography.meta,
-                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 520.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(spacing.bentoGridGapMobileDp.dp),
+                ) {
+                    ReviewCatalogSection(ui = ui, copy = copy, run = run, compact = compactLayout)
+                    ReviewIssueSection(ui = ui, copy = copy, run = run, compact = compactLayout)
+                    ReviewChangeRequestSection(ui = ui, copy = copy, run = run, compact = compactLayout)
+                    ReviewDecisionSection(ui = ui, copy = copy, run = run, compact = compactLayout)
+                    ReviewBoundarySection(ui = ui, copy = copy, compact = compactLayout)
+                    ReviewPersistenceSection(ui = ui, copy = copy, run = run, compact = compactLayout)
+                    ui.notice?.let { notice ->
+                        Text(
+                            text = notice.message,
+                            color = if (notice.isError) {
+                                colors.danger.toComposeColor()
+                            } else {
+                                colors.success.toComposeColor()
+                            },
+                            style = SpatialTypography.meta,
+                        )
+                    }
+                }
             }
         }
     }
@@ -170,6 +203,7 @@ private fun ReviewCatalogSection(
     ui: ReviewUiState,
     copy: ReviewWorkspaceCopy,
     run: (ReviewWorkspaceUiController.() -> Unit) -> Unit,
+    compact: Boolean,
 ) {
     val colors = LocalSpatialV2Tokens.current.colors
     SpatialSectionHeader(title = copy.sectionCatalogTitle)
@@ -193,34 +227,61 @@ private fun ReviewCatalogSection(
             work.versions.forEach { version ->
                 val selected = version.versionId == ui.selectedVersionId
                 val isRemote = version.origin is ReviewOrigin.RemoteTask
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = version.disambiguatedLabel,
-                        color = if (selected) colors.accent.toComposeColor() else colors.fg2.toComposeColor(),
-                        style = SpatialTypography.meta,
-                        modifier = Modifier.weight(1f),
-                    )
-                    SpatialStatusTag(
-                        text = when {
-                            isRemote -> ui.remoteDispatchStatusLabel
-                            version.availability != com.spatialworkbench.agentworkbench.review.VersionAvailability.AVAILABLE ->
-                                version.availability.wireId
-                            selected -> copy.statusCurrent
-                            else -> copy.statusSwitchable
-                        },
-                        accent = if (selected) colors.accent.toComposeColor() else colors.muted.toComposeColor(),
-                    )
-                    SpatialGhostIconButton(
-                        text = if (selected) copy.statusOpened else copy.statusOpen,
-                        compact = true,
-                        active = selected,
-                        enabled = !isRemote,
-                        onClick = { run { openVersion(work.workId, version.versionId) } },
-                    )
+                val statusText = when {
+                    isRemote -> ui.remoteDispatchStatusLabel
+                    version.availability != com.spatialworkbench.agentworkbench.review.VersionAvailability.AVAILABLE ->
+                        version.availability.wireId
+                    selected -> copy.statusCurrent
+                    else -> copy.statusSwitchable
+                }
+                val statusAccent = if (selected) colors.accent.toComposeColor() else colors.muted.toComposeColor()
+                val versionLabelColor = if (selected) colors.accent.toComposeColor() else colors.fg2.toComposeColor()
+                if (compact) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
+                    ) {
+                        Text(
+                            text = version.disambiguatedLabel,
+                            color = versionLabelColor,
+                            style = SpatialTypography.meta,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            SpatialStatusTag(text = statusText, accent = statusAccent)
+                            SpatialGhostIconButton(
+                                text = if (selected) copy.statusOpened else copy.statusOpen,
+                                compact = true,
+                                active = selected,
+                                enabled = !isRemote,
+                                onClick = { run { openVersion(work.workId, version.versionId) } },
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = version.disambiguatedLabel,
+                            color = versionLabelColor,
+                            style = SpatialTypography.meta,
+                            modifier = Modifier.weight(1f),
+                        )
+                        SpatialStatusTag(text = statusText, accent = statusAccent)
+                        SpatialGhostIconButton(
+                            text = if (selected) copy.statusOpened else copy.statusOpen,
+                            compact = true,
+                            active = selected,
+                            enabled = !isRemote,
+                            onClick = { run { openVersion(work.workId, version.versionId) } },
+                        )
+                    }
                 }
             }
         }
@@ -244,6 +305,7 @@ private fun ReviewIssueSection(
     ui: ReviewUiState,
     copy: ReviewWorkspaceCopy,
     run: (ReviewWorkspaceUiController.() -> Unit) -> Unit,
+    compact: Boolean,
 ) {
     val colors = LocalSpatialV2Tokens.current.colors
     SpatialSectionHeader(title = copy.sectionIssueTitle)
@@ -256,165 +318,330 @@ private fun ReviewIssueSection(
         return
     }
     val cursor = ui.pausedCursor
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        SpatialSegmentedControl(
-            options = listOf(copy.issueOptionTime, copy.issueOptionRegion),
-            selectedIndex = if (ui.useRegion) 1 else 0,
-            compact = true,
-            onSelect = { index -> run { setUseRegion(index == 1) } },
-        )
-        if (!ui.useRegion) {
-            SpatialGhostIconButton(
-                text = if (cursor?.isPaused == true) copy.issueCursorPaused else copy.issueCursorResume,
+    if (compact) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+        ) {
+            SpatialSegmentedControl(
+                options = listOf(copy.issueOptionTime, copy.issueOptionRegion),
+                selectedIndex = if (ui.useRegion) 1 else 0,
                 compact = true,
-                active = cursor?.isPaused == true,
-                onClick = { run { setPaused(cursor?.isPaused != true) } },
+                onSelect = { index -> run { setUseRegion(index == 1) } },
             )
-            TextField(
-                value = cursor?.positionMs?.toString() ?: "0",
-                onValueChange = { value ->
-                    value.toLongOrNull()?.let { parsed ->
-                        run { setCursor(parsed, cursor?.isPaused == true) }
-                    }
-                },
-                placeholder = { Text("ms", color = colors.fg2.toComposeColor()) },
-                singleLine = true,
-                modifier = Modifier.weight(1f),
-            )
+            if (!ui.useRegion) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SpatialGhostIconButton(
+                        text = if (cursor?.isPaused == true) copy.issueCursorPaused else copy.issueCursorResume,
+                        compact = true,
+                        active = cursor?.isPaused == true,
+                        onClick = { run { setPaused(cursor?.isPaused != true) } },
+                    )
+                    TextField(
+                        value = cursor?.positionMs?.toString() ?: "0",
+                        onValueChange = { value ->
+                            value.toLongOrNull()?.let { parsed ->
+                                run { setCursor(parsed, cursor?.isPaused == true) }
+                            }
+                        },
+                        placeholder = { Text("ms", color = colors.fg2.toComposeColor()) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
         }
-    }
-    if (ui.useRegion) {
-        val region = ui.draftRegion
+    } else {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
+            horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            val fields = listOf(
-                Triple("left", copy.regionLeft, region.left),
-                Triple("top", copy.regionTop, region.top),
-                Triple("right", copy.regionRight, region.right),
-                Triple("bottom", copy.regionBottom, region.bottom),
+            SpatialSegmentedControl(
+                options = listOf(copy.issueOptionTime, copy.issueOptionRegion),
+                selectedIndex = if (ui.useRegion) 1 else 0,
+                compact = true,
+                onSelect = { index -> run { setUseRegion(index == 1) } },
             )
-            fields.forEach { (key, label, value) ->
+            if (!ui.useRegion) {
+                SpatialGhostIconButton(
+                    text = if (cursor?.isPaused == true) copy.issueCursorPaused else copy.issueCursorResume,
+                    compact = true,
+                    active = cursor?.isPaused == true,
+                    onClick = { run { setPaused(cursor?.isPaused != true) } },
+                )
                 TextField(
-                    value = value.toString(),
-                    onValueChange = { text ->
-                        text.toFloatOrNull()?.let { parsed ->
-                            run {
-                                updateRegion(
-                                    left = if (key == "left") parsed else region.left,
-                                    top = if (key == "top") parsed else region.top,
-                                    right = if (key == "right") parsed else region.right,
-                                    bottom = if (key == "bottom") parsed else region.bottom,
-                                )
-                            }
+                    value = cursor?.positionMs?.toString() ?: "0",
+                    onValueChange = { value ->
+                        value.toLongOrNull()?.let { parsed ->
+                            run { setCursor(parsed, cursor?.isPaused == true) }
                         }
                     },
-                    placeholder = { Text(label, color = colors.fg2.toComposeColor()) },
+                    placeholder = { Text("ms", color = colors.fg2.toComposeColor()) },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
                 )
             }
         }
     }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        TextField(
-            value = ui.draftText,
-            onValueChange = { text -> run { updateDraftText(text) } },
-            placeholder = { Text(copy.issueDraftPlaceholder, color = colors.fg2.toComposeColor()) },
-            singleLine = true,
-            modifier = Modifier.weight(1f),
+    if (ui.useRegion) {
+        val region = ui.draftRegion
+        val fields = listOf(
+            Triple("left", copy.regionLeft, region.left),
+            Triple("top", copy.regionTop, region.top),
+            Triple("right", copy.regionRight, region.right),
+            Triple("bottom", copy.regionBottom, region.bottom),
         )
-        SpatialGlassButton(
-            text = if (ui.editingIssueId == null) copy.issueSaveButton else copy.issueUpdateButton,
-            variant = GlassButtonVariant.PRIMARY,
-            compact = true,
-            enabled = ui.canSubmitIssue,
-            onClick = { run { submitIssue() } },
-        )
-        if (ui.editingIssueId != null) {
-            SpatialGhostIconButton(
-                text = copy.issueCancelEditButton,
-                compact = true,
-                onClick = { run { cancelEditIssue() } },
+        val updateRegionField: (String, Float) -> Unit = { key, parsed ->
+            run {
+                updateRegion(
+                    left = if (key == "left") parsed else region.left,
+                    top = if (key == "top") parsed else region.top,
+                    right = if (key == "right") parsed else region.right,
+                    bottom = if (key == "bottom") parsed else region.bottom,
+                )
+            }
+        }
+        if (compact) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
+            ) {
+                fields.chunked(2).forEach { pair ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
+                    ) {
+                        pair.forEach { (key, label, value) ->
+                            TextField(
+                                value = value.toString(),
+                                onValueChange = { text ->
+                                    text.toFloatOrNull()?.let { parsed -> updateRegionField(key, parsed) }
+                                },
+                                placeholder = { Text(label, color = colors.fg2.toComposeColor()) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
+            ) {
+                fields.forEach { (key, label, value) ->
+                    TextField(
+                        value = value.toString(),
+                        onValueChange = { text ->
+                            text.toFloatOrNull()?.let { parsed -> updateRegionField(key, parsed) }
+                        },
+                        placeholder = { Text(label, color = colors.fg2.toComposeColor()) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+    if (compact) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+        ) {
+            TextField(
+                value = ui.draftText,
+                onValueChange = { text -> run { updateDraftText(text) } },
+                placeholder = { Text(copy.issueDraftPlaceholder, color = colors.fg2.toComposeColor()) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SpatialGlassButton(
+                    text = if (ui.editingIssueId == null) copy.issueSaveButton else copy.issueUpdateButton,
+                    variant = GlassButtonVariant.PRIMARY,
+                    compact = true,
+                    enabled = ui.canSubmitIssue,
+                    onClick = { run { submitIssue() } },
+                )
+                if (ui.editingIssueId != null) {
+                    SpatialGhostIconButton(
+                        text = copy.issueCancelEditButton,
+                        compact = true,
+                        onClick = { run { cancelEditIssue() } },
+                    )
+                }
+            }
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextField(
+                value = ui.draftText,
+                onValueChange = { text -> run { updateDraftText(text) } },
+                placeholder = { Text(copy.issueDraftPlaceholder, color = colors.fg2.toComposeColor()) },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+            )
+            SpatialGlassButton(
+                text = if (ui.editingIssueId == null) copy.issueSaveButton else copy.issueUpdateButton,
+                variant = GlassButtonVariant.PRIMARY,
+                compact = true,
+                enabled = ui.canSubmitIssue,
+                onClick = { run { submitIssue() } },
+            )
+            if (ui.editingIssueId != null) {
+                SpatialGhostIconButton(
+                    text = copy.issueCancelEditButton,
+                    compact = true,
+                    onClick = { run { cancelEditIssue() } },
+                )
+            }
         }
     }
     ui.pendingCorrection?.let { pending ->
         val suggestion = pending.suggestedTimeMs?.let { "${it}ms" }
             ?: pending.suggestedSpatial?.let { copy.issueSuggestionRegion }
             ?: copy.issueSuggestionNone
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = copy.pendingCorrectionMessage(pending.error.wireId, suggestion),
-                color = colors.warn.toComposeColor(),
-                style = SpatialTypography.meta,
-                modifier = Modifier.weight(1f),
-            )
-            SpatialGhostIconButton(
-                text = copy.issueApplySuggestionButton,
-                compact = true,
-                enabled = ui.hasPendingCorrection,
-                onClick = { run { applyPendingCorrection() } },
-            )
+        if (compact) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+            ) {
+                Text(
+                    text = copy.pendingCorrectionMessage(pending.error.wireId, suggestion),
+                    color = colors.warn.toComposeColor(),
+                    style = SpatialTypography.meta,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                SpatialGhostIconButton(
+                    text = copy.issueApplySuggestionButton,
+                    compact = true,
+                    enabled = ui.hasPendingCorrection,
+                    onClick = { run { applyPendingCorrection() } },
+                )
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = copy.pendingCorrectionMessage(pending.error.wireId, suggestion),
+                    color = colors.warn.toComposeColor(),
+                    style = SpatialTypography.meta,
+                    modifier = Modifier.weight(1f),
+                )
+                SpatialGhostIconButton(
+                    text = copy.issueApplySuggestionButton,
+                    compact = true,
+                    enabled = ui.hasPendingCorrection,
+                    onClick = { run { applyPendingCorrection() } },
+                )
+            }
         }
     }
     ui.issueViews.forEach { view ->
         val checked = view.issue.issueId in ui.checkedIssueIds
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = view.issue.text,
-                    color = if (view.belongsToSelectedVersion) colors.fg.toComposeColor() else colors.muted.toComposeColor(),
-                    style = SpatialTypography.meta,
+        val location = view.issue.spatial?.let { spatial ->
+            when (spatial) {
+                is SpatialTarget.Point -> copy.locationPoint(spatial.x, spatial.y)
+                is SpatialTarget.Region ->
+                    copy.locationRegion(spatial.left, spatial.top, spatial.right, spatial.bottom)
+            }
+        } ?: "${view.issue.timeMs}ms"
+        if (compact) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = view.issue.text,
+                        color = if (view.belongsToSelectedVersion) colors.fg.toComposeColor() else colors.muted.toComposeColor(),
+                        style = SpatialTypography.meta,
+                    )
+                    Text(
+                        text = copy.issueMeta(
+                            issueId = view.issue.issueId,
+                            location = location,
+                            versionId = view.issue.versionId,
+                            isCurrentVersion = view.belongsToSelectedVersion,
+                        ),
+                        color = colors.fg2.toComposeColor(),
+                        style = SpatialTypography.badge,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SpatialGhostIconButton(
+                        text = if (ui.editingIssueId == view.issue.issueId) copy.issueEditActive else copy.issueEdit,
+                        compact = true,
+                        enabled = view.belongsToSelectedVersion,
+                        onClick = { run { startEditIssue(view.issue.issueId) } },
+                    )
+                    SpatialGhostIconButton(
+                        text = if (checked) copy.issueChecked else copy.issueCheck,
+                        compact = true,
+                        active = checked,
+                        enabled = view.belongsToSelectedVersion,
+                        onClick = { run { toggleIssueChecked(view.issue.issueId) } },
+                    )
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = view.issue.text,
+                        color = if (view.belongsToSelectedVersion) colors.fg.toComposeColor() else colors.muted.toComposeColor(),
+                        style = SpatialTypography.meta,
+                    )
+                    Text(
+                        text = copy.issueMeta(
+                            issueId = view.issue.issueId,
+                            location = location,
+                            versionId = view.issue.versionId,
+                            isCurrentVersion = view.belongsToSelectedVersion,
+                        ),
+                        color = colors.fg2.toComposeColor(),
+                        style = SpatialTypography.badge,
+                    )
+                }
+                SpatialGhostIconButton(
+                    text = if (ui.editingIssueId == view.issue.issueId) copy.issueEditActive else copy.issueEdit,
+                    compact = true,
+                    enabled = view.belongsToSelectedVersion,
+                    onClick = { run { startEditIssue(view.issue.issueId) } },
                 )
-                val location = view.issue.spatial?.let { spatial ->
-                    when (spatial) {
-                        is SpatialTarget.Point -> copy.locationPoint(spatial.x, spatial.y)
-                        is SpatialTarget.Region ->
-                            copy.locationRegion(spatial.left, spatial.top, spatial.right, spatial.bottom)
-                    }
-                } ?: "${view.issue.timeMs}ms"
-                Text(
-                    text = copy.issueMeta(
-                        issueId = view.issue.issueId,
-                        location = location,
-                        versionId = view.issue.versionId,
-                        isCurrentVersion = view.belongsToSelectedVersion,
-                    ),
-                    color = colors.fg2.toComposeColor(),
-                    style = SpatialTypography.badge,
+                SpatialGhostIconButton(
+                    text = if (checked) copy.issueChecked else copy.issueCheck,
+                    compact = true,
+                    active = checked,
+                    enabled = view.belongsToSelectedVersion,
+                    onClick = { run { toggleIssueChecked(view.issue.issueId) } },
                 )
             }
-            SpatialGhostIconButton(
-                text = if (ui.editingIssueId == view.issue.issueId) copy.issueEditActive else copy.issueEdit,
-                compact = true,
-                enabled = view.belongsToSelectedVersion,
-                onClick = { run { startEditIssue(view.issue.issueId) } },
-            )
-            SpatialGhostIconButton(
-                text = if (checked) copy.issueChecked else copy.issueCheck,
-                compact = true,
-                active = checked,
-                enabled = view.belongsToSelectedVersion,
-                onClick = { run { toggleIssueChecked(view.issue.issueId) } },
-            )
         }
     }
 }
@@ -424,28 +651,51 @@ private fun ReviewChangeRequestSection(
     ui: ReviewUiState,
     copy: ReviewWorkspaceCopy,
     run: (ReviewWorkspaceUiController.() -> Unit) -> Unit,
+    compact: Boolean,
 ) {
     val colors = LocalSpatialV2Tokens.current.colors
     SpatialSectionHeader(title = copy.sectionChangeRequestTitle)
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        TextField(
-            value = ui.roundId,
-            onValueChange = { value -> run { updateRoundId(value) } },
-            placeholder = { Text(copy.changeRequestRoundPlaceholder, color = colors.fg2.toComposeColor()) },
-            singleLine = true,
-            modifier = Modifier.weight(1f),
-        )
-        SpatialGlassButton(
-            text = copy.changeRequestSubmitButton,
-            variant = GlassButtonVariant.PRIMARY,
-            compact = true,
-            enabled = ui.canSubmitChangeRequest,
-            onClick = { run { submitChangeRequest() } },
-        )
+    if (compact) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+        ) {
+            TextField(
+                value = ui.roundId,
+                onValueChange = { value -> run { updateRoundId(value) } },
+                placeholder = { Text(copy.changeRequestRoundPlaceholder, color = colors.fg2.toComposeColor()) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            SpatialGlassButton(
+                text = copy.changeRequestSubmitButton,
+                variant = GlassButtonVariant.PRIMARY,
+                compact = true,
+                enabled = ui.canSubmitChangeRequest,
+                onClick = { run { submitChangeRequest() } },
+            )
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextField(
+                value = ui.roundId,
+                onValueChange = { value -> run { updateRoundId(value) } },
+                placeholder = { Text(copy.changeRequestRoundPlaceholder, color = colors.fg2.toComposeColor()) },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+            )
+            SpatialGlassButton(
+                text = copy.changeRequestSubmitButton,
+                variant = GlassButtonVariant.PRIMARY,
+                compact = true,
+                enabled = ui.canSubmitChangeRequest,
+                onClick = { run { submitChangeRequest() } },
+            )
+        }
     }
     ui.changeRequests.forEach { request ->
         Text(
@@ -455,17 +705,34 @@ private fun ReviewChangeRequestSection(
         )
     }
     if (ui.attachCandidates.isNotEmpty()) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ui.attachCandidates.forEach { entry ->
-                SpatialGhostIconButton(
-                    text = copy.compareTargetButton(entry.disambiguatedLabel),
-                    compact = true,
-                    onClick = { run { attachTargetVersion(entry.versionId) } },
-                )
+        if (compact) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
+            ) {
+                ui.attachCandidates.forEach { entry ->
+                    SpatialGhostIconButton(
+                        text = copy.compareTargetButton(entry.disambiguatedLabel),
+                        compact = true,
+                        onClick = { run { attachTargetVersion(entry.versionId) } },
+                    )
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.inlineIconTextDp.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ui.attachCandidates.forEach { entry ->
+                    SpatialGhostIconButton(
+                        text = copy.compareTargetButton(entry.disambiguatedLabel),
+                        compact = true,
+                        onClick = { run { attachTargetVersion(entry.versionId) } },
+                    )
+                }
             }
         }
     }
@@ -504,6 +771,7 @@ private fun ReviewDecisionSection(
     ui: ReviewUiState,
     copy: ReviewWorkspaceCopy,
     run: (ReviewWorkspaceUiController.() -> Unit) -> Unit,
+    compact: Boolean,
 ) {
     val colors = LocalSpatialV2Tokens.current.colors
     SpatialSectionHeader(title = copy.sectionDecisionTitle)
@@ -528,73 +796,92 @@ private fun ReviewDecisionSection(
         color = colors.fg.toComposeColor(),
         style = SpatialTypography.meta,
     )
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        SpatialGhostIconButton(
-            text = if (ui.decisionConfirmation) copy.decisionConfirmActive else copy.decisionConfirm,
-            compact = true,
-            active = ui.decisionConfirmation,
-            onClick = { run { updateDecisionConfirmation(!ui.decisionConfirmation) } },
-        )
-        TextField(
-            value = ui.decisionNote,
-            onValueChange = { value -> run { updateDecisionNote(value) } },
-            placeholder = { Text(copy.decisionNotePlaceholder, color = colors.fg2.toComposeColor()) },
-            singleLine = true,
-            modifier = Modifier.weight(1f),
-        )
-    }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        SpatialGlassButton(
-            text = copy.decisionMarkNeedsChanges,
-            compact = true,
-            enabled = ui.canMarkNeedsChanges,
-            onClick = { run { confirmDecision(ReviewDecisionStatus.NEEDS_CHANGES) } },
-        )
-        SpatialGlassButton(
-            text = copy.decisionApprove,
-            variant = GlassButtonVariant.PRIMARY,
-            compact = true,
-            enabled = ui.canApprove,
-            onClick = { run { confirmDecision(ReviewDecisionStatus.APPROVED) } },
-        )
-        Text(
-            text = copy.decisionBoundaryNote,
-            color = colors.fg2.toComposeColor(),
-            style = SpatialTypography.badge,
-            modifier = Modifier.weight(1f),
-        )
-    }
-}
-
-@Composable
-private fun ReviewBoundarySection(
-    ui: ReviewUiState,
-    copy: ReviewWorkspaceCopy,
-) {
-    val colors = LocalSpatialV2Tokens.current.colors
-    SpatialSectionHeader(title = copy.sectionBoundaryTitle)
-    ui.unavailableActions.forEach { action ->
+    if (compact) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+        ) {
+            SpatialGhostIconButton(
+                text = if (ui.decisionConfirmation) copy.decisionConfirmActive else copy.decisionConfirm,
+                compact = true,
+                active = ui.decisionConfirmation,
+                onClick = { run { updateDecisionConfirmation(!ui.decisionConfirmation) } },
+            )
+            TextField(
+                value = ui.decisionNote,
+                onValueChange = { value -> run { updateDecisionNote(value) } },
+                placeholder = { Text(copy.decisionNotePlaceholder, color = colors.fg2.toComposeColor()) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SpatialGlassButton(
+                    text = copy.decisionMarkNeedsChanges,
+                    compact = true,
+                    enabled = ui.canMarkNeedsChanges,
+                    onClick = { run { confirmDecision(ReviewDecisionStatus.NEEDS_CHANGES) } },
+                    modifier = Modifier.weight(1f),
+                )
+                SpatialGlassButton(
+                    text = copy.decisionApprove,
+                    variant = GlassButtonVariant.PRIMARY,
+                    compact = true,
+                    enabled = ui.canApprove,
+                    onClick = { run { confirmDecision(ReviewDecisionStatus.APPROVED) } },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Text(
+                text = copy.decisionBoundaryNote,
+                color = colors.fg2.toComposeColor(),
+                style = SpatialTypography.badge,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SpatialGhostIconButton(
+                text = if (ui.decisionConfirmation) copy.decisionConfirmActive else copy.decisionConfirm,
+                compact = true,
+                active = ui.decisionConfirmation,
+                onClick = { run { updateDecisionConfirmation(!ui.decisionConfirmation) } },
+            )
+            TextField(
+                value = ui.decisionNote,
+                onValueChange = { value -> run { updateDecisionNote(value) } },
+                placeholder = { Text(copy.decisionNotePlaceholder, color = colors.fg2.toComposeColor()) },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+            )
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             SpatialGlassButton(
-                text = copy.unavailableActionText(action.label),
+                text = copy.decisionMarkNeedsChanges,
                 compact = true,
-                enabled = action.enabled,
-                onClick = {},
+                enabled = ui.canMarkNeedsChanges,
+                onClick = { run { confirmDecision(ReviewDecisionStatus.NEEDS_CHANGES) } },
+            )
+            SpatialGlassButton(
+                text = copy.decisionApprove,
+                variant = GlassButtonVariant.PRIMARY,
+                compact = true,
+                enabled = ui.canApprove,
+                onClick = { run { confirmDecision(ReviewDecisionStatus.APPROVED) } },
             )
             Text(
-                text = action.reason,
+                text = copy.decisionBoundaryNote,
                 color = colors.fg2.toComposeColor(),
                 style = SpatialTypography.badge,
                 modifier = Modifier.weight(1f),
@@ -604,35 +891,120 @@ private fun ReviewBoundarySection(
 }
 
 @Composable
+private fun ReviewBoundarySection(
+    ui: ReviewUiState,
+    copy: ReviewWorkspaceCopy,
+    compact: Boolean,
+) {
+    val colors = LocalSpatialV2Tokens.current.colors
+    SpatialSectionHeader(title = copy.sectionBoundaryTitle)
+    ui.unavailableActions.forEach { action ->
+        if (compact) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+            ) {
+                SpatialGlassButton(
+                    text = copy.unavailableActionText(action.label),
+                    compact = true,
+                    enabled = action.enabled,
+                    onClick = {},
+                )
+                Text(
+                    text = action.reason,
+                    color = colors.fg2.toComposeColor(),
+                    style = SpatialTypography.badge,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SpatialGlassButton(
+                    text = copy.unavailableActionText(action.label),
+                    compact = true,
+                    enabled = action.enabled,
+                    onClick = {},
+                )
+                Text(
+                    text = action.reason,
+                    color = colors.fg2.toComposeColor(),
+                    style = SpatialTypography.badge,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun ReviewPersistenceSection(
     ui: ReviewUiState,
     copy: ReviewWorkspaceCopy,
     run: (ReviewWorkspaceUiController.() -> Unit) -> Unit,
+    compact: Boolean,
 ) {
     val colors = LocalSpatialV2Tokens.current.colors
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        SpatialGlassButton(
-            text = copy.sectionPersistenceSave,
-            compact = true,
-            enabled = ui.saveAvailable,
-            onClick = { run { saveToStore() } },
-        )
-        SpatialGlassButton(
-            text = copy.sectionPersistenceReopen,
-            compact = true,
-            enabled = ui.saveAvailable,
-            onClick = { run { reopenFromStore() } },
-        )
-        Text(
-            text = copy.persistenceNote,
-            color = colors.fg2.toComposeColor(),
-            style = SpatialTypography.badge,
-            modifier = Modifier.weight(1f),
-        )
+    if (compact) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SpatialGlassButton(
+                    text = copy.sectionPersistenceSave,
+                    compact = true,
+                    enabled = ui.saveAvailable,
+                    onClick = { run { saveToStore() } },
+                    modifier = Modifier.weight(1f),
+                )
+                SpatialGlassButton(
+                    text = copy.sectionPersistenceReopen,
+                    compact = true,
+                    enabled = ui.saveAvailable,
+                    onClick = { run { reopenFromStore() } },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Text(
+                text = copy.persistenceNote,
+                color = colors.fg2.toComposeColor(),
+                style = SpatialTypography.badge,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(SpatialDesignTokensV2.spacing.siblingControlsDp.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SpatialGlassButton(
+                text = copy.sectionPersistenceSave,
+                compact = true,
+                enabled = ui.saveAvailable,
+                onClick = { run { saveToStore() } },
+            )
+            SpatialGlassButton(
+                text = copy.sectionPersistenceReopen,
+                compact = true,
+                enabled = ui.saveAvailable,
+                onClick = { run { reopenFromStore() } },
+            )
+            Text(
+                text = copy.persistenceNote,
+                color = colors.fg2.toComposeColor(),
+                style = SpatialTypography.badge,
+                modifier = Modifier.weight(1f),
+            )
+        }
     }
     if (!ui.saveAvailable) {
         Text(

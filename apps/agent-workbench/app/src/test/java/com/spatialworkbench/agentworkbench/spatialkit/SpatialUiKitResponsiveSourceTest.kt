@@ -171,36 +171,75 @@ class SpatialUiKitResponsiveSourceTest {
             insideRegions(syntheticRegions, syntheticCall),
         )
 
+        val trailingLambdaRow = "LazyRow {\n    item { SpatialTabs() }\n}"
+        val trailingLambdaRegions = scrollableRegions(trailingLambdaRow)
+        assertTrue(
+            "scrollableRegions must detect LazyRow tailing-lambda containers without parentheses",
+            trailingLambdaRegions.isNotEmpty(),
+        )
+        assertTrue(
+            "SpatialTabs inside a parenthesized-free LazyRow must be flagged",
+            violationsInSource(trailingLambdaRow, "synthetic-trailing-lambda").isNotEmpty(),
+        )
+
+        val commentedFalse = "Row(Modifier.horizontalScroll(rememberScrollState())) {\n" +
+            "    SpatialSegmentedControl(options = emptyList() /* scrollable = false */)\n" +
+            "}"
+        assertTrue(
+            "a commented-out scrollable = false argument must not satisfy the guard",
+            violationsInSource(commentedFalse, "synthetic-comment").isNotEmpty(),
+        )
+        assertTrue(
+            "a real scrollable = false argument must satisfy the guard",
+            violationsInSource(
+                "Row(Modifier.horizontalScroll(rememberScrollState())) {\n" +
+                    "    SpatialSegmentedControl(scrollable = false)\n" +
+                    "}",
+                "synthetic-real-false",
+            ).isEmpty(),
+        )
+
+        val verticalGrid = "LazyVerticalGrid(Modifier) {\n    item { SpatialSegmentedControl() }\n}"
+        assertTrue(
+            "LazyVerticalGrid is not a horizontal scroller ancestor",
+            scrollableRegions(verticalGrid).isEmpty() && violationsInSource(verticalGrid, "synthetic-vertical-grid").isEmpty(),
+        )
+
         val root = mainSourceRoot()
-        val nestedControls = listOf("SpatialSegmentedControl", "SpatialTabs")
         val violations = mutableListOf<String>()
         root.walkTopDown()
             .filter { it.isFile && it.extension == "kt" }
             .sortedBy { it.path }
             .forEach { file ->
                 val source = file.readText().replace("\r\n", "\n")
-                val regions = scrollableRegions(source)
-                if (regions.isNotEmpty()) {
-                    nestedControls.forEach { name ->
-                        componentCallSites(source, name).forEach { callStart ->
-                            if (insideRegions(regions, callStart)) {
-                                val args = callArguments(source, callStart, name)
-                                if (!Regex("""\bscrollable\s*=\s*false\b""").containsMatchIn(args)) {
-                                    violations += "${relativePath(root, file)}:${lineNumber(source, callStart)} " +
-                                        "$name must pass scrollable = false inside a horizontal scroller"
-                                }
-                            }
-                        }
-                    }
-                    componentCallSites(source, "SpatialErrorBanner").forEach { callStart ->
-                        if (insideRegions(regions, callStart)) {
-                            violations += "${relativePath(root, file)}:${lineNumber(source, callStart)} " +
-                                "SpatialErrorBanner has an internal horizontalScroll and must not sit inside another horizontal scroller"
-                        }
+                violations += violationsInSource(source, relativePath(root, file))
+            }
+        assertTrue(violations.joinToString(separator = "\n"), violations.isEmpty())
+    }
+
+    private fun violationsInSource(source: String, label: String): List<String> {
+        val nestedControls = listOf("SpatialSegmentedControl", "SpatialTabs")
+        val regions = scrollableRegions(source)
+        if (regions.isEmpty()) return emptyList()
+        val violations = mutableListOf<String>()
+        nestedControls.forEach { name ->
+            componentCallSites(source, name).forEach { callStart ->
+                if (insideRegions(regions, callStart)) {
+                    val args = stripCommentsAndLiterals(callArguments(source, callStart, name))
+                    if (!SCROLLABLE_DISABLED_ARG.containsMatchIn(args)) {
+                        violations += "$label:${lineNumber(source, callStart)} " +
+                            "$name must pass scrollable = false inside a horizontal scroller"
                     }
                 }
             }
-        assertTrue(violations.joinToString(separator = "\n"), violations.isEmpty())
+        }
+        componentCallSites(source, "SpatialErrorBanner").forEach { callStart ->
+            if (insideRegions(regions, callStart)) {
+                violations += "$label:${lineNumber(source, callStart)} " +
+                    "SpatialErrorBanner has an internal horizontalScroll and must not sit inside another horizontal scroller"
+            }
+        }
+        return violations
     }
 
     private fun assertSingleLineTextsEllipsize(source: String, fileName: String, minimumSites: Int) {
@@ -382,7 +421,12 @@ class SpatialUiKitResponsiveSourceTest {
     private fun functionBody(source: String, declaration: String): String {
         val start = source.indexOf(declaration)
         assertTrue("Missing declaration $declaration", start >= 0)
-        val openBrace = nextCodeChar(source, start + declaration.length, '{')
+        val openBrace = if (declaration.endsWith("(")) {
+            val afterParameters = scanBalanced(source, start + declaration.length, '(', ')')
+            nextCodeChar(source, afterParameters, '{')
+        } else {
+            nextCodeChar(source, start + declaration.length, '{')
+        }
         assertTrue("Missing body for $declaration", openBrace > start)
         val closeBrace = scanBalanced(source, openBrace + 1, '{', '}') - 1
         assertTrue(
@@ -411,22 +455,34 @@ class SpatialUiKitResponsiveSourceTest {
         return textCallAt(source, markerIndex)
     }
 
+    /** Replaces comments and string/char literals with spaces while preserving offsets and newlines. */
+    private fun stripCommentsAndLiterals(source: String): String {
+        val out = StringBuilder(source.length)
+        var i = 0
+        while (i < source.length) {
+            val skipped = skipLiteralOrComment(source, i)
+            if (skipped != null && skipped > i) {
+                repeat(skipped - i) {
+                    out.append(if (source[i + it] == '\n') '\n' else ' ')
+                }
+                i = skipped
+            } else {
+                out.append(source[i])
+                i++
+            }
+        }
+        return out.toString()
+    }
+
     private fun scrollableRegions(source: String): List<Pair<Int, Int>> {
-        val markers = listOf(
-            "horizontalScroll(",
-            "LazyRow(",
-            "LazyHorizontalGrid(",
-            "LazyVerticalGrid(",
-        )
+        val code = stripCommentsAndLiterals(source)
         val regions = mutableListOf<Pair<Int, Int>>()
-        markers.forEach { marker ->
-            codeOccurrences(source, marker).forEach { occurrence ->
-                val openBrace = nextCodeChar(source, occurrence + marker.length, '{')
-                if (openBrace >= 0) {
-                    val closeBrace = scanBalanced(source, openBrace + 1, '{', '}') - 1
-                    if (closeBrace > openBrace && source[closeBrace] == '}') {
-                        regions += (openBrace + 1) to closeBrace
-                    }
+        HORIZONTAL_SCROLLER_MARKER.findAll(code).forEach { match ->
+            val openBrace = nextCodeChar(source, match.range.last + 1, '{')
+            if (openBrace >= 0) {
+                val closeBrace = scanBalanced(source, openBrace + 1, '{', '}') - 1
+                if (closeBrace > openBrace && source[closeBrace] == '}') {
+                    regions += (openBrace + 1) to closeBrace
                 }
             }
         }
@@ -451,3 +507,6 @@ class SpatialUiKitResponsiveSourceTest {
         return source.substring(openParen + 1, closeParen)
     }
 }
+
+private val HORIZONTAL_SCROLLER_MARKER = Regex("""\b(?:horizontalScroll|LazyRow|LazyHorizontalGrid)\s*(?=\(|\{)""")
+private val SCROLLABLE_DISABLED_ARG = Regex("""\bscrollable\s*=\s*false\b""")

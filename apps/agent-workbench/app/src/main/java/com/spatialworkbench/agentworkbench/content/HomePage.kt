@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -93,6 +92,8 @@ import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSourceType
 import com.spatialworkbench.agentworkbench.spatialkit.EnvironmentPackSpec
 import com.spatialworkbench.agentworkbench.spatialkit.GlassButtonVariant
 import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialV2Tokens
+import com.spatialworkbench.agentworkbench.spatialkit.SpaceLifecycleController
+import com.spatialworkbench.agentworkbench.spatialkit.SpaceLifecycleEvent
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialColorTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialControlSizeV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignSystemRegistry
@@ -372,9 +373,14 @@ fun HomePage() {
     val navigator = LocalSpatialNavigator.current
     val coroutineScope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
+    val approvalHost = rememberSpatialApprovalHost(language = strings.language)
+    val spaceReentry by SpatialWorkspaceStore.spaceReentry.collectAsState()
 
     var preferencesRestored by remember { mutableStateOf(false) }
     var showCustomDrawer by remember { mutableStateOf(false) }
+    val latestApprovalId by rememberUpdatedState(approvalHost.sheetState.active?.snapshot?.approvalId)
+    val latestHostOnline by rememberUpdatedState(state.companionState.connected || aetherHost.connected)
+    val latestNavigator by rememberUpdatedState(navigator)
 
     LaunchedEffect(Unit) {
         AetherStreamBridge.client(context)
@@ -491,22 +497,81 @@ fun HomePage() {
         }
     }
 
+    fun applySpaceRestoreAction(action: WorkspaceAction) {
+        dispatchSpaceRestoreAction(
+            action = action,
+            dispatch = { SpatialWorkspaceStore.dispatch(it) },
+            openWindowContainer = { baseId, tag ->
+                latestNavigator.openWindowContainer(baseId, tag, Bundle().apply { putInt("STREAM_INDEX", 1) })
+            },
+            closeWindowContainer = { baseId -> latestNavigator.closeWindowContainer(baseId) },
+        )
+    }
+
+    val spaceLifecycleController = remember {
+        SpaceLifecycleController(
+            loadSnapshot = { WorkspacePrefsStore.loadSpaceSnapshot(context) },
+            saveSnapshot = { snapshot -> WorkspacePrefsStore.saveSpaceSnapshot(context, snapshot) },
+            captureSnapshot = { trigger, nowMs, snapshotId, pending ->
+                SpatialWorkspaceStore.captureSpaceLeaveSnapshot(
+                    trigger = trigger,
+                    nowMs = nowMs,
+                    snapshotId = snapshotId,
+                    pendingDecision = pending,
+                )
+            },
+            pendingDecision = { SpatialWorkspaceStore.pendingSpaceDecision(latestApprovalId) },
+            hostOnline = { latestHostOnline },
+            resolveAvailability = { pending, online ->
+                SpatialWorkspaceStore.resolveSpaceAvailability(pendingDecision = pending, hostOnline = online)
+            },
+            reenter = { snapshot, availability, nowMs ->
+                SpatialWorkspaceStore.reenterSpace(
+                    snapshot = snapshot,
+                    availability = availability,
+                    nowMs = nowMs,
+                )
+            },
+            actionsForReentry = { outcome -> SpatialWorkspaceStore.spaceReentryActions(outcome) },
+            degradedActions = { SpatialWorkspaceStore.spaceDegradedActions() },
+            applyActions = { actions -> actions.forEach { applySpaceRestoreAction(it) } },
+            markDegraded = { reason -> SpatialWorkspaceStore.markSpaceSnapshotDegraded(reason) },
+            nowMs = { System.currentTimeMillis() },
+        )
+    }
+
     DisposableEffect(lifecycleOwner) {
+        spaceLifecycleController.syncResumed(
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
+        )
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                SpatialAgentCoordinator.refreshVoicePermissions()
-                SpatialAgentCoordinator.setForegroundActive(true)
-            }
-            if (event == Lifecycle.Event.ON_PAUSE) {
-                SpatialAgentCoordinator.setForegroundActive(false)
-            }
-            if (event == Lifecycle.Event.ON_DESTROY) {
-                SpatialAgentCoordinator.setForegroundActive(false)
-                SpatialAgentCoordinator.abortCurrentRun()
-                SpatialWorkspaceStore.dispatch(WorkspaceAction.ExitStage)
-                kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate).launch {
-                    runCatching { navigator.closeStage() }
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    SpatialAgentCoordinator.refreshVoicePermissions()
+                    SpatialAgentCoordinator.setForegroundActive(true)
+                    spaceLifecycleController.onLifecycleEvent(SpaceLifecycleEvent.RESUME)
                 }
+
+                Lifecycle.Event.ON_PAUSE -> {
+                    spaceLifecycleController.onLifecycleEvent(SpaceLifecycleEvent.PAUSE)
+                    SpatialAgentCoordinator.setForegroundActive(false)
+                }
+
+                Lifecycle.Event.ON_STOP -> {
+                    spaceLifecycleController.onLifecycleEvent(SpaceLifecycleEvent.STOP)
+                    SpatialAgentCoordinator.setForegroundActive(false)
+                }
+
+                Lifecycle.Event.ON_DESTROY -> {
+                    SpatialAgentCoordinator.setForegroundActive(false)
+                    SpatialAgentCoordinator.abortCurrentRun()
+                    SpatialWorkspaceStore.dispatch(WorkspaceAction.ExitStage)
+                    kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate).launch {
+                        runCatching { navigator.closeStage() }
+                    }
+                }
+
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -514,6 +579,20 @@ fun HomePage() {
             SpatialAgentCoordinator.setForegroundActive(false)
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
+    }
+
+    LaunchedEffect(preferencesRestored) {
+        if (preferencesRestored) spaceLifecycleController.onPrefsRestored()
+    }
+
+    LaunchedEffect(
+        state.companionState.connected,
+        aetherHost.connected,
+        spaceReentry.status,
+        preferencesRestored,
+    ) {
+        if (!preferencesRestored) return@LaunchedEffect
+        spaceLifecycleController.onHostConnectivityChanged()
     }
 
     val dispatch: (WorkspaceAction) -> Unit = { action ->
@@ -560,6 +639,14 @@ fun HomePage() {
             is WorkspaceAction.SwitchSceneOnly -> {
                 val previousMode = latestState.activeStageMode
                 val targetPack = latestState.environmentPacks.firstOrNull { it.id == action.packId }
+                val sceneState = if (targetPack != null) {
+                    SpatialWorkspaceStore.switchSpaceScene(
+                        targetSceneId = action.packId,
+                        pendingDecision = SpatialWorkspaceStore.pendingSpaceDecision(approvalHost.sheetState.active?.snapshot?.approvalId),
+                    )
+                } else {
+                    null
+                }
                 if (targetPack != null) {
                 val targetMode = if (targetPack.sourceType == EnvironmentPackSourceType.PASSTHROUGH) {
                     StageImmersionMode.MIXED
@@ -581,6 +668,11 @@ fun HomePage() {
                     },
                 )
                 SpatialWorkspaceStore.dispatch(action)
+                if (sceneState != null) {
+                    SpatialWorkspaceStore.spaceSceneActions(sceneState).forEach { sceneAction ->
+                        applySpaceRestoreAction(sceneAction)
+                    }
+                }
                 val style = if (targetMode == StageImmersionMode.MIXED) StageStyle.Mixed else StageStyle.Full
                 val stageId = if (targetMode == StageImmersionMode.MIXED) {
                     WorkspaceContainerId.MR_MIXED_STAGE
@@ -638,22 +730,9 @@ fun HomePage() {
                 coroutineScope.launch { navigator.closeStage() }
             }
 
-            is WorkspaceAction.OpenAuxWindow -> {
-                SpatialWorkspaceStore.dispatch(action)
-                val baseId = action.containerId.substringBefore(":")
-                val tag = action.containerId.substringAfter(":", missingDelimiterValue = baseId)
-                navigator.openWindowContainer(
-                    baseId,
-                    tag,
-                    Bundle().apply { putInt("STREAM_INDEX", 1) },
-                )
-            }
-
-            is WorkspaceAction.CloseAuxWindow -> {
-                SpatialWorkspaceStore.dispatch(action)
-                val baseId = action.containerId.substringBefore(":")
-                navigator.closeWindowContainer(baseId)
-            }
+            is WorkspaceAction.OpenAuxWindow,
+            is WorkspaceAction.CloseAuxWindow,
+            -> applySpaceRestoreAction(action)
 
             WorkspaceAction.ApproveActiveAgent -> {
                 val targetAgentId = state.activeAgent.id
@@ -771,7 +850,6 @@ fun HomePage() {
 
     val latestDispatch by rememberUpdatedState(dispatch)
     val latestOpenFloatingWindow by rememberUpdatedState(openFloatingWindow)
-    val approvalHost = rememberSpatialApprovalHost(language = strings.language)
 
     DisposableEffect(navigator) {
         val bridge = object : SpatialUiBridge {
@@ -894,6 +972,7 @@ fun HomePage() {
                         aetherHost = aetherHost,
                         loadingTask = loadingTask,
                         strings = strings,
+                        spaceReentry = spaceReentry,
                         onSelectScene = handleSceneAction,
                         onSelectTheme = { themeId -> dispatch(WorkspaceAction.SetUiThemeOverride(themeId)) },
                         onSelectTopology = { topo -> dispatch(WorkspaceAction.ApplyLayoutTopology(topo)) },
@@ -944,6 +1023,7 @@ fun HomePage() {
                         aetherHost = aetherHost,
                         loadingTask = loadingTask,
                         strings = strings,
+                        spaceReentry = spaceReentry,
                         onSelectScene = handleSceneAction,
                         onSelectTheme = { themeId -> dispatch(WorkspaceAction.SetUiThemeOverride(themeId)) },
                         onSelectTopology = { topo -> dispatch(WorkspaceAction.ApplyLayoutTopology(topo)) },
@@ -989,6 +1069,11 @@ fun HomePage() {
                 onRequestMicPermission = requestMicPermission,
             )
 
+            SpaceReentryNoticeCard(
+                uiState = spaceReentry,
+                strings = strings,
+            )
+
             if (showCustomDrawer) {
                 LowFrequencySettingsDropdown(
                     state = state,
@@ -997,6 +1082,7 @@ fun HomePage() {
                     aetherHost = aetherHost,
                     loadingTask = loadingTask,
                     strings = strings,
+                    approvalSheetState = approvalHost.sheetState,
                     onSelectScene = handleSceneAction,
                     onSelectTheme = { themeId -> dispatch(WorkspaceAction.SetUiThemeOverride(themeId)) },
                     onSelectTopology = { topo -> dispatch(WorkspaceAction.ApplyLayoutTopology(topo)) },
@@ -1337,6 +1423,7 @@ private fun LowFrequencySettingsDropdown(
     aetherHost: AetherPairedHostSummary,
     loadingTask: SpatialLoadingTask?,
     strings: WorkbenchStrings,
+    approvalSheetState: ApprovalSheetUiState,
     onSelectScene: (String) -> Unit,
     onSelectTheme: (SpatialUiThemeId) -> Unit,
     onSelectTopology: (WorkspaceWindowTopology) -> Unit,
@@ -1490,51 +1577,63 @@ private fun LowFrequencySettingsDropdown(
             }
         } else {
             val domain = tabs[activeTab.coerceIn(0, tabs.lastIndex)]
-            Text(
-                text = if (isZh) domain.scopeZh else domain.scopeEn,
-                color = colors.fg2.toComposeColor(),
-                style = SpatialTypography.badge,
-            )
-            when (domain.roleDomain) {
-                SpatialRoleDomainV2.VIEWER -> ViewerDomainContent(
-                    state = state,
-                    overrideState = overrideState,
-                    onOverrideState = { overrideState = it },
-                    isZh = isZh,
+            // The 16:9 panel is shorter than every role domain's content, so the domain body
+            // must be its own bounded scroll region (weight fill=false keeps short domains
+            // compact while tall ones scroll to the last section instead of clipping).
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(spacing.bentoGridGapMobileDp.dp),
+            ) {
+                Text(
+                    text = if (isZh) domain.scopeZh else domain.scopeEn,
+                    color = colors.fg2.toComposeColor(),
+                    style = SpatialTypography.badge,
                 )
+                when (domain.roleDomain) {
+                    SpatialRoleDomainV2.VIEWER -> ViewerDomainContent(
+                        state = state,
+                        overrideState = overrideState,
+                        onOverrideState = { overrideState = it },
+                        isZh = isZh,
+                    )
 
-                SpatialRoleDomainV2.HOST -> HostDomainContent(
-                    aetherHost = aetherHost,
-                    overrideState = overrideState,
-                    isZh = isZh,
-                )
+                    SpatialRoleDomainV2.HOST -> HostDomainContent(
+                        aetherHost = aetherHost,
+                        overrideState = overrideState,
+                        isZh = isZh,
+                    )
 
-                SpatialRoleDomainV2.APP -> AppDomainContent(
-                    state = state,
-                    strings = strings,
-                    context = context,
-                    isZh = isZh,
-                    isMrMode = isMrMode,
-                    onSelectScene = onSelectScene,
-                    onSelectTheme = onSelectTheme,
-                    onSelectTopology = onSelectTopology,
-                    onToggleTopDeck = onToggleTopDeck,
-                    onToggleLeftWing = onToggleLeftWing,
-                    onToggleRightWing = onToggleRightWing,
-                    onSetCurve = onSetCurve,
-                    onSetWingWidth = onSetWingWidth,
-                    onBindWingStream = onBindWingStream,
-                    onOpenFloatingWindow = onOpenFloatingWindow,
-                    onCycleLanguage = onCycleLanguage,
-                )
+                    SpatialRoleDomainV2.APP -> AppDomainContent(
+                        state = state,
+                        strings = strings,
+                        context = context,
+                        approvalSheetState = approvalSheetState,
+                        isZh = isZh,
+                        isMrMode = isMrMode,
+                        onSelectScene = onSelectScene,
+                        onSelectTheme = onSelectTheme,
+                        onSelectTopology = onSelectTopology,
+                        onToggleTopDeck = onToggleTopDeck,
+                        onToggleLeftWing = onToggleLeftWing,
+                        onToggleRightWing = onToggleRightWing,
+                        onSetCurve = onSetCurve,
+                        onSetWingWidth = onSetWingWidth,
+                        onBindWingStream = onBindWingStream,
+                        onOpenFloatingWindow = onOpenFloatingWindow,
+                        onCycleLanguage = onCycleLanguage,
+                    )
 
-                SpatialRoleDomainV2.DIAGNOSTICS -> DiagnosticsDomainContent(
-                    summary = summary,
-                    activePack = activePack,
-                    strings = strings,
-                    isZh = isZh,
-                    onOpenDebugPanel = onOpenDebugPanel,
-                )
+                    SpatialRoleDomainV2.DIAGNOSTICS -> DiagnosticsDomainContent(
+                        summary = summary,
+                        activePack = activePack,
+                        strings = strings,
+                        isZh = isZh,
+                        onOpenDebugPanel = onOpenDebugPanel,
+                    )
+                }
             }
         }
     }
@@ -1771,6 +1870,7 @@ private fun AppDomainContent(
     state: WorkspaceState,
     strings: WorkbenchStrings,
     context: android.content.Context,
+    approvalSheetState: ApprovalSheetUiState,
     isZh: Boolean,
     isMrMode: Boolean,
     onSelectScene: (String) -> Unit,
@@ -1965,14 +2065,10 @@ private fun AppDomainContent(
         }
 
         SpatialSectionHeader(title = if (isZh) "智能体 & A2A" else "AGENT & A2A")
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 320.dp)
-                .verticalScroll(rememberScrollState()),
-        ) {
-            AgentAndA2aSettingsSection(strings = strings)
-        }
+        // No nested heightIn/verticalScroll here: the control-center domain body already
+        // scrolls, so the whole section (including the HITL boundary notice and approval
+        // host panel) flows in that single scroll region and stays reachable at the bottom.
+        AgentAndA2aSettingsSection(strings = strings, approvalSheetState = approvalSheetState)
     }
 }
 

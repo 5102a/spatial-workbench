@@ -425,6 +425,54 @@ class SpatialUiKitTokenTest {
     }
 
     @Test
+    fun tabIndicatorIsNestedInMatchParentOverlaySoWrapContentTabsKeepTheirWidth() {
+        val source = locateAppFile(MAIN_SPATIALKIT + "SpatialUiKit.kt").readText()
+        val tabsBody = functionBody(source, "fun SpatialTabs(")
+
+        // A bare fillMaxWidth() indicator child expands to the Row's remaining max width, so in
+        // wrap-content mode the first tab swallowed the whole row (on the PICO 16:9 panel only
+        // 控制端 rendered and search/close collapsed to zero width). The indicator must be hosted
+        // in a matchParentSize() overlay that does not feed the tab's own width measurement.
+        val overlayMarker = "Box(modifier = Modifier.matchParentSize())"
+        val overlayIndex = tabsBody.indexOf(overlayMarker)
+        assertTrue(
+            "SpatialTabs must host the indicator in a matchParentSize overlay",
+            overlayIndex > 0,
+        )
+        val overlayOpen = tabsBody.indexOf('{', overlayIndex)
+        val overlayClose = matchingBrace(tabsBody, overlayOpen)
+        assertTrue(overlayOpen in overlayIndex until overlayClose)
+        val indicatorIndex = tabsBody.indexOf(".align(Alignment.BottomCenter)")
+        assertTrue(
+            "Indicator must stay inside the matchParentSize overlay",
+            indicatorIndex in overlayOpen until overlayClose,
+        )
+        val indicatorWindow = tabsBody.substring(indicatorIndex, minOf(overlayClose, indicatorIndex + 300))
+        assertTrue(indicatorWindow.contains(".fillMaxWidth()"))
+        assertTrue(indicatorWindow.contains(".height(2.dp)"))
+        assertTrue(indicatorWindow.contains(".background(indicatorColor)"))
+
+        // The tab box itself must not carry the fillMaxWidth() indicator; its wrap-content width
+        // comes from the label Text only.
+        val tabBox = callArguments(tabsBody, "Box(")
+        assertFalse(tabBox.contains(".fillMaxWidth()"))
+    }
+
+    private fun matchingBrace(text: String, openIndex: Int): Int {
+        var depth = 0
+        for (index in openIndex until text.length) {
+            when (text[index]) {
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) return index
+                }
+            }
+        }
+        error("Unbalanced braces from index $openIndex")
+    }
+
+    @Test
     fun panelAndCardRecipesComeFromV2TokensOnly() {
         val spacing = SpatialDesignTokensV2.spacing
         val radii = SpatialDesignTokensV2.radii

@@ -406,7 +406,7 @@ class HomeCockpitDesignSystemTest {
         // The APP domain must not trap 智能体 & A2A in a nested 320dp scroll pane.
         val appBody = functionBody(rawHome, "fun AppDomainContent(")
         assertTrue(appBody.contains("SpatialSectionHeader(title = if (isZh) \"智能体 & A2A\" else \"AGENT & A2A\")"))
-        assertTrue(appBody.contains("AgentAndA2aSettingsSection(strings = strings)"))
+        assertTrue(appBody.contains("AgentAndA2aSettingsSection(strings = strings, approvalSheetState = approvalSheetState)"))
         assertFalse(
             "App domain must not wrap 智能体 & A2A in a nested heightIn(max = 320.dp) scroller",
             appBody.contains("heightIn(max = 320.dp)"),

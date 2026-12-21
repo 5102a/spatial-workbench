@@ -996,6 +996,7 @@ fun HomePage() {
                     aetherHost = aetherHost,
                     loadingTask = loadingTask,
                     strings = strings,
+                    approvalSheetState = approvalHost.sheetState,
                     onSelectScene = handleSceneAction,
                     onSelectTheme = { themeId -> dispatch(WorkspaceAction.SetUiThemeOverride(themeId)) },
                     onSelectTopology = { topo -> dispatch(WorkspaceAction.ApplyLayoutTopology(topo)) },
@@ -1336,6 +1337,7 @@ private fun LowFrequencySettingsDropdown(
     aetherHost: AetherPairedHostSummary,
     loadingTask: SpatialLoadingTask?,
     strings: WorkbenchStrings,
+    approvalSheetState: ApprovalSheetUiState,
     onSelectScene: (String) -> Unit,
     onSelectTheme: (SpatialUiThemeId) -> Unit,
     onSelectTopology: (WorkspaceWindowTopology) -> Unit,
@@ -1522,6 +1524,7 @@ private fun LowFrequencySettingsDropdown(
                         state = state,
                         strings = strings,
                         context = context,
+                        approvalSheetState = approvalSheetState,
                         isZh = isZh,
                         isMrMode = isMrMode,
                         onSelectScene = onSelectScene,
@@ -1781,6 +1784,7 @@ private fun AppDomainContent(
     state: WorkspaceState,
     strings: WorkbenchStrings,
     context: android.content.Context,
+    approvalSheetState: ApprovalSheetUiState,
     isZh: Boolean,
     isMrMode: Boolean,
     onSelectScene: (String) -> Unit,
@@ -1978,7 +1982,7 @@ private fun AppDomainContent(
         // No nested heightIn/verticalScroll here: the control-center domain body already
         // scrolls, so the whole section (including the HITL boundary notice and approval
         // host panel) flows in that single scroll region and stays reachable at the bottom.
-        AgentAndA2aSettingsSection(strings = strings)
+        AgentAndA2aSettingsSection(strings = strings, approvalSheetState = approvalSheetState)
     }
 }
 

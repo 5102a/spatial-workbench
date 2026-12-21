@@ -20,10 +20,12 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -55,6 +57,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -495,6 +498,7 @@ fun EmbeddedAetherDesktopDeck(
                     color = tokens.primaryText.toComposeColor(),
                     style = if (compact) SpatialTypography.meta else SpatialTypography.cardTitle,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             Row(
@@ -1264,8 +1268,9 @@ fun OverheadCockpitDashboardDeck(
 
     Row(
         modifier = Modifier
-            .width(1120.dp)
-            .height(104.dp)
+            .widthIn(max = 1120.dp)
+            .fillMaxWidth()
+            .heightIn(min = 104.dp)
             .clip(shape)
             .backgroundMaterial(true, Material.Thick)
             .background(tokens.panelFill.toComposeColor(alphaScale = 0.96f))
@@ -1290,6 +1295,7 @@ fun OverheadCockpitDashboardDeck(
                     color = tokens.primaryText.toComposeColor(),
                     style = SpatialTypography.cardTitle,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             Text(
@@ -1297,6 +1303,7 @@ fun OverheadCockpitDashboardDeck(
                 color = tokens.secondaryText.toComposeColor(),
                 style = SpatialTypography.meta,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
 
@@ -1323,6 +1330,7 @@ fun OverheadCockpitDashboardDeck(
                     color = tokens.primaryText.toComposeColor(),
                     style = SpatialTypography.cardTitle,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             Text(
@@ -1334,6 +1342,7 @@ fun OverheadCockpitDashboardDeck(
                 color = tokens.secondaryText.toComposeColor(),
                 style = SpatialTypography.meta,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
 
@@ -1348,12 +1357,14 @@ fun OverheadCockpitDashboardDeck(
                 color = tokens.primaryText.toComposeColor(),
                 style = SpatialTypography.cardTitle,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = "${state.cinemaState.aspectRatio.label} · ${if (state.cinemaState.isPlaying) (if (isZh) "播放中" else "Playing") else (if (isZh) "已暂停" else "Paused")}",
                 color = tokens.secondaryText.toComposeColor(),
                 style = SpatialTypography.meta,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
 
@@ -1373,6 +1384,7 @@ fun OverheadCockpitDashboardDeck(
                         color = tokens.primaryText.toComposeColor(),
                         style = SpatialTypography.meta,
                         maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             } else {
@@ -1391,6 +1403,7 @@ fun OverheadCockpitDashboardDeck(
                         color = tokens.primaryText.toComposeColor(),
                         style = SpatialTypography.meta,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         SpatialGhostIconButton(
@@ -1410,6 +1423,7 @@ fun OverheadCockpitDashboardDeck(
                     color = tokens.secondaryText.toComposeColor(),
                     style = SpatialTypography.meta,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }

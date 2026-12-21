@@ -1,12 +1,16 @@
 package com.spatialworkbench.agentworkbench.content
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -21,6 +25,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.core.ecs.Entity
 import com.pico.spatial.core.ecs.TransformComponent
@@ -138,7 +143,9 @@ fun AssetVolumeWindow() {
                     val tokens = LocalSpatialThemeTokens.current
                     Column(
                         modifier = Modifier
-                            .size(width = 480.dp, height = 108.dp)
+                            .widthIn(max = 480.dp)
+                            .fillMaxWidth()
+                            .heightIn(min = 108.dp)
                             .clip(RoundedCornerShape(22.dp))
                             .backgroundMaterial(true, Material.Regular)
                             .background(tokens.panelFill.toComposeColor(alphaScale = 0.72f))
@@ -150,8 +157,15 @@ fun AssetVolumeWindow() {
                             text = strings.volumeHeader(summary, state.activeAgent),
                             color = tokens.primaryText.toComposeColor(),
                             style = PicoTheme.typography.labelLarge,
+                            modifier = Modifier.fillMaxWidth(),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             SpatialGlassButton(
                                 text = strings.rotateButton,
                                 variant = GlassButtonVariant.PRIMARY,

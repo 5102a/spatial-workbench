@@ -465,7 +465,7 @@ class CinemaTaskReminderTest {
             assertTrue("$path must dismiss via engine", host.contains("engine.dismissReminder(id)"))
         }
         val window = readSource("content/CinemaPlayerWindow.kt").replace("\r\n", "\n")
-        assertEquals(2, Regex("Color\\(0x").findAll(window).count())
+        assertEquals(0, Regex("Color\\(0x").findAll(window).count())
 
         val engine = readSource("media/CinemaPlaybackEngine.kt").replace("\r\n", "\n")
         assertTrue(engine.contains("reminderController.clearOnError()"))

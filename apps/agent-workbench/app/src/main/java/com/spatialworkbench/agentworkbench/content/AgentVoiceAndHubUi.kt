@@ -1287,7 +1287,7 @@ fun XinglanOrbAvatar(
                 colors = listOf(
                     coreColor.copy(alpha = 0.42f),
                     glowSecondary.copy(alpha = 0.16f),
-                    Color.Transparent,
+                    colors.surface.toComposeColor(alphaScale = 0f),
                 ),
                 center = Offset(cx, cy),
                 radius = maxR * haloScale,
@@ -1302,7 +1302,12 @@ fun XinglanOrbAvatar(
                 val ringR = coreR * 1.24f
                 drawArc(
                     brush = Brush.sweepGradient(
-                        colors = listOf(Color.Transparent, coreColor, glowSecondary, Color.Transparent),
+                        colors = listOf(
+                            colors.surface.toComposeColor(alphaScale = 0f),
+                            coreColor,
+                            glowSecondary,
+                            colors.surface.toComposeColor(alphaScale = 0f),
+                        ),
                         center = Offset(cx, cy),
                     ),
                     startAngle = orbitDeg,

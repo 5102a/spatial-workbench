@@ -35,6 +35,10 @@ import kotlin.math.roundToInt
  * Frozen WP-01 invariants consumed here: 46pt size, always-dark background, emerald outline
  * recipe, 8dp edge snap margin, drag recall, local-first emergency button, and immediate
  * disconnect with full keyboard/mouse/capture release.
+ *
+ * Offline reduction contract only: remote-origin events and forged emergency cancels are inert,
+ * every trusted release path emits the same complete cleanup intent, and no event can clear the
+ * local emergency latch. Real host-window isolation evidence still belongs to WP-05.
  */
 enum class SpatialSafetyOrbEdge {
     LEFT,
@@ -49,23 +53,45 @@ enum class SpatialSafetyOrbDock {
 enum class SpatialSafetyOrbInputOrigin {
     LOCAL_PHYSICAL,
     REMOTE,
+
+    /** Local host authority signal (focus loss, stream break); never remote input. */
+    HOST_SIGNAL,
 }
 
 sealed interface SpatialSafetyOrbEvent {
-    data class DragStart(val origin: SpatialSafetyOrbInputOrigin) : SpatialSafetyOrbEvent
+    val origin: SpatialSafetyOrbInputOrigin
+
+    data class DragStart(override val origin: SpatialSafetyOrbInputOrigin) : SpatialSafetyOrbEvent
     data class DragDelta(
         val dxDp: Float,
         val dyDp: Float,
-        val origin: SpatialSafetyOrbInputOrigin,
+        override val origin: SpatialSafetyOrbInputOrigin,
     ) : SpatialSafetyOrbEvent
     data class DragEnd(
         val viewportWidthDp: Float,
-        val origin: SpatialSafetyOrbInputOrigin,
+        override val origin: SpatialSafetyOrbInputOrigin,
     ) : SpatialSafetyOrbEvent
-    data class DragCancel(val origin: SpatialSafetyOrbInputOrigin) : SpatialSafetyOrbEvent
-    data class EmergencyTap(val origin: SpatialSafetyOrbInputOrigin) : SpatialSafetyOrbEvent
-    data object HideToEdge : SpatialSafetyOrbEvent
-    data object Recall : SpatialSafetyOrbEvent
+    data class DragCancel(override val origin: SpatialSafetyOrbInputOrigin) : SpatialSafetyOrbEvent
+    data class EmergencyTap(override val origin: SpatialSafetyOrbInputOrigin) : SpatialSafetyOrbEvent
+
+    /**
+     * Attempt to clear the local emergency latch. Never honoured from any origin: reconnect
+     * authority belongs to the WP-05 host, not to an event any source can inject.
+     */
+    data class EmergencyCancel(
+        override val origin: SpatialSafetyOrbInputOrigin,
+    ) : SpatialSafetyOrbEvent
+
+    data class HideToEdge(override val origin: SpatialSafetyOrbInputOrigin) : SpatialSafetyOrbEvent
+    data class Recall(override val origin: SpatialSafetyOrbInputOrigin) : SpatialSafetyOrbEvent
+
+    /** Host focus loss: every held key, the input capture and the control lock must be released. */
+    data class FocusLost(override val origin: SpatialSafetyOrbInputOrigin) : SpatialSafetyOrbEvent
+
+    /** Host stream break: release everything and latch the disconnected state. */
+    data class StreamDisconnected(
+        override val origin: SpatialSafetyOrbInputOrigin,
+    ) : SpatialSafetyOrbEvent
 }
 
 data class SpatialSafetyOrbUiState(
@@ -149,7 +175,26 @@ object HostSafetyOrbSpec {
             enabled = false,
             reason = "remote_forbidden",
         )
+        SpatialSafetyOrbInputOrigin.HOST_SIGNAL -> SpatialSafetyOrbInputPolicy(
+            clickable = false,
+            draggable = false,
+            enabled = false,
+            reason = "host_signal_not_input",
+        )
     }
+
+    /**
+     * Single construction site of the cleanup intent, so no release path can omit a resource:
+     * keyboard, mouse, input capture and the control lock are always released together.
+     */
+    fun cleanupReceipt(disconnected: Boolean): SpatialSafetyOrbReleaseReceipt =
+        SpatialSafetyOrbReleaseReceipt(
+            disconnected = disconnected,
+            releasedKeyboard = true,
+            releasedMouse = true,
+            releasedCapture = true,
+            clearedInputLock = true,
+        )
 
     /**
      * Horizontal offset in dp relative to the anchored viewport edge. Positive values move right.
@@ -174,107 +219,120 @@ object HostSafetyOrbSpec {
         }
     }
 
+    /**
+     * Single authority gate. Untrusted origins never change state and never emit a release intent:
+     * remote drag, click, hide/recall, forged emergency cancel and forged fault signals are inert.
+     * Once the local emergency latch is set the Orb is frozen; only release-signalling events run,
+     * and they re-assert the full cleanup intent, so repeats and out-of-order traffic are idempotent.
+     */
     fun reduce(
         state: SpatialSafetyOrbUiState,
         event: SpatialSafetyOrbEvent,
-    ): SpatialSafetyOrbTransition = when (event) {
-        is SpatialSafetyOrbEvent.DragStart -> {
-            if (event.origin != SpatialSafetyOrbInputOrigin.LOCAL_PHYSICAL || !contract.supportsDragRecall) {
-                SpatialSafetyOrbTransition(state)
-            } else {
-                SpatialSafetyOrbTransition(
-                    state.copy(
-                        dock = SpatialSafetyOrbDock.DOCKED,
-                        dragging = true,
-                        dragOffsetXDp = 0f,
-                        dragOffsetYDp = 0f,
-                    ),
-                )
-            }
-        }
-        is SpatialSafetyOrbEvent.DragDelta -> {
-            if (event.origin != SpatialSafetyOrbInputOrigin.LOCAL_PHYSICAL || !state.dragging) {
-                SpatialSafetyOrbTransition(state)
-            } else {
-                SpatialSafetyOrbTransition(
-                    state.copy(
-                        dragOffsetXDp = state.dragOffsetXDp + event.dxDp,
-                        dragOffsetYDp = state.dragOffsetYDp + event.dyDp,
-                    ),
-                )
-            }
-        }
-        is SpatialSafetyOrbEvent.DragEnd -> {
-            if (event.origin != SpatialSafetyOrbInputOrigin.LOCAL_PHYSICAL || !state.dragging) {
-                SpatialSafetyOrbTransition(state)
-            } else if (event.viewportWidthDp <= 0f) {
-                SpatialSafetyOrbTransition(
-                    state.copy(
-                        dock = SpatialSafetyOrbDock.DOCKED,
-                        dragging = false,
-                        dragOffsetXDp = 0f,
-                        dragOffsetYDp = 0f,
-                    ),
-                )
-            } else {
-                val baseX = when (state.edge) {
-                    SpatialSafetyOrbEdge.LEFT -> edgeMarginDp.toFloat()
-                    SpatialSafetyOrbEdge.RIGHT -> event.viewportWidthDp - edgeMarginDp - sizeDp
-                }
-                val centerX = baseX + sizeDp / 2f + state.dragOffsetXDp
-                val edge = if (centerX < event.viewportWidthDp / 2f) {
-                    SpatialSafetyOrbEdge.LEFT
+    ): SpatialSafetyOrbTransition {
+        if (!event.isTrusted()) return SpatialSafetyOrbTransition(state)
+        if (state.disconnected && !event.isReleaseSignal()) return SpatialSafetyOrbTransition(state)
+        return when (event) {
+            is SpatialSafetyOrbEvent.DragStart -> {
+                if (!contract.supportsDragRecall) {
+                    SpatialSafetyOrbTransition(state)
                 } else {
-                    SpatialSafetyOrbEdge.RIGHT
+                    SpatialSafetyOrbTransition(
+                        state.copy(
+                            dock = SpatialSafetyOrbDock.DOCKED,
+                            dragging = true,
+                            dragOffsetXDp = 0f,
+                            dragOffsetYDp = 0f,
+                        ),
+                    )
                 }
-                SpatialSafetyOrbTransition(
-                    state.copy(
-                        edge = edge,
-                        dock = SpatialSafetyOrbDock.DOCKED,
-                        dragging = false,
-                        dragOffsetXDp = 0f,
-                        dragOffsetYDp = 0f,
-                    ),
-                )
             }
-        }
-        is SpatialSafetyOrbEvent.DragCancel -> {
-            if (event.origin != SpatialSafetyOrbInputOrigin.LOCAL_PHYSICAL || !state.dragging) {
-                SpatialSafetyOrbTransition(state)
-            } else {
-                SpatialSafetyOrbTransition(
-                    state.copy(
-                        dock = SpatialSafetyOrbDock.DOCKED,
-                        dragging = false,
-                        dragOffsetXDp = 0f,
-                        dragOffsetYDp = 0f,
-                    ),
-                )
+            is SpatialSafetyOrbEvent.DragDelta -> {
+                if (!state.dragging) {
+                    SpatialSafetyOrbTransition(state)
+                } else {
+                    SpatialSafetyOrbTransition(
+                        state.copy(
+                            dragOffsetXDp = state.dragOffsetXDp + event.dxDp,
+                            dragOffsetYDp = state.dragOffsetYDp + event.dyDp,
+                        ),
+                    )
+                }
             }
-        }
-        is SpatialSafetyOrbEvent.EmergencyTap -> handleEmergencyTap(state, event.origin)
-        SpatialSafetyOrbEvent.HideToEdge -> {
-            if (!contract.supportsDragRecall) {
-                SpatialSafetyOrbTransition(state)
-            } else {
-                SpatialSafetyOrbTransition(
-                    state.copy(
-                        dock = SpatialSafetyOrbDock.HALF_HIDDEN,
-                        dragging = false,
-                        dragOffsetXDp = 0f,
-                        dragOffsetYDp = 0f,
-                    ),
-                )
+            is SpatialSafetyOrbEvent.DragEnd -> {
+                if (!state.dragging) {
+                    SpatialSafetyOrbTransition(state)
+                } else if (event.viewportWidthDp <= 0f) {
+                    SpatialSafetyOrbTransition(
+                        state.copy(
+                            dock = SpatialSafetyOrbDock.DOCKED,
+                            dragging = false,
+                            dragOffsetXDp = 0f,
+                            dragOffsetYDp = 0f,
+                        ),
+                    )
+                } else {
+                    val baseX = when (state.edge) {
+                        SpatialSafetyOrbEdge.LEFT -> edgeMarginDp.toFloat()
+                        SpatialSafetyOrbEdge.RIGHT -> event.viewportWidthDp - edgeMarginDp - sizeDp
+                    }
+                    val centerX = baseX + sizeDp / 2f + state.dragOffsetXDp
+                    val edge = if (centerX < event.viewportWidthDp / 2f) {
+                        SpatialSafetyOrbEdge.LEFT
+                    } else {
+                        SpatialSafetyOrbEdge.RIGHT
+                    }
+                    SpatialSafetyOrbTransition(
+                        state.copy(
+                            edge = edge,
+                            dock = SpatialSafetyOrbDock.DOCKED,
+                            dragging = false,
+                            dragOffsetXDp = 0f,
+                            dragOffsetYDp = 0f,
+                        ),
+                    )
+                }
             }
+            is SpatialSafetyOrbEvent.DragCancel -> {
+                if (!state.dragging) {
+                    SpatialSafetyOrbTransition(state)
+                } else {
+                    SpatialSafetyOrbTransition(
+                        state.copy(
+                            dock = SpatialSafetyOrbDock.DOCKED,
+                            dragging = false,
+                            dragOffsetXDp = 0f,
+                            dragOffsetYDp = 0f,
+                        ),
+                    )
+                }
+            }
+            is SpatialSafetyOrbEvent.EmergencyTap -> handleEmergencyTap(state, event.origin)
+            is SpatialSafetyOrbEvent.EmergencyCancel -> SpatialSafetyOrbTransition(state)
+            is SpatialSafetyOrbEvent.FocusLost -> release(state, disconnect = false)
+            is SpatialSafetyOrbEvent.StreamDisconnected -> release(state, disconnect = true)
+            is SpatialSafetyOrbEvent.HideToEdge -> {
+                if (!contract.supportsDragRecall) {
+                    SpatialSafetyOrbTransition(state)
+                } else {
+                    SpatialSafetyOrbTransition(
+                        state.copy(
+                            dock = SpatialSafetyOrbDock.HALF_HIDDEN,
+                            dragging = false,
+                            dragOffsetXDp = 0f,
+                            dragOffsetYDp = 0f,
+                        ),
+                    )
+                }
+            }
+            is SpatialSafetyOrbEvent.Recall -> SpatialSafetyOrbTransition(
+                state.copy(
+                    dock = SpatialSafetyOrbDock.DOCKED,
+                    dragging = false,
+                    dragOffsetXDp = 0f,
+                    dragOffsetYDp = 0f,
+                ),
+            )
         }
-        SpatialSafetyOrbEvent.Recall -> SpatialSafetyOrbTransition(
-            state.copy(
-                dock = SpatialSafetyOrbDock.DOCKED,
-                dragging = false,
-                dragOffsetXDp = 0f,
-                dragOffsetYDp = 0f,
-            ),
-        )
     }
 
     fun handleEmergencyTap(
@@ -287,16 +345,53 @@ object HostSafetyOrbSpec {
             contract.emergencyClickDisconnectsImmediately &&
             contract.emergencyClickReleasesAllInputAndCapture
         if (!allowed) return SpatialSafetyOrbTransition(state, release = null)
-        val receipt = SpatialSafetyOrbReleaseReceipt(
-            disconnected = true,
-            releasedKeyboard = true,
-            releasedMouse = true,
-            releasedCapture = true,
-            clearedInputLock = true,
-        )
+        return release(state, disconnect = true)
+    }
+
+    /** Drag, tap, hide and recall need local physical input; host signals need a non-remote origin. */
+    private fun SpatialSafetyOrbEvent.isTrusted(): Boolean = when (this) {
+        is SpatialSafetyOrbEvent.DragStart,
+        is SpatialSafetyOrbEvent.DragDelta,
+        is SpatialSafetyOrbEvent.DragEnd,
+        is SpatialSafetyOrbEvent.DragCancel,
+        is SpatialSafetyOrbEvent.EmergencyTap,
+        is SpatialSafetyOrbEvent.HideToEdge,
+        is SpatialSafetyOrbEvent.Recall,
+        -> origin == SpatialSafetyOrbInputOrigin.LOCAL_PHYSICAL
+        is SpatialSafetyOrbEvent.FocusLost,
+        is SpatialSafetyOrbEvent.StreamDisconnected,
+        -> origin != SpatialSafetyOrbInputOrigin.REMOTE
+        is SpatialSafetyOrbEvent.EmergencyCancel -> false
+    }
+
+    private fun SpatialSafetyOrbEvent.isReleaseSignal(): Boolean = when (this) {
+        is SpatialSafetyOrbEvent.EmergencyTap,
+        is SpatialSafetyOrbEvent.FocusLost,
+        is SpatialSafetyOrbEvent.StreamDisconnected,
+        -> true
+        is SpatialSafetyOrbEvent.DragStart,
+        is SpatialSafetyOrbEvent.DragDelta,
+        is SpatialSafetyOrbEvent.DragEnd,
+        is SpatialSafetyOrbEvent.DragCancel,
+        is SpatialSafetyOrbEvent.EmergencyCancel,
+        is SpatialSafetyOrbEvent.HideToEdge,
+        is SpatialSafetyOrbEvent.Recall,
+        -> false
+    }
+
+    private fun release(
+        state: SpatialSafetyOrbUiState,
+        disconnect: Boolean,
+    ): SpatialSafetyOrbTransition {
+        val disconnected = state.disconnected || disconnect
         return SpatialSafetyOrbTransition(
-            state = state.copy(disconnected = true, dragging = false),
-            release = receipt,
+            state = state.copy(
+                disconnected = disconnected,
+                dragging = false,
+                dragOffsetXDp = 0f,
+                dragOffsetYDp = 0f,
+            ),
+            release = cleanupReceipt(disconnected),
         )
     }
 

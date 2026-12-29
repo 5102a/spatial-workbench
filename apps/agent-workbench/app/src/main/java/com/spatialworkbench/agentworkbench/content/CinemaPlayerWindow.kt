@@ -19,7 +19,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.PicoTheme
@@ -42,6 +41,8 @@ import com.spatialworkbench.agentworkbench.spatialkit.AppHealthState
 import com.spatialworkbench.agentworkbench.spatialkit.AppRuntimeSummary
 import com.spatialworkbench.agentworkbench.spatialkit.GlassButtonVariant
 import com.spatialworkbench.agentworkbench.spatialkit.LocalSpatialThemeTokens
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialAlwaysDarkTokensV2
+import com.spatialworkbench.agentworkbench.spatialkit.SpatialDesignTokensV2
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialGlassButton
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialPanelScaffold
 import com.spatialworkbench.agentworkbench.spatialkit.SpatialThemeProvider
@@ -208,7 +209,7 @@ fun CinemaPlayerWindow() {
                     .fillMaxWidth()
                     .weight(1f)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(Color(0xFF07090F)),
+                    .background(SpatialAlwaysDarkTokensV2.REMOTE_CANVAS_BG.toComposeColor()),
                 contentAlignment = Alignment.Center,
             ) {
                 CinemaVideoSurface(
@@ -220,7 +221,7 @@ fun CinemaPlayerWindow() {
                 if (playbackError != null) {
                     Text(
                         text = playbackError.orEmpty(),
-                        color = Color(0xFFFCA5A5),
+                        color = SpatialDesignTokensV2.dark.colors.danger.toComposeColor(),
                         style = PicoTheme.typography.labelMedium,
                     )
                 }

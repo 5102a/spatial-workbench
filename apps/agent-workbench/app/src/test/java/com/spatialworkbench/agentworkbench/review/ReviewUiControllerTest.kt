@@ -156,9 +156,13 @@ class ReviewUiControllerTest {
             assertTrue(ui.uiState.draftText.isEmpty())
 
             // Ambiguous region: rejected with clamped suggestion, then corrected and saved.
+            // Spatial drafts require an explicit viewport binding first (full-frame landscape here).
             ui.setUseRegion(true)
             ui.updateRegion(-0.2f, 0.1f, 0.5f, 0.8f)
             ui.updateDraftText("区域问题")
+            assertFalse("region draft requires binding even with text", ui.uiState.canSubmitIssue)
+            assertTrue(ui.setContentRect(ReviewFixtures.VERSION_V1, 1280, 720) is ContentRectResult.Bound)
+            assertTrue(ui.uiState.canSubmitIssue)
             assertFalse(ui.submitIssue())
             assertEquals(1, ui.uiState.issueViews.size)
             val regionRejected = ui.uiState.pendingCorrection
@@ -254,6 +258,77 @@ class ReviewUiControllerTest {
     }
 
     @Test
+    fun coldReopenKeepsRegionSubmitDisabledUntilViewportBinding() {
+        val workspace = ReviewFixtures.workspaceWithTwoVersions()
+        ReviewFixtures.openV1(workspace)
+        assertTrue(workspace.setContentRect(ReviewFixtures.VERSION_V1, 1280, 720) is ContentRectResult.Bound)
+        val paused = PauseCursor(ReviewFixtures.VERSION_V1, 0L, isPaused = true)
+        val submitted = workspace.submitIssue(
+            IssueDraft(
+                ReviewFixtures.VERSION_V1,
+                spatial = SpatialTarget.Region(0.2f, 0.2f, 0.6f, 0.6f),
+                text = "空间意见",
+            ),
+            paused,
+        )
+        assertTrue(submitted is IssueSubmitResult.Accepted)
+        val json = workspace.toJson()
+
+        val cold = controller(ReviewWorkspace())
+        assertTrue(cold.reopenFromJson(json))
+        assertEquals(ReviewFixtures.VERSION_V1, cold.uiState.selectedVersionId)
+        cold.setUseRegion(true)
+        cold.updateDraftText("冷开后区域提交")
+        assertFalse("cold reopen starts unbound", cold.uiState.spatialBindingAvailable)
+        assertFalse("region draft must not claim submission before binding", cold.uiState.canSubmitIssue)
+        assertFalse(cold.submitIssue())
+        assertTrue(cold.uiState.notice?.message?.contains(IssueInputError.CONTENT_RECT_INVALID.wireId) == true)
+
+        assertTrue(cold.setContentRect(ReviewFixtures.VERSION_V1, 720, 1280) is ContentRectResult.Bound)
+        assertTrue(cold.uiState.spatialBindingAvailable)
+        assertTrue(cold.uiState.canSubmitIssue)
+        cold.updateRegion(0.4f, 0.48f, 0.6f, 0.52f)
+        assertTrue(cold.submitIssue())
+        assertEquals(2, cold.uiState.issueViews.size)
+    }
+
+    @Test
+    fun startEditIssueTextOnlyKeepsPersistedContentRelativeCoordinatesWithoutSecondTransform() {
+        val workspace = ReviewFixtures.workspaceWithTwoVersions()
+        val ui = controller(workspace)
+        assertTrue(ui.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1))
+        assertTrue(ui.setContentRect(ReviewFixtures.VERSION_V1, 720, 1280) is ContentRectResult.Bound)
+        ui.setUseRegion(true)
+        ui.updateRegion(0.4f, 0.48f, 0.6f, 0.52f)
+        ui.updateDraftText("竖屏区域初稿")
+        assertTrue(ui.submitIssue())
+        val saved = ui.uiState.issueViews.single().issue
+        val stored = saved.spatial as SpatialTarget.Region
+        assertEquals(0.4f, stored.left, 1e-6f)
+        assertEquals(0.43679008f, stored.top, 0f)
+        assertEquals(0.6f, stored.right, 1e-6f)
+        assertEquals(0.56320983f, stored.bottom, 0f)
+
+        // Text-only edit: the stored region is already content-relative and must be preserved
+        // verbatim rather than transformed through the 720x1280 portrait rect a second time.
+        assertTrue(ui.startEditIssue(saved.issueId))
+        // The edit box is pre-filled with viewport coordinates mapped back from the stored target.
+        val prefill = ui.uiState.draftRegion
+        assertEquals(0.4f, prefill.left, 1e-6f)
+        assertEquals(0.48f, prefill.top, 1e-6f)
+        assertEquals(0.6f, prefill.right, 1e-6f)
+        assertEquals(0.52f, prefill.bottom, 1e-6f)
+        ui.updateDraftText("竖屏区域二稿")
+        assertTrue(ui.submitIssue())
+        val edited = ui.uiState.issueViews.single().issue
+        assertEquals(2, edited.revision)
+        assertEquals("竖屏区域二稿", edited.text)
+        assertEquals(stored, edited.spatial)
+        assertEquals(0.43679008f, (edited.spatial as SpatialTarget.Region).top, 0f)
+        assertEquals(0.56320983f, (edited.spatial as SpatialTarget.Region).bottom, 0f)
+    }
+
+    @Test
     fun disabledGuardsCoverDraftConfirmationAndMissingStorage() {
         val workspace = ReviewFixtures.workspaceWithTwoVersions()
         val ui = controller(workspace)
@@ -282,6 +357,8 @@ class ReviewUiControllerTest {
 
         ui.updateDraftText("区域意见")
         ui.setUseRegion(true)
+        assertFalse("region draft requires a bound content rect", ui.uiState.canSubmitIssue)
+        assertTrue(ui.setContentRect(ReviewFixtures.VERSION_V1, 1280, 720) is ContentRectResult.Bound)
         assertTrue(ui.uiState.canSubmitIssue)
         ui.updateDraftText("")
         assertFalse(ui.uiState.canSubmitIssue)
@@ -671,5 +748,828 @@ class ReviewUiControllerTest {
         listOf("publish", "send_external", "delete_original", "overwrite_original", "remote_receipt").forEach { id ->
             assertTrue(actions.first { it.id == id }.reason.contains("NOT_AVAILABLE_UPSTREAM"))
         }
+    }
+
+    @Test
+    fun partialEdgeEditsKeepUntouchedEdgesBitIdentical() {
+        val portrait = controller(ReviewFixtures.workspaceWithTwoVersions())
+        assertTrue(portrait.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1))
+        assertTrue(portrait.setContentRect(ReviewFixtures.VERSION_V1, 720, 1280) is ContentRectResult.Bound)
+        portrait.setUseRegion(true)
+        portrait.updateRegion(0.4f, 0.48f, 0.6f, 0.52f)
+        portrait.updateDraftText("竖屏初稿")
+        assertTrue(portrait.submitIssue())
+        val stored = portrait.uiState.issueViews.single().issue.spatial as SpatialTarget.Region
+
+        // Portrait x edit: only `left` moves; top/right/bottom keep their stored Float bits.
+        assertTrue(portrait.startEditIssue("issue-1"))
+        val baseline = portrait.uiState.draftRegion
+        portrait.updateRegion(0.41f, baseline.top, baseline.right, baseline.bottom)
+        portrait.updateDraftText("竖屏改左边")
+        assertTrue(portrait.submitIssue())
+        val edited = portrait.uiState.issueViews.single().issue.spatial as SpatialTarget.Region
+        assertEquals(stored.top, edited.top, 0f)
+        assertEquals(stored.right, edited.right, 0f)
+        assertEquals(stored.bottom, edited.bottom, 0f)
+        assertTrue(edited.left != stored.left)
+
+        // A second consecutive edit still drifts nothing.
+        assertTrue(portrait.startEditIssue("issue-1"))
+        val second = portrait.uiState.draftRegion
+        portrait.updateRegion(second.left, second.top, 0.59f, second.bottom)
+        assertTrue(portrait.submitIssue())
+        val twice = portrait.uiState.issueViews.single().issue.spatial as SpatialTarget.Region
+        assertEquals(edited.left, twice.left, 0f)
+        assertEquals(edited.top, twice.top, 0f)
+        assertEquals(edited.bottom, twice.bottom, 0f)
+        assertTrue(twice.right != edited.right)
+
+        // Ultrawide y edit: only `top` moves; left/right/bottom keep their stored Float bits.
+        val ultrawide = controller(ReviewFixtures.workspaceWithTwoVersions())
+        assertTrue(ultrawide.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1))
+        assertTrue(ultrawide.setContentRect(ReviewFixtures.VERSION_V1, 2560, 720) is ContentRectResult.Bound)
+        ultrawide.setUseRegion(true)
+        ultrawide.updateRegion(0.3f, 0.2f, 0.7f, 0.8f)
+        ultrawide.updateDraftText("超宽初稿")
+        assertTrue(ultrawide.submitIssue())
+        val wideStored = ultrawide.uiState.issueViews.single().issue.spatial as SpatialTarget.Region
+        assertTrue(ultrawide.startEditIssue("issue-1"))
+        val wideBaseline = ultrawide.uiState.draftRegion
+        ultrawide.updateRegion(wideBaseline.left, 0.25f, wideBaseline.right, wideBaseline.bottom)
+        assertTrue(ultrawide.submitIssue())
+        val wideEdited = ultrawide.uiState.issueViews.single().issue.spatial as SpatialTarget.Region
+        assertEquals(wideStored.left, wideEdited.left, 0f)
+        assertEquals(wideStored.right, wideEdited.right, 0f)
+        assertEquals(wideStored.bottom, wideEdited.bottom, 0f)
+        assertTrue(wideEdited.top != wideStored.top)
+    }
+
+    @Test
+    fun mixedOpinionsKeepTimeAnchorAndStoredCoordinatesOnTextOnlyEdit() {
+        val workspace = ReviewFixtures.workspaceWithTwoVersions()
+        ReviewFixtures.openV1(workspace)
+        assertTrue(workspace.setContentRect(ReviewFixtures.VERSION_V1, 720, 1280) is ContentRectResult.Bound)
+        val paused = PauseCursor(ReviewFixtures.VERSION_V1, 0L, isPaused = true)
+        val pointIssue = workspace.submitIssue(
+            IssueDraft(
+                ReviewFixtures.VERSION_V1,
+                timeMs = 777L,
+                spatial = SpatialTarget.Point(0.5f, 0.5f),
+                text = "混合点意见",
+            ),
+            paused,
+        )
+        assertTrue(pointIssue is IssueSubmitResult.Accepted)
+        val regionIssue = workspace.submitIssue(
+            IssueDraft(
+                ReviewFixtures.VERSION_V1,
+                timeMs = 777L,
+                spatial = SpatialTarget.Region(0.4f, 0.48f, 0.6f, 0.52f),
+                text = "混合区域意见",
+            ),
+            paused,
+        )
+        assertTrue(regionIssue is IssueSubmitResult.Accepted)
+        val storedPoint = (pointIssue as IssueSubmitResult.Accepted).issue.spatial as SpatialTarget.Point
+        val storedRegion = (regionIssue as IssueSubmitResult.Accepted).issue.spatial as SpatialTarget.Region
+
+        val ui = controller(workspace)
+        assertTrue(ui.startEditIssue("issue-1"))
+        ui.updateDraftText("混合点意见-改文字")
+        assertTrue(ui.submitIssue())
+        val pointEdited = ui.uiState.issueViews.first { it.issue.issueId == "issue-1" }.issue
+        assertEquals(777L, pointEdited.timeMs)
+        assertEquals("混合点意见-改文字", pointEdited.text)
+        assertEquals(storedPoint.x, (pointEdited.spatial as SpatialTarget.Point).x, 0f)
+        assertEquals(storedPoint.y, (pointEdited.spatial as SpatialTarget.Point).y, 0f)
+
+        assertTrue(ui.startEditIssue("issue-2"))
+        ui.updateDraftText("混合区域意见-改文字")
+        assertTrue(ui.submitIssue())
+        val regionEdited = ui.uiState.issueViews.first { it.issue.issueId == "issue-2" }.issue
+        assertEquals(777L, regionEdited.timeMs)
+        assertEquals("混合区域意见-改文字", regionEdited.text)
+        val editedRegion = regionEdited.spatial as SpatialTarget.Region
+        assertEquals(storedRegion.left, editedRegion.left, 0f)
+        assertEquals(storedRegion.top, editedRegion.top, 0f)
+        assertEquals(storedRegion.right, editedRegion.right, 0f)
+        assertEquals(storedRegion.bottom, editedRegion.bottom, 0f)
+    }
+
+    @Test
+    fun unboundControllerPathsRefuseEverySpatialSubmit() {
+        val paused = PauseCursor(ReviewFixtures.VERSION_V1, 0L, isPaused = true)
+
+        fun boundController(): ReviewWorkspaceUiController {
+            val workspace = ReviewFixtures.workspaceWithTwoVersions()
+            ReviewFixtures.openV1(workspace)
+            assertTrue(workspace.setContentRect(ReviewFixtures.VERSION_V1, 1280, 720) is ContentRectResult.Bound)
+            assertTrue(
+                workspace.submitIssue(
+                    IssueDraft(
+                        ReviewFixtures.VERSION_V1,
+                        spatial = SpatialTarget.Region(0.2f, 0.2f, 0.6f, 0.6f),
+                        text = "已存区域",
+                    ),
+                    paused,
+                ) is IssueSubmitResult.Accepted,
+            )
+            return controller(workspace)
+        }
+
+        val cold = boundController()
+        val json = cold.saveJson()
+        val reopened = controller(ReviewWorkspace.fromJson(json)!!)
+        reopened.setUseRegion(true)
+        reopened.updateDraftText("冷开区域")
+        assertFalse(reopened.uiState.canSubmitIssue)
+        assertFalse(reopened.submitIssue())
+
+        val textOnly = controller(ReviewWorkspace.fromJson(json)!!)
+        assertTrue(textOnly.startEditIssue("issue-1"))
+        textOnly.updateDraftText("仅改文字")
+        assertFalse(textOnly.uiState.canSubmitIssue)
+        assertFalse(textOnly.submitIssue())
+        assertEquals("已存区域", textOnly.uiState.issueViews.single().issue.text)
+
+        val switched = boundController()
+        assertTrue(switched.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V2))
+        assertTrue(switched.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1))
+        switched.setUseRegion(true)
+        switched.updateDraftText("切回区域")
+        assertFalse(switched.uiState.canSubmitIssue)
+        assertFalse(switched.submitIssue())
+
+        val attached = boundController()
+        attached.toggleIssueChecked("issue-1")
+        assertTrue(attached.submitChangeRequest())
+        assertTrue(attached.attachTargetVersion(ReviewFixtures.VERSION_V2))
+        attached.setUseRegion(true)
+        attached.updateDraftText("对比布局区域")
+        assertFalse(attached.uiState.canSubmitIssue)
+        assertFalse(attached.submitIssue())
+        assertEquals(1, attached.uiState.issueViews.size)
+    }
+
+    @Test
+    fun rebindThenPartialEditKeepsUntouchedEdgesAndRefusesStoredValuesInBars() {
+        val ui = controller(ReviewFixtures.workspaceWithTwoVersions())
+        assertTrue(ui.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1))
+        assertTrue(ui.setContentRect(ReviewFixtures.VERSION_V1, 1280, 720) is ContentRectResult.Bound)
+        ui.setUseRegion(true)
+        ui.updateRegion(0.2f, 0.2f, 0.6f, 0.6f)
+        ui.updateDraftText("横屏初稿")
+        assertTrue(ui.submitIssue())
+        val stored = ui.uiState.issueViews.single().issue.spatial as SpatialTarget.Region
+
+        assertTrue(ui.setContentRect(ReviewFixtures.VERSION_V1, 720, 1280) is ContentRectResult.Bound)
+        assertTrue(ui.startEditIssue("issue-1"))
+        val baseline = ui.uiState.draftRegion
+        ui.updateRegion(baseline.left, baseline.top, 0.55f, baseline.bottom)
+        assertTrue(ui.submitIssue())
+        val edited = ui.uiState.issueViews.single().issue.spatial as SpatialTarget.Region
+        assertEquals(stored.left, edited.left, 0f)
+        assertEquals(stored.top, edited.top, 0f)
+        assertEquals(stored.bottom, edited.bottom, 0f)
+        assertTrue(edited.right != stored.right)
+
+        // Re-entering the stored content-relative values verbatim lands in the letterbox bars.
+        assertTrue(ui.startEditIssue("issue-1"))
+        ui.updateRegion(stored.left, stored.top, stored.right, stored.bottom)
+        assertFalse(ui.submitIssue())
+        assertTrue(
+            ui.uiState.notice!!.message.contains(IssueInputError.SPATIAL_OUTSIDE_CONTENT_RECT.wireId),
+        )
+    }
+
+    private fun seededController(spatial: SpatialTarget?, timeMs: Long?): ReviewWorkspaceUiController {
+        val workspace = ReviewFixtures.workspaceWithTwoVersions()
+        ReviewFixtures.openV1(workspace)
+        assertTrue(
+            workspace.setContentRect(ReviewFixtures.VERSION_V1, 1280, 720) is ContentRectResult.Bound,
+        )
+        val submitted = workspace.submitIssue(
+            IssueDraft(ReviewFixtures.VERSION_V1, timeMs, spatial, "种子意见"),
+            PauseCursor(ReviewFixtures.VERSION_V1, timeMs ?: 0L, isPaused = true),
+        )
+        assertTrue(submitted is IssueSubmitResult.Accepted)
+        return controller(workspace)
+    }
+
+    private fun mixedRegionController(): ReviewWorkspaceUiController =
+        seededController(SpatialTarget.Region(0.2f, 0.2f, 0.6f, 0.6f), 777L)
+
+    private fun mixedPointController(): ReviewWorkspaceUiController =
+        seededController(SpatialTarget.Point(0.5f, 0.5f), 777L)
+
+    private fun timeOnlyController(): ReviewWorkspaceUiController = seededController(null, 777L)
+
+    // ---- mode switching: the edit baseline is never rewritten by a UI mode change ----
+
+    @Test
+    fun modeSwitchRoundTripKeepsMixedRegionTimeAndStoredBits() {
+        val ui = mixedRegionController()
+        val stored = ui.uiState.issueViews.single().issue
+        assertTrue(ui.startEditIssue(stored.issueId))
+        ui.setUseRegion(false)
+        ui.setUseRegion(true)
+        ui.updateDraftText("仅改文案")
+        assertTrue(ui.submitIssue())
+        val edited = ui.uiState.issueViews.single().issue
+        assertEquals(777L, edited.timeMs)
+        assertEquals(stored.spatial, edited.spatial)
+        assertEquals(2, edited.revision)
+    }
+
+    @Test
+    fun modeSwitchRoundTripKeepsMixedPointKind() {
+        val ui = mixedPointController()
+        val stored = ui.uiState.issueViews.single().issue
+        assertTrue(ui.startEditIssue(stored.issueId))
+        ui.setUseRegion(false)
+        ui.setUseRegion(true)
+        ui.updateDraftText("仅改文案")
+        assertTrue(ui.submitIssue())
+        val edited = ui.uiState.issueViews.single().issue
+        assertEquals(777L, edited.timeMs)
+        assertEquals(stored.spatial, edited.spatial)
+        assertTrue(edited.spatial is SpatialTarget.Point)
+    }
+
+    @Test
+    fun timeModeSubmitKeepsStoredRegion() {
+        val ui = mixedRegionController()
+        val stored = ui.uiState.issueViews.single().issue
+        assertTrue(ui.startEditIssue(stored.issueId))
+        ui.setUseRegion(false)
+        ui.updateDraftText("时间模式改文案")
+        assertTrue(ui.submitIssue())
+        val edited = ui.uiState.issueViews.single().issue
+        assertEquals(stored.spatial, edited.spatial)
+        assertEquals(777L, edited.timeMs)
+    }
+
+    @Test
+    fun timeModeSubmitKeepsStoredPointKind() {
+        val ui = mixedPointController()
+        val stored = ui.uiState.issueViews.single().issue
+        assertTrue(ui.startEditIssue(stored.issueId))
+        ui.setUseRegion(false)
+        ui.updateDraftText("时间模式改文案")
+        assertTrue(ui.submitIssue())
+        val edited = ui.uiState.issueViews.single().issue
+        assertEquals(stored.spatial, edited.spatial)
+        assertTrue(edited.spatial is SpatialTarget.Point)
+    }
+
+    @Test
+    fun repeatedModeSwitchesNeverDropAnAnchor() {
+        val ui = mixedRegionController()
+        val stored = ui.uiState.issueViews.single().issue
+        assertTrue(ui.startEditIssue(stored.issueId))
+        repeat(5) {
+            ui.setUseRegion(false)
+            ui.setUseRegion(true)
+        }
+        ui.updateDraftText("反复切换")
+        assertTrue(ui.submitIssue())
+        val edited = ui.uiState.issueViews.single().issue
+        assertEquals(777L, edited.timeMs)
+        assertEquals(stored.spatial, edited.spatial)
+    }
+
+    // ---- clearDraftTime(): only an explicit clear drops the time anchor ----
+
+    @Test
+    fun explicitClearDraftTimeDropsOnlyTheTimeAnchor() {
+        val ui = mixedRegionController()
+        val stored = ui.uiState.issueViews.single().issue
+        assertTrue(ui.startEditIssue(stored.issueId))
+        ui.clearDraftTime()
+        ui.updateDraftText("清空时间")
+        assertTrue(ui.submitIssue())
+        val edited = ui.uiState.issueViews.single().issue
+        assertNull(edited.timeMs)
+        assertEquals(stored.spatial, edited.spatial)
+    }
+
+    @Test
+    fun clearDraftTimeOnTimeOnlyOpinionBlocksSubmit() {
+        val ui = timeOnlyController()
+        val stored = ui.uiState.issueViews.single().issue
+        assertTrue(ui.startEditIssue(stored.issueId))
+        ui.clearDraftTime()
+        assertFalse(ui.uiState.canSubmitIssue)
+        assertFalse(ui.submitIssue())
+        assertTrue(ui.uiState.notice!!.message.contains(IssueInputError.LOCATION_REQUIRED.wireId))
+        assertEquals(1, ui.uiState.issueViews.single().issue.revision)
+        assertEquals(stored, ui.uiState.issueViews.single().issue)
+    }
+
+    @Test
+    fun clearDraftTimeStaysBlockedAfterSetPaused() {
+        val ui = timeOnlyController()
+        assertTrue(ui.startEditIssue("issue-1"))
+        ui.clearDraftTime()
+        ui.setPaused(true)
+        assertFalse("an empty final location is never submittable", ui.uiState.canSubmitIssue)
+        assertFalse(ui.submitIssue())
+        assertTrue(ui.uiState.notice!!.message.contains(IssueInputError.LOCATION_REQUIRED.wireId))
+        assertEquals(777L, ui.uiState.issueViews.single().issue.timeMs)
+    }
+
+    @Test
+    fun modeSwitchToTimeThenClearDraftTimeHasNoValidLocation() {
+        val ui = mixedRegionController()
+        val stored = ui.uiState.issueViews.single().issue
+        assertTrue(ui.startEditIssue(stored.issueId))
+        ui.setUseRegion(false)
+        ui.clearDraftTime()
+        ui.updateDraftText("时间模式清空")
+        // The stored spatial target is never silently kept for the time mode the user just left.
+        assertFalse(ui.uiState.canSubmitIssue)
+        assertFalse(ui.submitIssue())
+        assertTrue(ui.uiState.notice!!.message.contains(IssueInputError.LOCATION_REQUIRED.wireId))
+        assertEquals(stored, ui.uiState.issueViews.single().issue)
+        assertEquals(1, ui.uiState.issueViews.single().issue.revision)
+    }
+
+    @Test
+    fun explicitSetCursorAfterClearDraftTimeRestoresANewCapture() {
+        val ui = timeOnlyController()
+        assertTrue(ui.startEditIssue("issue-1"))
+        ui.clearDraftTime()
+        assertFalse(ui.uiState.canSubmitIssue)
+        ui.setCursor(900L, isPaused = true)
+        ui.updateDraftText("清空后重新捕获")
+        assertTrue(ui.uiState.canSubmitIssue)
+        assertTrue(ui.submitIssue())
+        assertEquals(900L, ui.uiState.issueViews.single().issue.timeMs)
+    }
+
+    @Test
+    fun freshDraftClearDraftTimeBlocksSubmit() {
+        val ui = controller(ReviewFixtures.workspaceWithTwoVersions())
+        assertTrue(ui.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1))
+        ui.updateDraftText("新意见")
+        ui.clearDraftTime()
+        ui.setPaused(true)
+        assertFalse(ui.uiState.canSubmitIssue)
+        assertFalse(ui.submitIssue())
+        assertTrue(ui.uiState.notice!!.message.contains(IssueInputError.LOCATION_REQUIRED.wireId))
+        assertTrue(ui.uiState.issueViews.isEmpty())
+    }
+
+    @Test
+    fun freshDraftClearDraftTimeThenRegionModeIsAllowed() {
+        val ui = controller(ReviewFixtures.workspaceWithTwoVersions())
+        assertTrue(ui.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1))
+        ui.updateDraftText("新区域意见")
+        ui.clearDraftTime()
+        ui.setUseRegion(true)
+        assertTrue(ui.setContentRect(ReviewFixtures.VERSION_V1, 1280, 720) is ContentRectResult.Bound)
+        assertTrue(ui.uiState.canSubmitIssue)
+        assertTrue(ui.submitIssue())
+        val saved = ui.uiState.issueViews.single().issue
+        assertNull(saved.timeMs)
+        assertEquals(SpatialTarget.Region(0.25f, 0.25f, 0.75f, 0.75f), saved.spatial)
+    }
+
+    @Test
+    fun clearDraftTimeSurvivesModeSwitchRoundTrip() {
+        val ui = mixedRegionController()
+        val stored = ui.uiState.issueViews.single().issue
+        assertTrue(ui.startEditIssue(stored.issueId))
+        ui.clearDraftTime()
+        ui.setUseRegion(false)
+        ui.setUseRegion(true)
+        ui.updateDraftText("清空后切换")
+        assertTrue(ui.submitIssue())
+        val edited = ui.uiState.issueViews.single().issue
+        assertNull(edited.timeMs)
+        assertEquals(stored.spatial, edited.spatial)
+    }
+
+    @Test
+    fun modeSwitchWithoutNewTimeNeedsNoPausedCursor() {
+        val ui = mixedRegionController()
+        val stored = ui.uiState.issueViews.single().issue
+        assertTrue(ui.startEditIssue(stored.issueId))
+        ui.setUseRegion(false)
+        ui.setPaused(false)
+        ui.updateDraftText("未暂停但未改时刻")
+        assertTrue(ui.uiState.canSubmitIssue)
+        assertTrue(ui.submitIssue())
+        val edited = ui.uiState.issueViews.single().issue
+        assertEquals(777L, edited.timeMs)
+        assertEquals(stored.spatial, edited.spatial)
+    }
+
+    @Test
+    fun modeSwitchOnTimeOnlyOpinionKeepsTimeAnchor() {
+        val ui = timeOnlyController()
+        assertTrue(ui.startEditIssue("issue-1"))
+        ui.setUseRegion(true)
+        ui.setUseRegion(false)
+        ui.updateDraftText("时间意见改文案")
+        assertTrue(ui.submitIssue())
+        val edited = ui.uiState.issueViews.single().issue
+        assertEquals(777L, edited.timeMs)
+        assertNull(edited.spatial)
+    }
+
+    @Test
+    fun cancelEditAfterModeSwitchLeavesOpinionUntouched() {
+        val ui = mixedRegionController()
+        val stored = ui.uiState.issueViews.single().issue
+        assertTrue(ui.startEditIssue(stored.issueId))
+        ui.setUseRegion(false)
+        ui.cancelEditIssue()
+        assertNull(ui.uiState.editingIssueId)
+        assertEquals(stored, ui.uiState.issueViews.single().issue)
+        assertEquals(1, ui.uiState.issueViews.single().issue.revision)
+    }
+
+    @Test
+    fun modeSwitchBeforeStartEditDoesNotAffectTheEditBaseline() {
+        val ui = mixedRegionController()
+        val stored = ui.uiState.issueViews.single().issue
+        ui.setUseRegion(false)
+        assertTrue(ui.startEditIssue(stored.issueId))
+        ui.updateDraftText("先切模式再编辑")
+        assertTrue(ui.submitIssue())
+        val edited = ui.uiState.issueViews.single().issue
+        assertEquals(777L, edited.timeMs)
+        assertEquals(stored.spatial, edited.spatial)
+    }
+
+    @Test
+    fun clearDraftTimeOnMixedPointKeepsPointKind() {
+        val ui = mixedPointController()
+        val stored = ui.uiState.issueViews.single().issue
+        assertTrue(ui.startEditIssue(stored.issueId))
+        ui.clearDraftTime()
+        ui.updateDraftText("点意见清空时间")
+        assertTrue(ui.submitIssue())
+        val edited = ui.uiState.issueViews.single().issue
+        assertNull(edited.timeMs)
+        assertEquals(stored.spatial, edited.spatial)
+        assertTrue(edited.spatial is SpatialTarget.Point)
+    }
+
+    @Test
+    fun editBaselineSurvivesCancelAndRestartAfterModeSwitch() {
+        val ui = mixedRegionController()
+        val stored = ui.uiState.issueViews.single().issue
+        assertTrue(ui.startEditIssue(stored.issueId))
+        ui.setUseRegion(false)
+        ui.cancelEditIssue()
+        assertTrue(ui.startEditIssue(stored.issueId))
+        ui.setUseRegion(false)
+        ui.setUseRegion(true)
+        ui.updateDraftText("取消后重编")
+        assertTrue(ui.submitIssue())
+        val edited = ui.uiState.issueViews.single().issue
+        assertEquals(777L, edited.timeMs)
+        assertEquals(stored.spatial, edited.spatial)
+    }
+
+    // ---- new time captures, viewport rebinds and zero-area edits ----
+
+    @Test
+    fun unpausedNewTimeCaptureOnMixedOpinionIsRejected() {
+        val ui = mixedRegionController()
+        val stored = ui.uiState.issueViews.single().issue
+        assertTrue(ui.startEditIssue(stored.issueId))
+        ui.setCursor(1_500L, isPaused = false)
+        ui.updateDraftText("改时刻")
+        assertFalse(ui.uiState.canSubmitIssue)
+        assertFalse(ui.submitIssue())
+        assertTrue(ui.uiState.notice!!.message.contains(IssueInputError.NOT_PAUSED.wireId))
+        assertEquals(stored, ui.uiState.issueViews.single().issue)
+
+        ui.setPaused(true)
+        assertTrue(ui.uiState.canSubmitIssue)
+        assertTrue(ui.submitIssue())
+        assertEquals(1_500L, ui.uiState.issueViews.single().issue.timeMs)
+    }
+
+    @Test
+    fun rebindDuringEditRecomputesBaselineAndRefusesBlackBarValues() {
+        val ui = controller(ReviewFixtures.workspaceWithTwoVersions())
+        assertTrue(ui.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1))
+        assertTrue(ui.setContentRect(ReviewFixtures.VERSION_V1, 1280, 720) is ContentRectResult.Bound)
+        ui.setUseRegion(true)
+        ui.updateRegion(0f, 0f, 1f, 1f)
+        ui.updateDraftText("全帧")
+        assertTrue(ui.submitIssue())
+        val stored = ui.uiState.issueViews.single().issue
+
+        assertTrue(ui.startEditIssue(stored.issueId))
+        assertTrue(ui.setContentRect(ReviewFixtures.VERSION_V1, 720, 1280) is ContentRectResult.Bound)
+        ui.updateRegion(0.3f, 0.01f, 0.7f, 0.1f)
+        assertFalse(ui.submitIssue())
+        assertTrue(
+            ui.uiState.notice!!.message.contains(IssueInputError.SPATIAL_OUTSIDE_CONTENT_RECT.wireId),
+        )
+        assertEquals(1, ui.uiState.issueViews.single().issue.revision)
+        assertEquals(stored.spatial, ui.uiState.issueViews.single().issue.spatial)
+    }
+
+    @Test
+    fun rebindAfterDraftEdgeEditDiscardsStaleViewportValues() {
+        val ui = controller(ReviewFixtures.workspaceWithTwoVersions())
+        assertTrue(ui.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1))
+        assertTrue(ui.setContentRect(ReviewFixtures.VERSION_V1, 1280, 720) is ContentRectResult.Bound)
+        ui.setUseRegion(true)
+        ui.updateRegion(0.2f, 0.2f, 0.6f, 0.6f)
+        ui.updateDraftText("横屏初稿")
+        assertTrue(ui.submitIssue())
+        val stored = ui.uiState.issueViews.single().issue
+
+        assertTrue(ui.startEditIssue(stored.issueId))
+        val baseline = ui.uiState.draftRegion
+        ui.updateRegion(baseline.left, 0.47f, baseline.right, baseline.bottom)
+        assertTrue(ui.setContentRect(ReviewFixtures.VERSION_V1, 720, 1280) is ContentRectResult.Bound)
+        ui.updateDraftText("重绑后仅改文案")
+        assertTrue(ui.submitIssue())
+        val edited = ui.uiState.issueViews.single().issue
+        // The stale landscape edge is void: nothing was re-projected through the portrait rect.
+        assertEquals(stored.spatial, edited.spatial)
+        assertEquals(2, edited.revision)
+    }
+
+    @Test
+    fun singleEdgeCollapseIsRejectedInBothViewports() {
+        for ((viewportWidth, viewportHeight) in listOf(720 to 1280, 2100 to 900)) {
+            val workspace = ReviewFixtures.workspaceWithTwoVersions()
+            ReviewFixtures.openV1(workspace)
+            assertTrue(
+                workspace.setContentRect(ReviewFixtures.VERSION_V1, viewportWidth, viewportHeight) is
+                    ContentRectResult.Bound,
+            )
+            val rect = workspace.contentRectFor(ReviewFixtures.VERSION_V1)!!
+            val submitted = workspace.submitIssue(
+                IssueDraft(
+                    ReviewFixtures.VERSION_V1,
+                    spatial = SpatialTarget.Region(rect.left, rect.top, rect.right, rect.bottom),
+                    text = "整幅画面",
+                ),
+                PauseCursor(ReviewFixtures.VERSION_V1, 0L, isPaused = true),
+            )
+            assertTrue(submitted is IssueSubmitResult.Accepted)
+
+            val ui = controller(workspace)
+            assertTrue(ui.startEditIssue("issue-1"))
+            val baseline = ui.uiState.draftRegion
+            ui.updateRegion(baseline.left, baseline.bottom, baseline.right, baseline.bottom)
+            assertFalse(ui.submitIssue())
+            assertTrue(
+                "viewport ${viewportWidth}x${viewportHeight} must reject a zero-height region",
+                ui.uiState.notice!!.message.contains(IssueInputError.REGION_INVALID.wireId),
+            )
+            assertEquals(1, ui.uiState.issueViews.single().issue.revision)
+        }
+    }
+
+    private fun legacyWorkspace(versionIds: List<String>, selectedVersionId: String): ReviewWorkspace {
+        val work = WorkRecord(
+            workId = "work-legacy",
+            title = "旧快照作品",
+            versions = versionIds.mapIndexed { index, id ->
+                ReviewFixtures.localVersion(workId = "work-legacy", versionId = id, versionNumber = index + 1)
+            },
+        )
+        val issue = ReviewIssue(
+            issueId = "issue-legacy",
+            versionId = selectedVersionId,
+            timeMs = 100L,
+            spatial = null,
+            text = "旧意见",
+            createdAtMs = 1_000L,
+            updatedAtMs = 1_000L,
+            revision = 1,
+        )
+        val request = ChangeRequest(
+            requestId = "cr-legacy",
+            workId = "work-legacy",
+            sourceVersionId = selectedVersionId,
+            roundId = "round-1",
+            idempotencyKey = "legacy-key",
+            issueIds = listOf("issue-legacy"),
+            status = ChangeRequestStatus.WAITING_FOR_NEW_VERSION,
+            createdAtMs = 2_000L,
+        )
+        val workspace = ReviewWorkspace.fromJson(
+            ReviewStateCodec.encode(
+                ReviewState(
+                    works = listOf(work),
+                    selectedWorkId = "work-legacy",
+                    selectedVersionId = selectedVersionId,
+                    viewedVersionIds = listOf(selectedVersionId),
+                    issues = listOf(issue),
+                    changeRequests = listOf(request),
+                    nextIssueSeq = 2,
+                ),
+            ),
+        )
+        assertNotNull("legacy snapshot must decode", workspace)
+        return workspace!!
+    }
+
+    @Test
+    fun legacyIllegalVersionIdsAreFilteredFromAttachCandidatesAndReportedFirst() {
+        val ui = controller(legacyWorkspace(listOf("work-legacy@v1", " v2 "), "work-legacy@v1"))
+        assertEquals(emptyList<String>(), ui.uiState.attachCandidates.map { it.versionId })
+        assertFalse(ui.attachTargetVersion(" v2 "))
+        assertTrue(ui.uiState.notice!!.message.contains(ChangeRequestError.VERSION_ID_INVALID.wireId))
+
+        // A padded selected version reports VERSION_ID_INVALID before binding or pause.
+        val paddedUi = controller(legacyWorkspace(listOf(" v ", "work-legacy@v2"), " v "))
+        paddedUi.updateDraftText("旧版本意见")
+        paddedUi.setUseRegion(true)
+        assertFalse(paddedUi.uiState.canSubmitIssue)
+        assertFalse(paddedUi.submitIssue())
+        assertTrue(
+            paddedUi.uiState.notice!!.message.contains(IssueInputError.VERSION_ID_INVALID.wireId),
+        )
+        assertEquals(1, paddedUi.uiState.issueViews.single().issue.revision)
+    }
+
+    // ---- viewport rebind: an unchanged binding keeps every draft, a real one voids stale coordinates ----
+
+    @Test
+    fun rebindVoidsNewRegionDraftsEnteredUnderThePreviousViewport() {
+        for ((viewportWidth, viewportHeight) in listOf(720 to 1280, 2560 to 720)) {
+            val ui = controller(ReviewFixtures.workspaceWithTwoVersions())
+            assertTrue(ui.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1))
+            assertTrue(ui.setContentRect(ReviewFixtures.VERSION_V1, 1280, 720) is ContentRectResult.Bound)
+            ui.setUseRegion(true)
+            ui.updateRegion(0.2f, 0.2f, 0.6f, 0.6f)
+            ui.updateDraftText("横屏区域草稿")
+            assertTrue(ui.uiState.canSubmitIssue)
+
+            assertTrue(
+                ui.setContentRect(ReviewFixtures.VERSION_V1, viewportWidth, viewportHeight) is
+                    ContentRectResult.Bound,
+            )
+            assertFalse("stale coordinates must not land under the new binding", ui.uiState.canSubmitIssue)
+            assertFalse(ui.submitIssue())
+            assertTrue(ui.uiState.notice!!.message.contains(IssueInputError.CONTENT_RECT_INVALID.wireId))
+            assertTrue(ui.uiState.issueViews.isEmpty())
+
+            // Re-entering the region under the new binding clears the void marker.
+            ui.updateRegion(0.4f, 0.48f, 0.6f, 0.52f)
+            assertTrue(ui.uiState.canSubmitIssue)
+            assertTrue(ui.submitIssue())
+            assertEquals(1, ui.uiState.issueViews.size)
+        }
+    }
+
+    @Test
+    fun rebindVoidsARegionEditEnteredOnATimeOnlyOpinion() {
+        val ui = timeOnlyController()
+        assertTrue(ui.startEditIssue("issue-1"))
+        ui.setUseRegion(true)
+        ui.updateRegion(0.2f, 0.2f, 0.6f, 0.6f)
+        ui.updateDraftText("时间意见加区域")
+        assertTrue(ui.uiState.canSubmitIssue)
+
+        assertTrue(ui.setContentRect(ReviewFixtures.VERSION_V1, 720, 1280) is ContentRectResult.Bound)
+        assertFalse(ui.uiState.canSubmitIssue)
+        assertFalse(ui.submitIssue())
+        assertTrue(ui.uiState.notice!!.message.contains(IssueInputError.CONTENT_RECT_INVALID.wireId))
+        val untouched = ui.uiState.issueViews.single().issue
+        assertNull(untouched.spatial)
+        assertEquals(777L, untouched.timeMs)
+        assertEquals(1, untouched.revision)
+    }
+
+    @Test
+    fun realRebindVoidsPendingCorrectionAndUnchangedBindingKeepsIt() {
+        val ui = controller(ReviewFixtures.workspaceWithTwoVersions())
+        assertTrue(ui.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1))
+        assertTrue(ui.setContentRect(ReviewFixtures.VERSION_V1, 1280, 720) is ContentRectResult.Bound)
+        ui.setUseRegion(true)
+        ui.updateRegion(-0.2f, 0.1f, 0.5f, 0.8f)
+        ui.updateDraftText("越界区域")
+        assertFalse(ui.submitIssue())
+        val pending = ui.uiState.pendingCorrection
+        assertNotNull(pending)
+        assertEquals(SpatialTarget.Region(0f, 0.1f, 0.5f, 0.8f), pending!!.suggestedSpatial)
+
+        // Same-size rebind: the binding is identical, so nothing may be dropped.
+        assertTrue(ui.setContentRect(ReviewFixtures.VERSION_V1, 1280, 720) is ContentRectResult.Bound)
+        assertEquals(pending, ui.uiState.pendingCorrection)
+        assertEquals("越界区域", ui.uiState.draftText)
+        assertTrue(ui.uiState.canSubmitIssue)
+
+        // A real rebind voids the suggestion: it was computed for the previous viewport.
+        assertTrue(ui.setContentRect(ReviewFixtures.VERSION_V1, 720, 1280) is ContentRectResult.Bound)
+        assertNull(ui.uiState.pendingCorrection)
+        assertFalse(ui.applyPendingCorrection())
+    }
+
+    @Test
+    fun rejectedRebindKeepsNewDraftAndPendingCorrection() {
+        val ui = controller(ReviewFixtures.workspaceWithTwoVersions())
+        assertTrue(ui.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1))
+        assertTrue(ui.setContentRect(ReviewFixtures.VERSION_V1, 1280, 720) is ContentRectResult.Bound)
+        ui.setUseRegion(true)
+        ui.updateRegion(-0.2f, 0.1f, 0.5f, 0.8f)
+        ui.updateDraftText("保留草稿")
+        assertFalse(ui.submitIssue())
+        val pending = ui.uiState.pendingCorrection
+        assertNotNull(pending)
+
+        for (other in listOf(ReviewFixtures.VERSION_V2, "missing@v9", "${ReviewFixtures.VERSION_V1}\u200B")) {
+            assertTrue(ui.setContentRect(other, 720, 1280) is ContentRectResult.Rejected)
+            assertEquals("保留草稿", ui.uiState.draftText)
+            assertEquals(SpatialTarget.Region(-0.2f, 0.1f, 0.5f, 0.8f), ui.uiState.draftRegion)
+            assertEquals(pending, ui.uiState.pendingCorrection)
+            assertTrue(ui.uiState.canSubmitIssue)
+        }
+        assertTrue(ui.applyPendingCorrection())
+        assertTrue(ui.submitIssue())
+        assertEquals(1, ui.uiState.issueViews.size)
+    }
+
+    @Test
+    fun rejectedRebindDuringEditKeepsTheEditedEdge() {
+        val ui = mixedRegionController()
+        val stored = ui.uiState.issueViews.single().issue
+        assertTrue(ui.startEditIssue(stored.issueId))
+        val baseline = ui.uiState.draftRegion
+        ui.updateRegion(baseline.left, baseline.top, 0.55f, baseline.bottom)
+        ui.updateDraftText("编辑中")
+        for (other in listOf(ReviewFixtures.VERSION_V2, "missing@v9", "${ReviewFixtures.VERSION_V1}\u200B")) {
+            assertTrue(ui.setContentRect(other, 720, 1280) is ContentRectResult.Rejected)
+            assertEquals(stored.issueId, ui.uiState.editingIssueId)
+            assertEquals(0.55f, ui.uiState.draftRegion.right, 0f)
+            assertTrue(ui.uiState.canSubmitIssue)
+        }
+        assertTrue(ui.submitIssue())
+        val edited = ui.uiState.issueViews.single().issue
+        assertEquals(2, edited.revision)
+        assertTrue((edited.spatial as SpatialTarget.Region).right != (stored.spatial as SpatialTarget.Region).right)
+    }
+
+    @Test
+    fun illegalActiveIdentifiersKeepEveryNewWriteButtonDisabled() {
+        val paddedUi = controller(legacyWorkspace(listOf(" v ", "work-legacy@v2"), " v "))
+        paddedUi.updateDecisionConfirmation(true)
+        paddedUi.toggleIssueChecked("issue-legacy")
+        paddedUi.updateRoundId("round-1")
+        assertFalse(paddedUi.uiState.activeVersionValid)
+        assertTrue(paddedUi.uiState.activeWorkValid)
+        assertFalse(paddedUi.uiState.canApprove)
+        assertFalse(paddedUi.uiState.canSubmitChangeRequest)
+        assertTrue(paddedUi.uiState.attachCandidates.isEmpty())
+
+        val workId = "w\u200B"
+        val versionId = "work-legacy@v1"
+        val work = WorkRecord(
+            workId = workId,
+            title = "旧快照作品",
+            versions = listOf(
+                ReviewFixtures.localVersion(workId = workId, versionId = versionId, versionNumber = 1),
+                ReviewFixtures.localVersion(workId = workId, versionId = "work-legacy@v2", versionNumber = 2),
+            ),
+        )
+        val issue = ReviewIssue(
+            issueId = "issue-legacy",
+            versionId = versionId,
+            timeMs = 100L,
+            spatial = null,
+            text = "旧意见",
+            createdAtMs = 1_000L,
+            updatedAtMs = 1_000L,
+            revision = 1,
+        )
+        val workspace = ReviewWorkspace.fromJson(
+            ReviewStateCodec.encode(
+                ReviewState(
+                    works = listOf(work),
+                    selectedWorkId = workId,
+                    selectedVersionId = versionId,
+                    viewedVersionIds = listOf(versionId),
+                    issues = listOf(issue),
+                    nextIssueSeq = 2,
+                ),
+            ),
+        )
+        assertNotNull("legacy workId snapshot must decode", workspace)
+        val ui = controller(workspace!!)
+        ui.updateDecisionConfirmation(true)
+        ui.toggleIssueChecked("issue-legacy")
+        ui.updateRoundId("round-1")
+        assertTrue(ui.uiState.activeVersionValid)
+        assertFalse(ui.uiState.activeWorkValid)
+        assertFalse(ui.uiState.canApprove)
+        assertFalse(ui.uiState.canSubmitChangeRequest)
+        assertTrue(ui.uiState.attachCandidates.isEmpty())
+        assertFalse(ui.submitChangeRequest())
+        assertTrue(ui.uiState.notice!!.message.contains(ChangeRequestError.VERSION_ID_INVALID.wireId))
+        assertTrue(ui.uiState.changeRequests.isEmpty())
     }
 }

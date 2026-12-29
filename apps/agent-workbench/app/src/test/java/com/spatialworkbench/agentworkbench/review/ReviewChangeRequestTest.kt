@@ -2,6 +2,8 @@ package com.spatialworkbench.agentworkbench.review
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -24,6 +26,46 @@ class ReviewChangeRequestTest {
         )
         assertTrue(second is IssueSubmitResult.Accepted)
         return workspace
+    }
+
+    @Test
+    fun legacyIllegalWorkIdCannotMintANewChangeRequest() {
+        val workId = "w\u200B"
+        val versionId = "work-legacy@v1"
+        val work = WorkRecord(
+            workId = workId,
+            title = "旧快照作品",
+            versions = listOf(ReviewFixtures.localVersion(workId = workId, versionId = versionId, versionNumber = 1)),
+        )
+        val issue = ReviewIssue(
+            issueId = "issue-legacy",
+            versionId = versionId,
+            timeMs = 100L,
+            spatial = null,
+            text = "旧意见",
+            createdAtMs = 1_000L,
+            updatedAtMs = 1_000L,
+            revision = 1,
+        )
+        val workspace = ReviewWorkspace.fromJson(
+            ReviewStateCodec.encode(
+                ReviewState(
+                    works = listOf(work),
+                    selectedWorkId = workId,
+                    selectedVersionId = versionId,
+                    viewedVersionIds = listOf(versionId),
+                    issues = listOf(issue),
+                    nextIssueSeq = 2,
+                ),
+            ),
+        )
+        assertNotNull("legacy workId snapshot must decode", workspace)
+        val before = workspace!!.exportState()
+        val rejected = workspace.submitChangeRequest("round-1", listOf("issue-legacy"))
+        assertTrue(rejected is ChangeRequestSubmitResult.Rejected)
+        assertEquals(ChangeRequestError.VERSION_ID_INVALID, (rejected as ChangeRequestSubmitResult.Rejected).error)
+        assertEquals(before, workspace.exportState())
+        assertTrue(workspace.changeRequests().isEmpty())
     }
 
     @Test
@@ -400,5 +442,321 @@ class ReviewChangeRequestTest {
             RemoteDispatchOutcome.NOT_IMPLEMENTED_UPSTREAM,
             UpstreamUnavailableReviewDispatchPort.requestRevision(request),
         )
+    }
+
+    @Test
+    fun changingTargetDurationNeverSilentlyRemapsTimePoints() {
+        val workspace = ReviewFixtures.workspaceWithTwoVersions(clock = { 55_000L })
+        assertTrue(workspace.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1) is ReviewOpenResult.Opened)
+
+        val projected = workspace.projectTimePoint(1_500L, ReviewFixtures.VERSION_V2)
+        assertTrue(projected is TimeProjectionResult.Rejected)
+        val warning = (projected as TimeProjectionResult.Rejected).detail
+        assertTrue(warning.contains("4000"))
+        assertTrue(warning.contains("5000"))
+        assertTrue(warning.contains("不能直接对齐"))
+
+        val negative = workspace.projectTimePoint(-1L, ReviewFixtures.VERSION_V2)
+        assertTrue(negative is TimeProjectionResult.Rejected)
+        val outOfSource = workspace.projectTimePoint(4_500L, ReviewFixtures.VERSION_V2)
+        assertTrue(outOfSource is TimeProjectionResult.Rejected)
+        val unknownTarget = workspace.projectTimePoint(1_000L, "missing@v1")
+        assertTrue(unknownTarget is TimeProjectionResult.Rejected)
+
+        val equalDurationWorkspace = ReviewWorkspace()
+        val v1 = ReviewFixtures.localVersion(
+            workId = "work-equal",
+            versionId = "work-equal@v1",
+            versionNumber = 1,
+            durationMs = 4_000L,
+        )
+        val v2 = ReviewFixtures.localVersion(
+            workId = "work-equal",
+            versionId = "work-equal@v2",
+            versionNumber = 2,
+            durationMs = 4_000L,
+            previousVersionId = "work-equal@v1",
+        )
+        assertTrue(
+            equalDurationWorkspace.registerWork(WorkRecord("work-equal", "等长两版", listOf(v1, v2))) is
+                WorkRegistrationResult.Accepted,
+        )
+        val noSelection = equalDurationWorkspace.projectTimePoint(1_000L, "work-equal@v2")
+        assertTrue(noSelection is TimeProjectionResult.Rejected)
+        assertTrue(equalDurationWorkspace.openVersion("work-equal", "work-equal@v1") is ReviewOpenResult.Opened)
+        val exact = equalDurationWorkspace.projectTimePoint(1_500L, "work-equal@v2")
+        assertTrue(exact is TimeProjectionResult.Projected)
+        exact as TimeProjectionResult.Projected
+        assertEquals(1_500L, exact.timeMs)
+        assertTrue(exact.exact)
+        val beyondEqual = equalDurationWorkspace.projectTimePoint(4_001L, "work-equal@v2")
+        assertTrue(beyondEqual is TimeProjectionResult.Rejected)
+
+        // Cross-work projection is rejected even when durations match.
+        val otherWork = WorkRecord(
+            workId = "work-other",
+            title = "其他作品",
+            versions = listOf(
+                ReviewFixtures.localVersion(
+                    workId = "work-other",
+                    versionId = "work-other@v1",
+                    versionNumber = 1,
+                    durationMs = 4_000L,
+                ),
+            ),
+        )
+        assertTrue(equalDurationWorkspace.registerWork(otherWork) is WorkRegistrationResult.Accepted)
+        val crossWork = equalDurationWorkspace.projectTimePoint(1_000L, "work-other@v1")
+        assertTrue(crossWork is TimeProjectionResult.Rejected)
+    }
+
+    @Test
+    fun attachingSameTargetTwiceIsIdempotentAndDoesNotRedispatch() {
+        val dispatch = CountingDispatchPort()
+        val workspace = workspaceWithIssues(dispatch) { 56_000L }
+        val submitted = workspace.submitChangeRequest("round-1", listOf("issue-1"))
+        assertTrue(submitted is ChangeRequestSubmitResult.Accepted)
+        val request = (submitted as ChangeRequestSubmitResult.Accepted).request
+
+        val first = workspace.attachTargetVersion(request.requestId, ReviewFixtures.VERSION_V2)
+        assertTrue(first is ChangeRequestAttachResult.Attached)
+        val firstRequest = (first as ChangeRequestAttachResult.Attached).request
+        val second = workspace.attachTargetVersion(request.requestId, ReviewFixtures.VERSION_V2)
+        assertTrue(second is ChangeRequestAttachResult.Attached)
+        val secondRequest = (second as ChangeRequestAttachResult.Attached).request
+        assertEquals(firstRequest.requestId, secondRequest.requestId)
+        assertEquals(firstRequest.targetVersionId, secondRequest.targetVersionId)
+        assertEquals(firstRequest.comparison?.digest, secondRequest.comparison?.digest)
+        assertEquals(1, dispatch.calls)
+        assertEquals(1, workspace.changeRequests().size)
+    }
+
+    @Test
+    fun changeRequestKeysCannotCollideAcrossSeparatorCharacters() {
+        val dispatch = CountingDispatchPort()
+        val workspace = ReviewWorkspace(clock = { 57_000L }, remoteDispatch = dispatch)
+        val v1 = ReviewFixtures.localVersion(workId = "work-pipe", versionId = "v", versionNumber = 1)
+        val v2 = ReviewFixtures.localVersion(workId = "work-pipe", versionId = "v|r", versionNumber = 2)
+        assertTrue(
+            workspace.registerWork(WorkRecord("work-pipe", "分隔符碰撞", listOf(v1, v2))) is
+                WorkRegistrationResult.Accepted,
+        )
+        val cursor = PauseCursor("v", 0L, isPaused = true)
+
+        // ("v", "r|x") and ("v|r", "x") both joined to "work-pipe|v|r|x" under the raw separator.
+        assertTrue(workspace.openVersion("work-pipe", "v") is ReviewOpenResult.Opened)
+        val firstIssue = workspace.submitIssue(IssueDraft("v", 0L, null, "一"), cursor)
+        assertTrue(firstIssue is IssueSubmitResult.Accepted)
+        val first = workspace.submitChangeRequest("r|x", listOf("issue-1"))
+        assertTrue(first is ChangeRequestSubmitResult.Accepted && !first.reused)
+        val firstRequest = (first as ChangeRequestSubmitResult.Accepted).request
+        assertEquals("9:work-pipe|1:v|3:r|x", firstRequest.idempotencyKey)
+        assertEquals(ReviewIds.changeRequestId(firstRequest.idempotencyKey), firstRequest.requestId)
+
+        // Replaying the same triple is still idempotent.
+        val replay = workspace.submitChangeRequest(" r|x ", listOf("issue-1"))
+        assertTrue(replay is ChangeRequestSubmitResult.Accepted && replay.reused)
+        assertEquals(firstRequest, (replay as ChangeRequestSubmitResult.Accepted).request)
+
+        assertTrue(workspace.openVersion("work-pipe", "v|r") is ReviewOpenResult.Opened)
+        val secondIssue = workspace.submitIssue(
+            IssueDraft("v|r", 0L, null, "二"),
+            PauseCursor("v|r", 0L, isPaused = true),
+        )
+        assertTrue(secondIssue is IssueSubmitResult.Accepted)
+        val second = workspace.submitChangeRequest("x", listOf("issue-2"))
+        assertTrue(second is ChangeRequestSubmitResult.Accepted && !second.reused)
+        val secondRequest = (second as ChangeRequestSubmitResult.Accepted).request
+        assertNotEquals(firstRequest.idempotencyKey, secondRequest.idempotencyKey)
+        assertNotEquals(firstRequest.requestId, secondRequest.requestId)
+        assertEquals(2, dispatch.calls)
+        assertEquals(2, workspace.changeRequests().size)
+
+        // The persisted pair stays valid and distinct after a cold reload.
+        val reloaded = ReviewWorkspace.fromJson(workspace.toJson(), remoteDispatch = dispatch)
+        assertNotNull(reloaded)
+        assertEquals(2, reloaded!!.changeRequests().map { it.requestId }.toSet().size)
+        assertEquals(workspace.exportState(), reloaded.exportState())
+    }
+
+    @Test
+    fun attachTargetVersionClearsViewportBindingAndRequiresRebinding() {
+        val dispatch = CountingDispatchPort()
+        val workspace = workspaceWithIssues(dispatch) { 43_000L }
+        assertTrue(workspace.setContentRect(ReviewFixtures.VERSION_V1, 1280, 720) is ContentRectResult.Bound)
+        assertNotNull(workspace.contentRectFor(ReviewFixtures.VERSION_V1))
+
+        // Pure read-only comparison never touches the viewport binding.
+        val compared = workspace.compareVersions(ReviewFixtures.VERSION_V1, ReviewFixtures.VERSION_V2)
+        assertTrue(compared is VersionComparisonResult.Compared)
+        assertNotNull(workspace.contentRectFor(ReviewFixtures.VERSION_V1))
+
+        val submitted = workspace.submitChangeRequest("round-1", listOf("issue-1"))
+        assertTrue(submitted is ChangeRequestSubmitResult.Accepted)
+        val requestId = (submitted as ChangeRequestSubmitResult.Accepted).request.requestId
+        val attached = workspace.attachTargetVersion(requestId, ReviewFixtures.VERSION_V2)
+        assertTrue(attached is ChangeRequestAttachResult.Attached)
+        assertEquals(ChangeRequestStatus.READY_FOR_COMPARISON, (attached as ChangeRequestAttachResult.Attached).request.status)
+        assertNull(
+            "entering comparison layout must drop the source viewport binding",
+            workspace.contentRectFor(ReviewFixtures.VERSION_V1),
+        )
+
+        val paused = PauseCursor(ReviewFixtures.VERSION_V1, 0L, isPaused = true)
+        val blockedSubmit = workspace.submitIssue(
+            IssueDraft(
+                ReviewFixtures.VERSION_V1,
+                spatial = SpatialTarget.Point(0.5f, 0.5f),
+                text = "对比态未重绑提交",
+            ),
+            paused,
+        )
+        assertEquals(
+            IssueInputError.CONTENT_RECT_INVALID,
+            (blockedSubmit as IssueSubmitResult.Rejected).error,
+        )
+        val blockedUpdate = workspace.updateIssue(
+            "issue-1",
+            IssueDraft(
+                ReviewFixtures.VERSION_V1,
+                timeMs = 1_000L,
+                spatial = SpatialTarget.Region(0.1f, 0.1f, 0.4f, 0.4f),
+                text = "对比态未重绑更新",
+            ),
+            paused,
+        )
+        assertEquals(
+            IssueInputError.CONTENT_RECT_INVALID,
+            (blockedUpdate as IssueSubmitResult.Rejected).error,
+        )
+
+        assertTrue(workspace.setContentRect(ReviewFixtures.VERSION_V1, 1280, 720) is ContentRectResult.Bound)
+        val accepted = workspace.submitIssue(
+            IssueDraft(
+                ReviewFixtures.VERSION_V1,
+                spatial = SpatialTarget.Point(0.5f, 0.5f),
+                text = "对比态重绑后提交",
+            ),
+            paused,
+        )
+        assertTrue(accepted is IssueSubmitResult.Accepted)
+        assertEquals(SpatialTarget.Point(0.5f, 0.5f), (accepted as IssueSubmitResult.Accepted).issue.spatial)
+    }
+
+    @Test
+    fun changeRequestKeyStaysInjectiveForEverySeparatorPlacement() {
+        val triples = buildList {
+            for (work in listOf("w", "w|", "1:w")) {
+                for (version in listOf("v", "v|r", "")) {
+                    for (round in listOf("r", "s|t", "|")) {
+                        add(Triple(work, version, round))
+                    }
+                }
+            }
+        }
+        val keys = triples.map { (work, version, round) -> ReviewIds.changeRequestKey(work, version, round) }
+        assertEquals(triples.size, keys.toSet().size)
+        // Triples free of separators keep the v1 persisted shape.
+        assertEquals("work-demo|work-demo@v1|round-1", ReviewIds.changeRequestKey("work-demo", "work-demo@v1", "round-1"))
+    }
+
+    @Test
+    fun legacyV1KeyCollisionDoesNotReuseCrossWorkRequestAndGetsVersionedKey() {
+        val legacyWorkId = "1:A"
+        val legacyVersionId = "1:B"
+        val legacyRoundId = "3:C|D"
+        val legacyKey = "1:A|1:B|3:C|D"
+        // Zero-tamper legacy v1 state as main 9b2567eb persisted it (ReviewStateCodec unchanged).
+        val legacyIssue = ReviewIssue(
+            issueId = "issue-1",
+            versionId = legacyVersionId,
+            timeMs = 100L,
+            spatial = null,
+            text = "旧作品意见",
+            createdAtMs = 1_000L,
+            updatedAtMs = 1_000L,
+            revision = 1,
+        )
+        val legacyRequest = ChangeRequest(
+            requestId = ReviewIds.changeRequestId(legacyKey),
+            workId = legacyWorkId,
+            sourceVersionId = legacyVersionId,
+            roundId = legacyRoundId,
+            idempotencyKey = legacyKey,
+            issueIds = listOf("issue-1"),
+            status = ChangeRequestStatus.WAITING_FOR_NEW_VERSION,
+            createdAtMs = 2_000L,
+        )
+        val legacyWorks = listOf(
+            WorkRecord(
+                workId = legacyWorkId,
+                title = "旧作品",
+                versions = listOf(
+                    ReviewFixtures.localVersion(
+                        workId = legacyWorkId,
+                        versionId = legacyVersionId,
+                        versionNumber = 1,
+                    ),
+                ),
+            ),
+            WorkRecord(
+                workId = "A",
+                title = "无关新作品",
+                versions = listOf(
+                    ReviewFixtures.localVersion(workId = "A", versionId = "B", versionNumber = 1),
+                ),
+            ),
+        )
+        val legacyJson = ReviewStateCodec.encode(
+            ReviewState(
+                works = legacyWorks,
+                selectedWorkId = legacyWorkId,
+                selectedVersionId = legacyVersionId,
+                viewedVersionIds = listOf(legacyVersionId),
+                issues = listOf(legacyIssue),
+                changeRequests = listOf(legacyRequest),
+                nextIssueSeq = 2,
+            ),
+        )
+        assertTrue(legacyJson.contains("\"idempotencyKey\":\"$legacyKey\""))
+        val reloaded = ReviewWorkspace.fromJson(legacyJson, clock = { 60_000L })
+        assertNotNull(reloaded)
+        reloaded!!
+        assertEquals(1, reloaded.changeRequests().size)
+
+        // Unrelated work "A" / version "B" / round "C|D" computes the same base key as the legacy
+        // request's triple ("1:A", "1:B", "3:C|D") and must never be treated as a replay.
+        assertTrue(reloaded.openVersion("A", "B") is ReviewOpenResult.Opened)
+        val submittedIssue = reloaded.submitIssue(
+            IssueDraft("B", 200L, null, "新作品意见"),
+            PauseCursor("B", 200L, isPaused = true),
+        )
+        assertTrue(submittedIssue is IssueSubmitResult.Accepted)
+        val newIssueId = (submittedIssue as IssueSubmitResult.Accepted).issue.issueId
+        // The new work's length-prefixed key "1:A|1:B|3:C|D" equals the legacy raw separator key.
+        assertEquals(legacyKey, ReviewIds.changeRequestKey("A", "B", "C|D"))
+
+        val fresh = reloaded.submitChangeRequest("C|D", listOf(newIssueId))
+        assertTrue(fresh is ChangeRequestSubmitResult.Accepted)
+        fresh as ChangeRequestSubmitResult.Accepted
+        assertFalse(fresh.reused)
+        assertEquals("A", fresh.request.workId)
+        assertEquals("B", fresh.request.sourceVersionId)
+        assertEquals("C|D", fresh.request.roundId)
+        assertNotEquals(legacyKey, fresh.request.idempotencyKey)
+        assertTrue(fresh.request.idempotencyKey.startsWith("v2:"))
+        assertNotEquals(legacyRequest.requestId, fresh.request.requestId)
+        assertEquals(2, reloaded.changeRequests().size)
+
+        val replay = reloaded.submitChangeRequest(" C|D ", listOf(newIssueId))
+        assertTrue(replay is ChangeRequestSubmitResult.Accepted && replay.reused)
+        assertEquals(fresh.request, (replay as ChangeRequestSubmitResult.Accepted).request)
+        assertEquals(2, reloaded.changeRequests().size)
+
+        // The legacy request stays intact and the collision-free pair survives a cold reload.
+        assertEquals(legacyRequest, reloaded.changeRequest(legacyRequest.requestId))
+        val roundTrip = ReviewWorkspace.fromJson(reloaded.toJson())
+        assertEquals(reloaded.exportState(), roundTrip?.exportState())
+        assertEquals(2, roundTrip?.changeRequests()?.size)
     }
 }

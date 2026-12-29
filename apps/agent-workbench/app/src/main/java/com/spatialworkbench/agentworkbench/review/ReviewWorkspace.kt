@@ -18,6 +18,16 @@ class ReviewWorkspace(
     var state: ReviewState = initialState
         private set
 
+    // Ephemeral per-version playhead. Never serialized; keeps each version's cursor isolated so
+    // switching or reopening a version restores only that version's position.
+    private val playbackByVersion = LinkedHashMap<String, PlaybackState>()
+
+    // Ephemeral active picture rectangle of the selected version. Cleared whenever the selection
+    // moves to another version, when a rebind is attempted for the selected version, or when a
+    // change request transitions to comparison layout. Never serialized: a freshly constructed or
+    // decoded workspace starts unbound and must rebind before accepting spatial annotations.
+    private var boundContentRect: VersionContentRect? = null
+
     // ---- REVIEW-01: works, versions, origins and task -> work mapping ----
 
     fun registerWork(work: WorkRecord): WorkRegistrationResult {
@@ -47,8 +57,19 @@ class ReviewWorkspace(
         if (normalizedTaskId.isEmpty()) {
             return TaskLinkResult.Rejected(CatalogError.TASK_ID_REQUIRED, "taskId 不能为空")
         }
+        ReviewValidator.identifierError(normalizedTaskId, "taskId")?.let { detail ->
+            return TaskLinkResult.Rejected(CatalogError.TASK_ID_INVALID, detail)
+        }
         if (state.taskLinks.any { it.taskId == normalizedTaskId }) {
             return TaskLinkResult.Rejected(CatalogError.TASK_DUPLICATE, "任务 $normalizedTaskId 已映射")
+        }
+        // New link bindings must never accept padded, control or invisible identifiers, even when a
+        // legacy snapshot happens to carry one.
+        ReviewValidator.identifierError(workId, "workId")?.let { detail ->
+            return TaskLinkResult.Rejected(CatalogError.INVALID_WORK, detail)
+        }
+        ReviewValidator.identifierError(versionId, "versionId")?.let { detail ->
+            return TaskLinkResult.Rejected(CatalogError.INVALID_WORK, detail)
         }
         val work = state.works.firstOrNull { it.workId == workId }
             ?: return TaskLinkResult.Rejected(CatalogError.WORK_NOT_FOUND, "未知作品 $workId")
@@ -70,12 +91,23 @@ class ReviewWorkspace(
         if (normalizedTaskId.isEmpty()) {
             return TaskLinkResult.Rejected(CatalogError.TASK_ID_REQUIRED, "taskId 不能为空")
         }
+        ReviewValidator.identifierError(normalizedTaskId, "taskId")?.let { detail ->
+            return TaskLinkResult.Rejected(CatalogError.TASK_ID_INVALID, detail)
+        }
         if (state.taskLinks.any { it.taskId == normalizedTaskId }) {
             return TaskLinkResult.Rejected(CatalogError.TASK_DUPLICATE, "任务 $normalizedTaskId 已映射")
         }
+        if (agentId != null && agentId.isNotEmpty()) {
+            // The optional agent id is a new write as well: no surrogate, control, invisible filler
+            // or padding survives into a freshly minted link.
+            ReviewValidator.identifierError(agentId, "agentId")?.let { detail ->
+                return TaskLinkResult.Rejected(CatalogError.TASK_ID_INVALID, detail)
+            }
+        }
+        val normalizedAgentId = agentId?.trim()?.takeIf { it.isNotEmpty() }
         val link = TaskWorkLink.RemoteTaskLink(
             taskId = normalizedTaskId,
-            agentId = agentId?.trim()?.takeIf { it.isNotEmpty() },
+            agentId = normalizedAgentId,
         )
         state = state.copy(taskLinks = state.taskLinks + link)
         return TaskLinkResult.Linked(link)
@@ -132,6 +164,9 @@ class ReviewWorkspace(
         }
         val alreadyViewed = versionId in state.viewedVersionIds
         val viewed = if (alreadyViewed) state.viewedVersionIds else state.viewedVersionIds + versionId
+        val previousVersionId = state.selectedVersionId
+        val notice = switchNoticeFor(previousVersionId, version)
+        clearContentRectIfLeaving(version.versionId)
         state = state.copy(
             selectedWorkId = work.workId,
             selectedVersionId = version.versionId,
@@ -142,6 +177,7 @@ class ReviewWorkspace(
             version = version,
             viaTaskId = viaTaskId,
             wasAlreadyViewed = alreadyViewed,
+            switchNotice = notice,
         )
     }
 
@@ -168,8 +204,161 @@ class ReviewWorkspace(
                 "版本 $versionId 不可访问（${version.availability.wireId}），不能选中",
             )
         }
+        val notice = switchNoticeFor(state.selectedVersionId, version)
+        clearContentRectIfLeaving(version.versionId)
         state = state.copy(selectedWorkId = work.workId, selectedVersionId = version.versionId)
-        return ReviewSelectionResult.Selected(versionEntry(version))
+        return ReviewSelectionResult.Selected(versionEntry(version), switchNotice = notice)
+    }
+
+    /**
+     * Binds the active picture rectangle of the selected [versionId] for a viewport of
+     * [viewportWidth] x [viewportHeight]. The binding drives every later issue draft for that
+     * version until the selection moves on. Malformed viewports (zero or negative extent), unknown
+     * versions and versions other than the selected one are rejected explicitly; they never
+     * degrade into an unbounded full-frame assumption.
+     */
+    fun setContentRect(versionId: String, viewportWidth: Int, viewportHeight: Int): ContentRectResult {
+        // A new viewport binding is a new binding entry: legacy padded or control-carrying ids are
+        // rejected here so `Bound` and `canSubmitIssue` can never disagree with `submitIssue`.
+        ReviewValidator.identifierError(versionId, "versionId")?.let { detail ->
+            return ContentRectResult.Rejected(IssueInputError.VERSION_ID_INVALID, detail)
+        }
+        val version = findVersion(versionId)
+            ?: return ContentRectResult.Rejected(IssueInputError.UNKNOWN_VERSION, "未知版本 $versionId")
+        if (version.versionId != state.selectedVersionId) {
+            return ContentRectResult.Rejected(
+                IssueInputError.VERSION_NOT_SELECTED,
+                "当前所选版本为 ${state.selectedVersionId}，不能绑定 ${version.versionId} 的有效画面矩形",
+            )
+        }
+        // Fail closed: any rebind attempt for the selected version invalidates the previous
+        // binding first. A rejected geometry never leaves the old rectangle active.
+        boundContentRect = null
+        if (viewportWidth <= 0 || viewportHeight <= 0) {
+            return ContentRectResult.Rejected(
+                IssueInputError.CONTENT_RECT_INVALID,
+                "视口尺寸 ${viewportWidth}x${viewportHeight} 无效，宽高必须大于 0",
+            )
+        }
+        val rect = ReviewViewportGeometry.contentRect(version.media, viewportWidth, viewportHeight)
+            ?: return ContentRectResult.Rejected(
+                IssueInputError.CONTENT_RECT_INVALID,
+                "版本 $versionId 在视口 ${viewportWidth}x${viewportHeight} 下没有有效画面矩形",
+            )
+        ReviewValidator.contentRectError(rect)?.let { detail ->
+            return ContentRectResult.Rejected(
+                IssueInputError.CONTENT_RECT_INVALID,
+                "版本 $versionId 在视口 ${viewportWidth}x${viewportHeight} 下的画面矩形无效: $detail",
+            )
+        }
+        val binding = VersionContentRect(version.versionId, rect)
+        boundContentRect = binding
+        return ContentRectResult.Bound(binding)
+    }
+
+    /** The rectangle bound to [versionId] by [setContentRect], or null when nothing is bound. */
+    fun contentRectFor(versionId: String): ContentRect? =
+        boundContentRect?.takeIf { it.versionId == versionId }?.contentRect
+
+    private fun clearContentRectIfLeaving(nextVersionId: String) {
+        if (boundContentRect?.versionId != nextVersionId) boundContentRect = null
+    }
+
+    /**
+     * Explicitly maps a time point from the selected source version onto [targetVersionId].
+     * Different durations never silently remap: they reject with a warning instead.
+     */
+    fun projectTimePoint(timeMs: Long, targetVersionId: String): TimeProjectionResult {
+        val sourceId = state.selectedVersionId
+            ?: return TimeProjectionResult.Rejected("未选择源版本，无法映射时间点")
+        val source = findVersion(sourceId)
+            ?: return TimeProjectionResult.Rejected("未知源版本 $sourceId")
+        val target = findVersion(targetVersionId)
+            ?: return TimeProjectionResult.Rejected("未知目标版本 $targetVersionId")
+        if (source.workId != target.workId) {
+            return TimeProjectionResult.Rejected("源版本与目标版本不属于同一作品，不能映射时间点")
+        }
+        if (timeMs < 0L) return TimeProjectionResult.Rejected("时间点不能为负值: ${timeMs}ms")
+        if (timeMs > source.durationMs) {
+            return TimeProjectionResult.Rejected("时间点 ${timeMs}ms 超出源版本时长 ${source.durationMs}ms")
+        }
+        if (source.durationMs != target.durationMs) {
+            return TimeProjectionResult.Rejected(
+                "时长由 ${source.durationMs}ms 变为 ${target.durationMs}ms，时间点不能直接对齐",
+            )
+        }
+        if (timeMs > target.durationMs) {
+            return TimeProjectionResult.Rejected("时间点 ${timeMs}ms 超出目标版本时长 ${target.durationMs}ms")
+        }
+        return TimeProjectionResult.Projected(timeMs, exact = true)
+    }
+
+    private fun switchNoticeFor(previousVersionId: String?, next: WorkVersion): VersionSwitchNotice? {
+        if (previousVersionId == null || previousVersionId == next.versionId) return null
+        val previous = findVersion(previousVersionId) ?: return null
+        val delta = next.durationMs - previous.durationMs
+        val changed = delta != 0L
+        val alignment = if (changed) {
+            TimeAlignment.UNAVAILABLE_DURATION_CHANGED
+        } else {
+            TimeAlignment.EXACT
+        }
+        val message = if (changed) {
+            "切换版本 ${previous.versionId} → ${next.versionId}：时长由 ${previous.durationMs}ms 变为 " +
+                "${next.durationMs}ms，旧版时间点不能直接映射到新版"
+        } else {
+            "切换版本 ${previous.versionId} → ${next.versionId}：时长一致（${next.durationMs}ms）"
+        }
+        return VersionSwitchNotice(
+            fromVersionId = previous.versionId,
+            toVersionId = next.versionId,
+            durationBeforeMs = previous.durationMs,
+            durationAfterMs = next.durationMs,
+            durationDeltaMs = delta,
+            timeAlignment = alignment,
+            requiresAttention = changed,
+            message = message,
+        )
+    }
+
+    /**
+     * Records the paused/playing position for the currently selected version. Rejects negative or
+     * out-of-range positions with a suggested clamp instead of silently wrapping across versions.
+     */
+    fun updatePlayback(positionMs: Long, isPaused: Boolean): PlaybackSeekResult {
+        val selectedId = state.selectedVersionId
+            ?: return PlaybackSeekResult.Rejected(PlaybackError.NO_SELECTED_VERSION, "未选择版本，无法定位播放位置")
+        val version = findVersion(selectedId)
+            ?: return PlaybackSeekResult.Rejected(PlaybackError.NO_SELECTED_VERSION, "未知版本 $selectedId")
+        if (positionMs < 0L) {
+            return PlaybackSeekResult.Rejected(
+                PlaybackError.NEGATIVE_POSITION,
+                "播放位置不能为负值: ${positionMs}ms",
+                suggestedPositionMs = 0L,
+            )
+        }
+        if (positionMs > version.durationMs) {
+            return PlaybackSeekResult.Rejected(
+                PlaybackError.POSITION_OUT_OF_RANGE,
+                "播放位置 ${positionMs}ms 超出时长 ${version.durationMs}ms",
+                suggestedPositionMs = version.durationMs,
+            )
+        }
+        val playback = PlaybackState(
+            versionId = version.versionId,
+            positionMs = positionMs,
+            isPaused = isPaused,
+            durationMs = version.durationMs,
+        )
+        playbackByVersion[version.versionId] = playback
+        return PlaybackSeekResult.Positioned(playback)
+    }
+
+    /** Returns the last recorded playhead for [versionId] clamped to that version's duration. */
+    fun playbackStateFor(versionId: String): PlaybackState? {
+        val version = findVersion(versionId) ?: return null
+        val stored = playbackByVersion[versionId] ?: return null
+        return stored.copy(positionMs = stored.positionMs.coerceIn(0L, version.durationMs))
     }
 
     fun isViewed(versionId: String): Boolean = versionId in state.viewedVersionIds
@@ -191,6 +380,7 @@ class ReviewWorkspace(
         )
         val now = clock()
         var nextSeq = state.nextIssueSeq
+        val spatial = outcome.persistedSpatial
         val resolvedId: String
         if (issueId == null) {
             while (state.issues.any { it.issueId == "issue-$nextSeq" }) nextSeq++
@@ -200,6 +390,11 @@ class ReviewWorkspace(
             val trimmed = issueId.trim()
             if (trimmed.isEmpty()) {
                 return IssueSubmitResult.Rejected(IssueInputError.ISSUE_ID_INVALID, "issueId 不能为空")
+            }
+            // A new issue id is a new write: isolated surrogates or invisible fillers would collide
+            // with other ids once persisted as UTF-8, so they never enter the state.
+            ReviewValidator.identifierError(trimmed, "issueId")?.let { detail ->
+                return IssueSubmitResult.Rejected(IssueInputError.ISSUE_ID_INVALID, detail)
             }
             if (state.issues.any { it.issueId == trimmed }) {
                 return IssueSubmitResult.Rejected(
@@ -213,7 +408,7 @@ class ReviewWorkspace(
             issueId = resolvedId,
             versionId = version.versionId,
             timeMs = draft.timeMs,
-            spatial = draft.spatial,
+            spatial = spatial,
             text = outcome.text,
             createdAtMs = now,
             updatedAtMs = now,
@@ -228,17 +423,23 @@ class ReviewWorkspace(
         draft: IssueDraft,
         cursor: PauseCursor,
     ): IssueSubmitResult {
+        ReviewValidator.identifierError(issueId, "issueId")?.let { detail ->
+            return IssueSubmitResult.Rejected(IssueInputError.ISSUE_ID_INVALID, detail)
+        }
         val index = state.issues.indexOfFirst { it.issueId == issueId }
         if (index < 0) {
             return IssueSubmitResult.Rejected(IssueInputError.ISSUE_NOT_FOUND, "未找到意见 $issueId")
         }
-        val outcome = validateDraft(draft, cursor)
+        val existing = state.issues[index]
+        // Keeping the stored moment is not a new capture: only a timeMs that differs from the
+        // stored one must come from a verified paused cursor, exactly like `updateIssueEdges`.
+        val keepsStoredTime = draft.timeMs != null && draft.timeMs == existing.timeMs
+        val outcome = validateDraft(draft, cursor, requirePausedForTime = !keepsStoredTime)
         outcome.rejection?.let { return it }
         val version = outcome.version ?: return IssueSubmitResult.Rejected(
             IssueInputError.UNKNOWN_VERSION,
             "未知版本",
         )
-        val existing = state.issues[index]
         if (existing.versionId != version.versionId) {
             return IssueSubmitResult.Rejected(
                 IssueInputError.ISSUE_VERSION_MISMATCH,
@@ -248,8 +449,194 @@ class ReviewWorkspace(
         val updated = existing.copy(
             versionId = existing.versionId,
             timeMs = draft.timeMs,
-            spatial = draft.spatial,
+            spatial = outcome.persistedSpatial,
             text = outcome.text,
+            updatedAtMs = clock(),
+            revision = existing.revision + 1,
+        )
+        val issues = state.issues.toMutableList()
+        issues[index] = updated
+        state = state.copy(issues = issues)
+        return IssueSubmitResult.Accepted(updated)
+    }
+
+    /**
+     * Text-only update of an existing issue. The stored content-relative [ReviewIssue.spatial] and
+     * [ReviewIssue.timeMs] stay bit-identical: nothing is re-projected through the viewport
+     * transform. A spatial issue still requires a live viewport binding, so an unbound workspace can
+     * never mutate it.
+     */
+    fun updateIssueNote(issueId: String, text: String): IssueSubmitResult {
+        val existing = state.issues.firstOrNull { it.issueId == issueId }
+            ?: return IssueSubmitResult.Rejected(IssueInputError.ISSUE_NOT_FOUND, "未找到意见 $issueId")
+        return updateStoredIssue(issueId, existing, text, existing.timeMs, emptyMap(), null)
+    }
+
+    /**
+     * Partial spatial edit: only the edges present in [edges] carry viewport coordinates and are
+     * converted to content-relative; every untouched edge keeps its stored Float bit pattern, so a
+     * single-edge edit can never drift the other edges.
+     *
+     * [cursor] is the caller's current playhead. It is only required when the call writes a time
+     * anchor that differs from [ReviewIssue.timeMs]: a new moment must be captured while paused.
+     */
+    fun updateIssueEdges(
+        issueId: String,
+        text: String,
+        timeMs: Long?,
+        edges: Map<SpatialEdge, Float>,
+        cursor: PauseCursor? = null,
+    ): IssueSubmitResult {
+        val existing = state.issues.firstOrNull { it.issueId == issueId }
+            ?: return IssueSubmitResult.Rejected(IssueInputError.ISSUE_NOT_FOUND, "未找到意见 $issueId")
+        return updateStoredIssue(issueId, existing, text, timeMs, edges, cursor)
+    }
+
+    private fun updateStoredIssue(
+        issueId: String,
+        existing: ReviewIssue,
+        text: String,
+        timeMs: Long?,
+        edges: Map<SpatialEdge, Float>,
+        cursor: PauseCursor?,
+    ): IssueSubmitResult {
+        val selected = state.selectedVersionId
+        if (selected.isNullOrBlank()) {
+            return IssueSubmitResult.Rejected(IssueInputError.VERSION_REQUIRED, "未选择版本，无法更新意见")
+        }
+        // Every mutation is a new write: legacy padded / control-carrying identifiers are refused
+        // here instead of being silently propagated into a state that can no longer round-trip.
+        ReviewValidator.identifierError(issueId, "issueId")?.let { detail ->
+            return IssueSubmitResult.Rejected(IssueInputError.ISSUE_ID_INVALID, detail)
+        }
+        ReviewValidator.identifierError(existing.versionId, "versionId")?.let { detail ->
+            return IssueSubmitResult.Rejected(IssueInputError.VERSION_ID_INVALID, detail)
+        }
+        if (existing.versionId != selected) {
+            return IssueSubmitResult.Rejected(
+                IssueInputError.VERSION_NOT_SELECTED,
+                "当前所选版本为 $selected，不能编辑 ${existing.versionId} 的意见",
+            )
+        }
+        val version = findVersion(existing.versionId)
+            ?: return IssueSubmitResult.Rejected(
+                IssueInputError.UNKNOWN_VERSION,
+                "未知版本 ${existing.versionId}",
+            )
+        if (version.origin is ReviewOrigin.RemoteTask) {
+            return IssueSubmitResult.Rejected(
+                IssueInputError.REMOTE_VERSION_NOT_CONNECTED,
+                "版本 ${existing.versionId} 来自远端任务，尚未接入（待上游）",
+            )
+        }
+        if (version.availability != VersionAvailability.AVAILABLE) {
+            return IssueSubmitResult.Rejected(
+                IssueInputError.SOURCE_UNAVAILABLE,
+                "版本 ${existing.versionId} 不可访问，不能更新意见",
+            )
+        }
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) {
+            return IssueSubmitResult.Rejected(IssueInputError.EMPTY_TEXT, "意见内容不能为空")
+        }
+        if (timeMs != null) {
+            if (timeMs < 0L) {
+                return IssueSubmitResult.Rejected(IssueInputError.NEGATIVE_TIME, "时间点不能为负值: ${timeMs}ms")
+            }
+            if (timeMs > version.durationMs) {
+                return IssueSubmitResult.Rejected(
+                    IssueInputError.TIME_OUT_OF_RANGE,
+                    "时间点 ${timeMs}ms 超出时长 ${version.durationMs}ms",
+                    suggestedTimeMs = version.durationMs,
+                )
+            }
+        }
+        // A NEW time anchor is a capture: it must come from a verified paused cursor of this
+        // version, exactly like `updateIssue`. Keeping the stored timeMs needs no cursor.
+        if (timeMs != null && timeMs != existing.timeMs) {
+            if (cursor == null) {
+                return IssueSubmitResult.Rejected(
+                    IssueInputError.NOT_PAUSED,
+                    "写入新的时间点前必须先暂停播放",
+                )
+            }
+            if (cursor.versionId != version.versionId) {
+                return IssueSubmitResult.Rejected(
+                    IssueInputError.CURSOR_VERSION_MISMATCH,
+                    "暂停游标属于 ${cursor.versionId}，与意见版本 ${version.versionId} 不一致",
+                )
+            }
+            if (!cursor.isPaused) {
+                return IssueSubmitResult.Rejected(
+                    IssueInputError.NOT_PAUSED,
+                    "绑定时间点前必须先暂停播放",
+                )
+            }
+        }
+        val stored = existing.spatial
+        if (stored == null && edges.isNotEmpty()) {
+            return IssueSubmitResult.Rejected(
+                IssueInputError.LOCATION_REQUIRED,
+                "意见没有已存空间目标，不能做局部改边",
+            )
+        }
+        val bound = if (stored == null) null else contentRectFor(version.versionId)
+        if (stored != null && bound == null) {
+            return IssueSubmitResult.Rejected(
+                IssueInputError.CONTENT_RECT_INVALID,
+                "版本 ${version.versionId} 尚未绑定有效画面矩形，必须先调用 setContentRect 绑定当前版本视口",
+            )
+        }
+        var merged = stored
+        if (stored != null && bound != null) {
+            val region = stored as? SpatialTarget.Region
+            if (region == null && edges.isNotEmpty()) {
+                return IssueSubmitResult.Rejected(
+                    IssueInputError.REGION_INVALID,
+                    "点目标不支持局部改边，请整体重设坐标",
+                )
+            }
+            if (region != null && edges.isNotEmpty()) {
+                val rejection = partialEdgeRejection(region, edges, bound)
+                if (rejection != null) return rejection
+            }
+            if (region != null) {
+                var left = region.left
+                var top = region.top
+                var right = region.right
+                var bottom = region.bottom
+                for ((edge, value) in edges) {
+                    when (edge) {
+                        SpatialEdge.LEFT -> left = bound.toRelativeX(value)
+                        SpatialEdge.TOP -> top = bound.toRelativeY(value)
+                        SpatialEdge.RIGHT -> right = bound.toRelativeX(value)
+                        SpatialEdge.BOTTOM -> bottom = bound.toRelativeY(value)
+                    }
+                }
+                merged = SpatialTarget.Region(left, top, right, bottom)
+                transformedSpatialRejection(merged)?.rejection?.let { return it }
+                val projected = bound.fromContentRelative(merged) as SpatialTarget.Region
+                if (!(projected.left < projected.right && projected.top < projected.bottom)) {
+                    return IssueSubmitResult.Rejected(
+                        IssueInputError.REGION_INVALID,
+                        "归一化后的区域回映到当前视口后不再满足 left < right 且 top < bottom",
+                    )
+                }
+            }
+        }
+        // The persisted issue must never lose both anchors: an empty location would make the whole
+        // snapshot fail `validateState` and turn `fromJson(toJson())` into null.
+        if (timeMs == null && merged == null) {
+            return IssueSubmitResult.Rejected(
+                IssueInputError.LOCATION_REQUIRED,
+                "意见必须包含时间点或空间区域",
+            )
+        }
+        val index = state.issues.indexOfFirst { it.issueId == issueId }
+        val updated = existing.copy(
+            timeMs = timeMs,
+            spatial = merged,
+            text = trimmed,
             updatedAtMs = clock(),
             revision = existing.revision + 1,
         )
@@ -291,12 +678,25 @@ class ReviewWorkspace(
                 "未选择版本，无法提交修改请求",
             )
         }
+        // A change request is a new write: the source version must be a legal new-write identifier
+        // before any geometry, pause or membership rule is evaluated.
+        ReviewValidator.identifierError(sourceVersionId, "versionId")?.let { detail ->
+            return ChangeRequestSubmitResult.Rejected(ChangeRequestError.VERSION_ID_INVALID, detail)
+        }
+        // A legacy snapshot may carry a padded / control-carrying workId; a new request never
+        // propagates it into a freshly minted change request.
+        ReviewValidator.identifierError(workId, "workId")?.let { detail ->
+            return ChangeRequestSubmitResult.Rejected(ChangeRequestError.VERSION_ID_INVALID, detail)
+        }
         val normalizedRound = roundId.trim()
         if (normalizedRound.isEmpty()) {
             return ChangeRequestSubmitResult.Rejected(
                 ChangeRequestError.ROUND_ID_REQUIRED,
                 "roundId 不能为空",
             )
+        }
+        ReviewValidator.identifierError(normalizedRound, "roundId")?.let { detail ->
+            return ChangeRequestSubmitResult.Rejected(ChangeRequestError.ROUND_ID_INVALID, detail)
         }
         if (issueIds.isEmpty()) {
             return ChangeRequestSubmitResult.Rejected(
@@ -311,6 +711,9 @@ class ReviewWorkspace(
             )
         }
         for (issueId in issueIds) {
+            ReviewValidator.identifierError(issueId, "issueId")?.let { detail ->
+                return ChangeRequestSubmitResult.Rejected(ChangeRequestError.ISSUE_ID_INVALID, detail)
+            }
             val issue = state.issues.firstOrNull { it.issueId == issueId }
                 ?: return ChangeRequestSubmitResult.Rejected(
                     ChangeRequestError.UNKNOWN_ISSUE,
@@ -323,10 +726,22 @@ class ReviewWorkspace(
                 )
             }
         }
-        val idempotencyKey = "$workId|$sourceVersionId|$normalizedRound"
-        val existing = state.changeRequests.firstOrNull { it.idempotencyKey == idempotencyKey }
+        val existing = state.changeRequests.firstOrNull {
+            it.workId == workId &&
+                it.sourceVersionId == sourceVersionId &&
+                it.roundId == normalizedRound
+        }
         if (existing != null) {
             return ChangeRequestSubmitResult.Accepted(existing, reused = true)
+        }
+        val baseKey = ReviewIds.changeRequestKey(workId, sourceVersionId, normalizedRound)
+        var idempotencyKey = baseKey
+        if (state.changeRequests.any { it.idempotencyKey == idempotencyKey }) {
+            var attempt = 0
+            while (state.changeRequests.any { it.idempotencyKey == idempotencyKey }) {
+                idempotencyKey = ReviewIds.changeRequestKeyV2(baseKey, attempt)
+                attempt++
+            }
         }
         val base = ChangeRequest(
             requestId = ReviewIds.changeRequestId(idempotencyKey),
@@ -358,6 +773,13 @@ class ReviewWorkspace(
             )
         }
         val request = state.changeRequests[index]
+        // Advancing a request into comparison is a new write on both version ids.
+        ReviewValidator.identifierError(request.sourceVersionId, "versionId")?.let { detail ->
+            return ChangeRequestAttachResult.Rejected(ChangeRequestError.VERSION_ID_INVALID, detail)
+        }
+        ReviewValidator.identifierError(targetVersionId, "versionId")?.let { detail ->
+            return ChangeRequestAttachResult.Rejected(ChangeRequestError.VERSION_ID_INVALID, detail)
+        }
         val sourceVersion = findVersion(request.sourceVersionId)
             ?: return ChangeRequestAttachResult.Rejected(
                 ChangeRequestError.SOURCE_VERSION_NOT_FOUND,
@@ -397,6 +819,9 @@ class ReviewWorkspace(
         val requests = state.changeRequests.toMutableList()
         requests[index] = updated
         state = state.copy(changeRequests = requests)
+        // Entering the comparison layout invalidates the source viewport binding; the comparison
+        // surface must bind its own viewport before accepting spatial annotations.
+        boundContentRect = null
         return ChangeRequestAttachResult.Attached(updated)
     }
 
@@ -432,6 +857,9 @@ class ReviewWorkspace(
         trigger: HumanDecisionTrigger,
         note: String? = null,
     ): ReviewDecisionResult {
+        ReviewValidator.identifierError(versionId, "versionId")?.let { detail ->
+            return ReviewDecisionResult.Rejected(ReviewDecisionError.VERSION_ID_INVALID, detail)
+        }
         val version = findVersion(versionId)
             ?: return ReviewDecisionResult.Rejected(
                 ReviewDecisionError.UNKNOWN_VERSION,
@@ -457,13 +885,19 @@ class ReviewWorkspace(
                 "人工决策需要明确确认，不能由自动流程或重入触发",
             )
         }
+        val normalizedNote = note?.trim()?.takeIf { it.isNotEmpty() }
         val existing = decisionFor(versionId)
+        // Only an exact replay (same status, same normalized note) is idempotent. A changed note is
+        // a new human revision and must be persisted, never dropped in favour of the earlier one.
+        if (existing.revision > 0 && existing.status == status && existing.note == normalizedNote) {
+            return ReviewDecisionResult.Accepted(existing, reused = true)
+        }
         val decision = ReviewDecision(
             versionId = versionId,
             status = status,
             actor = ReviewDecisionActor.HUMAN_OPERATOR,
             decidedAtMs = clock(),
-            note = note?.trim()?.takeIf { it.isNotEmpty() },
+            note = normalizedNote,
             revision = existing.revision + 1,
         )
         val index = state.decisions.indexOfFirst { it.versionId == versionId }
@@ -482,6 +916,9 @@ class ReviewWorkspace(
         reportId: String,
         summary: String,
     ): AutomatedReportResult {
+        ReviewValidator.identifierError(versionId, "versionId")?.let { detail ->
+            return AutomatedReportResult.Rejected(ReviewDecisionError.VERSION_ID_INVALID, detail)
+        }
         val version = findVersion(versionId)
             ?: return AutomatedReportResult.Rejected(
                 ReviewDecisionError.UNKNOWN_VERSION,
@@ -501,6 +938,9 @@ class ReviewWorkspace(
                 ReviewDecisionError.EMPTY_REPORT_ID,
                 "reportId 不能为空",
             )
+        }
+        ReviewValidator.identifierError(normalizedReportId, "reportId")?.let { detail ->
+            return AutomatedReportResult.Rejected(ReviewDecisionError.REPORT_ID_INVALID, detail)
         }
         val normalizedSummary = summary.trim()
         if (normalizedSummary.isEmpty()) {
@@ -558,17 +998,28 @@ class ReviewWorkspace(
         val version: WorkVersion? = null,
         val text: String = "",
         val rejection: IssueSubmitResult.Rejected? = null,
+        /** Rect the viewport coordinates were checked against; null means full-frame viewport. */
+        val contentRect: ContentRect? = null,
+        /** Spatial target already normalized to content-relative coordinates and re-validated. */
+        val persistedSpatial: SpatialTarget? = null,
     )
 
-    private fun validateDraft(draft: IssueDraft, cursor: PauseCursor): DraftOutcome {
+    private fun validateDraft(
+        draft: IssueDraft,
+        cursor: PauseCursor,
+        requirePausedForTime: Boolean = true,
+    ): DraftOutcome {
         val selected = state.selectedVersionId
         if (selected.isNullOrBlank()) {
             return draftRejected(IssueInputError.VERSION_REQUIRED, "未选择版本，无法绑定意见")
         }
-        val versionId = draft.versionId.trim()
-        if (versionId.isEmpty()) {
+        if (draft.versionId.isBlank()) {
             return draftRejected(IssueInputError.VERSION_REQUIRED, "未指定意见所属版本")
         }
+        ReviewValidator.identifierError(draft.versionId, "versionId")?.let { detail ->
+            return draftRejected(IssueInputError.VERSION_ID_INVALID, detail)
+        }
+        val versionId = draft.versionId
         val version = findVersion(versionId)
             ?: return draftRejected(IssueInputError.UNKNOWN_VERSION, "未知版本 $versionId")
         if (version.origin is ReviewOrigin.RemoteTask) {
@@ -603,7 +1054,7 @@ class ReviewWorkspace(
             return draftRejected(IssueInputError.LOCATION_REQUIRED, "意见必须包含时间点或空间区域")
         }
         if (draft.timeMs != null) {
-            if (!cursor.isPaused) {
+            if (requirePausedForTime && !cursor.isPaused) {
                 return draftRejected(IssueInputError.NOT_PAUSED, "绑定时间点前必须先暂停播放")
             }
             if (draft.timeMs < 0L) {
@@ -620,7 +1071,32 @@ class ReviewWorkspace(
                 )
             }
         }
+        val declaredRect = draft.contentRect
+        if (declaredRect != null) {
+            ReviewValidator.contentRectError(declaredRect)?.let { detail ->
+                return draftRejected(IssueInputError.CONTENT_RECT_INVALID, detail)
+            }
+        }
+        // The viewport binding is the only authoritative rect. A draft rect may repeat it but can
+        // never substitute for a missing binding, nor swap in a rectangle for another viewport.
+        val boundRect = contentRectFor(version.versionId)
+        if (boundRect != null && declaredRect != null && declaredRect != boundRect) {
+            return draftRejected(
+                IssueInputError.CONTENT_RECT_INVALID,
+                "传入的有效画面矩形与版本 ${version.versionId} 绑定的矩形不一致，拒绝跨版矩形",
+            )
+        }
         val spatial = draft.spatial
+        // Every spatial write is a viewport-coordinate write: no binding, no write. Equality with
+        // the stored (content-relative) target is never a reason to skip the guard, the black-bar
+        // check or the transform.
+        if (spatial != null && boundRect == null) {
+            return draftRejected(
+                IssueInputError.CONTENT_RECT_INVALID,
+                "版本 ${version.versionId} 尚未绑定有效画面矩形，必须先调用 setContentRect 绑定当前版本视口",
+            )
+        }
+        val contentRect = boundRect
         if (spatial != null) {
             when (spatial) {
                 is SpatialTarget.Point -> {
@@ -675,8 +1151,106 @@ class ReviewWorkspace(
                     }
                 }
             }
+            if (contentRect != null && !ReviewValidator.insideContentRect(contentRect, spatial)) {
+                return draftRejected(
+                    IssueInputError.SPATIAL_OUTSIDE_CONTENT_RECT,
+                    "空间坐标落在有效画面矩形外（黑边/信箱区），拒绝标注",
+                )
+            }
         }
-        return DraftOutcome(version = version, text = text)
+        val persisted = when {
+            spatial == null -> null
+            contentRect != null -> contentRect.toContentRelative(spatial)
+            else -> spatial
+        }
+        if (persisted != null) {
+            transformedSpatialRejection(persisted)?.let { return it }
+        }
+        return DraftOutcome(version = version, text = text, contentRect = contentRect, persistedSpatial = persisted)
+    }
+
+    /**
+     * Validates a partial edge edit in the CURRENT viewport before any conversion happens: the
+     * untouched edges are projected back from the stored content-relative target, the edited edges
+     * come from the caller, and the composed four-tuple must stay finite, inside the bound
+     * rectangle and strictly ordered. A per-edge check alone cannot see a single edited edge that
+     * equals its opposite edge, which would degrade the region to zero area.
+     */
+    private fun partialEdgeRejection(
+        region: SpatialTarget.Region,
+        edges: Map<SpatialEdge, Float>,
+        bound: ContentRect,
+    ): IssueSubmitResult.Rejected? {
+        val current = bound.fromContentRelative(region) as SpatialTarget.Region
+        var left = current.left
+        var top = current.top
+        var right = current.right
+        var bottom = current.bottom
+        for ((edge, value) in edges) {
+            when (edge) {
+                SpatialEdge.LEFT -> left = value
+                SpatialEdge.TOP -> top = value
+                SpatialEdge.RIGHT -> right = value
+                SpatialEdge.BOTTOM -> bottom = value
+            }
+        }
+        if (listOf(left, top, right, bottom).any { !it.isFinite() }) {
+            return IssueSubmitResult.Rejected(
+                IssueInputError.NON_FINITE_COORDINATE,
+                "区域坐标必须是有限数值",
+            )
+        }
+        if (!bound.containsViewportX(left) ||
+            !bound.containsViewportX(right) ||
+            !bound.containsViewportY(top) ||
+            !bound.containsViewportY(bottom)
+        ) {
+            return IssueSubmitResult.Rejected(
+                IssueInputError.SPATIAL_OUTSIDE_CONTENT_RECT,
+                "空间坐标落在有效画面矩形外（黑边/信箱区），拒绝标注",
+            )
+        }
+        if (!(left < right && top < bottom)) {
+            return IssueSubmitResult.Rejected(
+                IssueInputError.REGION_INVALID,
+                "当前视口下的区域必须满足 left < right 且 top < bottom",
+            )
+        }
+        return null
+    }
+
+    /**
+     * Float rounding after content-rect normalization can collapse a valid region to zero extent
+     * (`left == right`). Such a value would poison persistence, so it is rejected before state
+     * mutation instead of being stored.
+     */
+    private fun transformedSpatialRejection(persisted: SpatialTarget): DraftOutcome? = when (persisted) {
+        is SpatialTarget.Point -> when {
+            !persisted.x.isFinite() || !persisted.y.isFinite() -> draftRejected(
+                IssueInputError.NON_FINITE_COORDINATE,
+                "归一化后的点坐标必须是有限数值",
+            )
+            persisted.x < 0f || persisted.x > 1f || persisted.y < 0f || persisted.y > 1f -> draftRejected(
+                IssueInputError.POINT_OUT_OF_BOUNDS,
+                "归一化后的点坐标必须在 [0,1] 内",
+            )
+            else -> null
+        }
+        is SpatialTarget.Region -> {
+            val coords = listOf(persisted.left, persisted.top, persisted.right, persisted.bottom)
+            if (coords.any { !it.isFinite() } ||
+                coords.any { it < 0f || it > 1f } ||
+                persisted.left >= persisted.right ||
+                persisted.top >= persisted.bottom
+            ) {
+                draftRejected(
+                    IssueInputError.REGION_INVALID,
+                    "归一化后的区域发生坍缩或越界，必须保持 left < right 且 top < bottom",
+                )
+            } else {
+                null
+            }
+        }
     }
 
     private fun draftRejected(

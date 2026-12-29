@@ -25,8 +25,83 @@ internal object ReviewValidator {
         }
     }
 
-    fun validateWork(work: WorkRecord): String? {
+    fun contentRectError(rect: ContentRect): String? {
+        val coords = listOf(rect.left, rect.top, rect.right, rect.bottom)
+        if (coords.any { !it.isFinite() }) return "有效画面矩形坐标必须是有限数值"
+        if (coords.any { it < 0f || it > 1f }) return "有效画面矩形必须在归一化区间 [0,1] 内"
+        if (rect.left >= rect.right || rect.top >= rect.bottom) {
+            return "有效画面矩形必须满足 left < right 且 top < bottom"
+        }
+        return null
+    }
+
+    fun insideContentRect(rect: ContentRect, spatial: SpatialTarget): Boolean = when (spatial) {
+        is SpatialTarget.Point -> rect.containsPoint(spatial.x, spatial.y)
+        is SpatialTarget.Region ->
+            spatial.left >= rect.left &&
+                spatial.right <= rect.right &&
+                spatial.top >= rect.top &&
+                spatial.bottom <= rect.bottom
+    }
+
+    /**
+     * Code points that render as blank space without being whitespace: Hangul/Braille fillers.
+     *
+     * U+115F / U+1160 / U+FFA0 are letters (`Lo`) and therefore escape every Unicode category
+     * check, yet they are invisible fillers that collapse distinct ids into visually identical
+     * ones, so they are rejected explicitly.
+     */
+    private val INVISIBLE_FILLERS = setOf(0x3164, 0x2800, 0x115F, 0x1160, 0xFFA0)
+
+    /**
+     * Code-point validation for newly registered / newly bound identifiers. Rejects leading or
+     * trailing whitespace, every control (`Cc`, including embedded TAB/LF/CR), format (`Cf`, e.g.
+     * U+00AD, U+200B..U+200F, U+202E, U+2060, U+2066, U+2069, U+FEFF), unassigned (`Cn`), private
+     * use (`Co`), isolated surrogate (`Cs`, which UTF-8 persistence would collapse into `?`) and
+     * invisible filler code points. Decoded legacy snapshots never pass through this check so
+     * padded ids stay readable.
+     */
+    fun identifierError(value: String, field: String): String? {
+        if (value.isEmpty()) return "$field must not be empty"
+        if (value != value.trim()) return "$field must not carry leading or trailing whitespace"
+        var index = 0
+        while (index < value.length) {
+            val codePoint = value.codePointAt(index)
+            val type = Character.getType(codePoint).toInt()
+            if (type == Character.CONTROL.toInt() ||
+                type == Character.FORMAT.toInt() ||
+                type == Character.UNASSIGNED.toInt() ||
+                type == Character.PRIVATE_USE.toInt() ||
+                type == Character.SURROGATE.toInt() ||
+                codePoint in INVISIBLE_FILLERS
+            ) {
+                return "$field must not contain control, format or invisible code point " +
+                    "U+%04X".format(codePoint)
+            }
+            index += Character.charCount(codePoint)
+        }
+        return null
+    }
+
+    /**
+     * Validates a work entering the catalog. New registrations must not carry leading or trailing
+     * whitespace in `versionId`.
+     */
+    fun validateWork(work: WorkRecord): String? = validateWorkInternal(work, allowVersionIdWhitespace = false)
+
+    /**
+     * Legacy-compatible validation used when decoding already persisted v1 snapshots. Baseline
+     * snapshots may contain a whitespace-padded `versionId` (for example `" v1 "`); legacy ids are
+     * preserved verbatim (never trimmed, never merged with an unpadded id) and still validated for
+     * blankness and uniqueness.
+     */
+    fun validateDecodedWork(work: WorkRecord): String? = validateWorkInternal(work, allowVersionIdWhitespace = true)
+
+    private fun validateWorkInternal(work: WorkRecord, allowVersionIdWhitespace: Boolean): String? {
         if (work.workId.isBlank()) return "workId must not be blank"
+        if (!allowVersionIdWhitespace) {
+            identifierError(work.workId, "workId")?.let { return it }
+        }
         if (work.title.isBlank()) return "title must not be blank"
         if (work.versions.isEmpty()) return "work ${work.workId} must contain at least one version"
         val versionIds = work.versions.map { it.versionId }.toSet()
@@ -36,6 +111,9 @@ internal object ReviewValidator {
                 return "version ${version.versionId} belongs to ${version.workId}, not ${work.workId}"
             }
             if (version.versionId.isBlank()) return "versionId must not be blank"
+            if (!allowVersionIdWhitespace) {
+                identifierError(version.versionId, "versionId")?.let { return it }
+            }
             if (version.versionNumber < 1) return "version ${version.versionId} versionNumber must be >= 1"
             if (version.displayName.isBlank()) return "version ${version.versionId} displayName must not be blank"
             if (version.sourceRef.isBlank()) return "version ${version.versionId} sourceRef must not be blank"
@@ -50,8 +128,20 @@ internal object ReviewValidator {
                 is ReviewOrigin.LocalSynthetic -> if (origin.assetLabel.isBlank()) {
                     return "version ${version.versionId} local synthetic assetLabel must not be blank"
                 }
-                is ReviewOrigin.RemoteTask -> if (origin.taskId.isBlank()) {
-                    return "version ${version.versionId} remote taskId must not be blank"
+                is ReviewOrigin.RemoteTask -> {
+                    if (origin.taskId.isBlank()) {
+                        return "version ${version.versionId} remote taskId must not be blank"
+                    }
+                    // An embedded remote id is a new write too: an isolated surrogate or an invisible
+                    // filler would collapse into a visually identical id once persisted as UTF-8.
+                    // Decoded legacy snapshots keep passing (see validateDecodedWork).
+                    if (!allowVersionIdWhitespace) {
+                        identifierError(origin.taskId, "taskId")?.let { return it }
+                        val agentId = origin.agentId
+                        if (agentId != null && agentId.isNotEmpty()) {
+                            identifierError(agentId, "agentId")?.let { return it }
+                        }
+                    }
                 }
             }
             if (version.previousVersionId != null) {
@@ -67,6 +157,12 @@ internal object ReviewValidator {
         return null
     }
 
+    /**
+     * State validation used by the v1 snapshot decode path ([ReviewStateCodec.decode]). Baseline
+     * snapshots may contain whitespace-padded `versionId` values; those decode verbatim (never
+     * trimmed) so older state files stay loadable, while [validateWork] keeps new registrations
+     * strict.
+     */
     fun validateState(state: ReviewState): String? {
         if (state.nextIssueSeq < 1) return "nextIssueSeq must be >= 1"
 
@@ -74,7 +170,7 @@ internal object ReviewValidator {
         val versionById = LinkedHashMap<String, WorkVersion>()
         for (work in state.works) {
             if (workById.containsKey(work.workId)) return "duplicate workId ${work.workId}"
-            validateWork(work)?.let { return it }
+            validateDecodedWork(work)?.let { return it }
             workById[work.workId] = work
             for (version in work.versions) {
                 if (versionById.containsKey(version.versionId)) {

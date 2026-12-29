@@ -141,6 +141,7 @@ sealed interface ReviewOpenResult {
         val version: WorkVersion,
         val viaTaskId: String?,
         val wasAlreadyViewed: Boolean,
+        val switchNotice: VersionSwitchNotice? = null,
     ) : ReviewOpenResult
 
     data class Rejected(
@@ -150,7 +151,10 @@ sealed interface ReviewOpenResult {
 }
 
 sealed interface ReviewSelectionResult {
-    data class Selected(val entry: VersionListEntry) : ReviewSelectionResult
+    data class Selected(
+        val entry: VersionListEntry,
+        val switchNotice: VersionSwitchNotice? = null,
+    ) : ReviewSelectionResult
     data class Rejected(val error: ReviewOpenError, val detail: String) : ReviewSelectionResult
 }
 
@@ -159,6 +163,7 @@ enum class CatalogError(val wireId: String) {
     DUPLICATE_WORK_ID("duplicate_work_id"),
     DUPLICATE_VERSION_ID("duplicate_version_id"),
     TASK_ID_REQUIRED("task_id_required"),
+    TASK_ID_INVALID("task_id_invalid"),
     TASK_DUPLICATE("task_duplicate"),
     WORK_NOT_FOUND("work_not_found"),
     VERSION_NOT_FOUND("version_not_found"),
@@ -189,6 +194,14 @@ enum class SpatialTargetKind(val wireId: String) {
     }
 }
 
+/**
+ * Spatial localization of an issue.
+ *
+ * Drafts handed to [ReviewWorkspace.submitIssue] / [ReviewWorkspace.updateIssue] carry viewport-normalized
+ * coordinates. Once persisted, [ReviewIssue.spatial] is normalized against the active picture: the
+ * coordinate space is the content rect itself, so the same picture pixel stores the same value
+ * under a full-frame landscape viewport and a letterboxed portrait viewport.
+ */
 sealed interface SpatialTarget {
     val kind: SpatialTargetKind
 
@@ -202,10 +215,188 @@ sealed interface SpatialTarget {
         val right: Float,
         val bottom: Float,
     ) : SpatialTarget {
+        fun edgeValue(edge: SpatialEdge): Float = when (edge) {
+            SpatialEdge.LEFT -> left
+            SpatialEdge.TOP -> top
+            SpatialEdge.RIGHT -> right
+            SpatialEdge.BOTTOM -> bottom
+        }
+
         override val kind: SpatialTargetKind get() = SpatialTargetKind.REGION
         val width: Float get() = right - left
         val height: Float get() = bottom - top
     }
+}
+
+/** One edge of a region target, used to express partial (single-edge) viewport edits. */
+enum class SpatialEdge { LEFT, TOP, RIGHT, BOTTOM }
+
+/**
+ * Normalized active picture rectangle (contentRect) inside the playback viewport.
+ *
+ * Coordinates share the same [0,1] viewport-normalized space as [SpatialTarget]. Letterbox or
+ * pillarbox bars live outside this rectangle and must never receive issue annotations.
+ */
+data class ContentRect(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+) {
+    val width: Float get() = right - left
+    val height: Float get() = bottom - top
+
+    fun containsPoint(x: Float, y: Float): Boolean =
+        x >= left && x <= right && y >= top && y <= bottom
+
+    fun contains(spatial: SpatialTarget): Boolean = when (spatial) {
+        is SpatialTarget.Point -> containsPoint(spatial.x, spatial.y)
+        is SpatialTarget.Region ->
+            spatial.left >= left &&
+                spatial.right <= right &&
+                spatial.top >= top &&
+                spatial.bottom <= bottom
+    }
+
+    /**
+     * Maps a viewport-normalized [spatial] target that lies inside this rectangle to content-relative
+     * coordinates: `relX = (x - left) / width`, `relY = (y - top) / height`. Arithmetic runs in
+     * Double so results do not depend on float rounding of the bar widths.
+     */
+    fun toContentRelative(spatial: SpatialTarget): SpatialTarget = when (spatial) {
+        is SpatialTarget.Point -> SpatialTarget.Point(relativeX(spatial.x), relativeY(spatial.y))
+        is SpatialTarget.Region -> SpatialTarget.Region(
+            left = relativeX(spatial.left),
+            top = relativeY(spatial.top),
+            right = relativeX(spatial.right),
+            bottom = relativeY(spatial.bottom),
+        )
+    }
+
+    private fun relativeX(x: Float): Float =
+        ((x.toDouble() - left.toDouble()) / (right.toDouble() - left.toDouble())).toFloat()
+    /**
+     * Inverse of [toContentRelative]: maps a persisted content-relative target back to viewport
+     * coordinates of this rectangle. Only used to pre-fill edit boxes; never persisted.
+     */
+    fun fromContentRelative(spatial: SpatialTarget): SpatialTarget = when (spatial) {
+        is SpatialTarget.Point -> SpatialTarget.Point(absoluteX(spatial.x), absoluteY(spatial.y))
+        is SpatialTarget.Region -> SpatialTarget.Region(
+            left = absoluteX(spatial.left),
+            top = absoluteY(spatial.top),
+            right = absoluteX(spatial.right),
+            bottom = absoluteY(spatial.bottom),
+        )
+    }
+
+    /** Single-axis viewport -> content-relative conversion for partial edits. */
+    fun toRelativeX(value: Float): Float = relativeX(value)
+
+    fun toRelativeY(value: Float): Float = relativeY(value)
+
+    /** True when a viewport x/y component lies inside this rectangle (never in a bar). */
+    fun containsViewportX(value: Float): Boolean = value >= left && value <= right
+
+    fun containsViewportY(value: Float): Boolean = value >= top && value <= bottom
+
+    private fun absoluteX(value: Float): Float =
+        (left.toDouble() + value.toDouble() * (right.toDouble() - left.toDouble())).toFloat()
+
+    private fun absoluteY(value: Float): Float =
+        (top.toDouble() + value.toDouble() * (bottom.toDouble() - top.toDouble())).toFloat()
+
+
+    private fun relativeY(y: Float): Float =
+        ((y.toDouble() - top.toDouble()) / (bottom.toDouble() - top.toDouble())).toFloat()
+}
+
+/** Active picture rectangle bound to the version it was computed for. Never serialized. */
+data class VersionContentRect(
+    val versionId: String,
+    val contentRect: ContentRect,
+)
+
+sealed interface ContentRectResult {
+    data class Bound(val binding: VersionContentRect) : ContentRectResult
+    data class Rejected(val error: IssueInputError, val detail: String) : ContentRectResult
+}
+
+object ReviewViewportGeometry {
+    /**
+     * Computes the centered content rectangle for [media] fitted inside a viewport of
+     * [viewportWidth] x [viewportHeight]. Returns null for zero/invalid dimensions or when the
+     * active area rounds to zero extent.
+     */
+    fun contentRect(media: MediaProfile, viewportWidth: Int, viewportHeight: Int): ContentRect? =
+        fitRect(media.width, media.height, viewportWidth, viewportHeight)
+
+    fun fitRect(mediaWidth: Int, mediaHeight: Int, viewportWidth: Int, viewportHeight: Int): ContentRect? {
+        if (mediaWidth <= 0 || mediaHeight <= 0 || viewportWidth <= 0 || viewportHeight <= 0) return null
+        val mediaAspect = mediaWidth.toDouble() / mediaHeight.toDouble()
+        val viewportAspect = viewportWidth.toDouble() / viewportHeight.toDouble()
+        val rect = if (mediaAspect > viewportAspect) {
+            // Letterbox: full width, bars top/bottom.
+            val activeHeight = (viewportWidth.toDouble() / mediaAspect) / viewportHeight.toDouble()
+            val top = ((1.0 - activeHeight) / 2.0).toFloat()
+            ContentRect(0f, top, 1f, 1f - top)
+        } else if (mediaAspect < viewportAspect) {
+            // Pillarbox: full height, bars left/right.
+            val activeWidth = (viewportHeight.toDouble() * mediaAspect) / viewportWidth.toDouble()
+            val left = ((1.0 - activeWidth) / 2.0).toFloat()
+            ContentRect(left, 0f, 1f - left, 1f)
+        } else {
+            ContentRect(0f, 0f, 1f, 1f)
+        }
+        // An extreme aspect ratio can round the active area to zero extent; that is not a rectangle.
+        return rect.takeUnless { it.width <= 0f || it.height <= 0f }
+    }
+}
+
+data class VersionSwitchNotice(
+    val fromVersionId: String,
+    val toVersionId: String,
+    val durationBeforeMs: Long,
+    val durationAfterMs: Long,
+    val durationDeltaMs: Long,
+    val timeAlignment: TimeAlignment,
+    val requiresAttention: Boolean,
+    val message: String,
+)
+
+data class PlaybackState(
+    val versionId: String,
+    val positionMs: Long,
+    val isPaused: Boolean,
+    val durationMs: Long,
+) {
+    /** Absolute distance to [timeMs]; saturates at [Long.MAX_VALUE] instead of overflowing. */
+    fun errorAgainstMs(timeMs: Long): Long {
+        val distance = if (positionMs >= timeMs) positionMs - timeMs else timeMs - positionMs
+        return if (distance < 0L) Long.MAX_VALUE else distance
+    }
+}
+
+enum class PlaybackError(val wireId: String) {
+    NO_SELECTED_VERSION("no_selected_version"),
+    NEGATIVE_POSITION("negative_position"),
+    POSITION_OUT_OF_RANGE("position_out_of_range"),
+    ;
+
+    companion object {
+        fun fromWireId(value: String?): PlaybackError? {
+            val normalized = value?.trim() ?: return null
+            return entries.firstOrNull { it.wireId == normalized }
+        }
+    }
+}
+
+sealed interface PlaybackSeekResult {
+    data class Positioned(val state: PlaybackState, val suggestedPositionMs: Long? = null) : PlaybackSeekResult
+    data class Rejected(
+        val error: PlaybackError,
+        val detail: String,
+        val suggestedPositionMs: Long? = null,
+    ) : PlaybackSeekResult
 }
 
 data class IssueDraft(
@@ -213,6 +404,7 @@ data class IssueDraft(
     val timeMs: Long? = null,
     val spatial: SpatialTarget? = null,
     val text: String,
+    val contentRect: ContentRect? = null,
 )
 
 data class PauseCursor(
@@ -223,6 +415,7 @@ data class PauseCursor(
 
 enum class IssueInputError(val wireId: String) {
     VERSION_REQUIRED("version_required"),
+    VERSION_ID_INVALID("version_id_invalid"),
     VERSION_NOT_SELECTED("version_not_selected"),
     ISSUE_VERSION_MISMATCH("issue_version_mismatch"),
     UNKNOWN_VERSION("unknown_version"),
@@ -232,6 +425,8 @@ enum class IssueInputError(val wireId: String) {
     NOT_PAUSED("not_paused"),
     NEGATIVE_TIME("negative_time"),
     TIME_OUT_OF_RANGE("time_out_of_range"),
+    SPATIAL_OUTSIDE_CONTENT_RECT("spatial_outside_content_rect"),
+    CONTENT_RECT_INVALID("content_rect_invalid"),
     LOCATION_REQUIRED("location_required"),
     EMPTY_TEXT("empty_text"),
     NON_FINITE_COORDINATE("non_finite_coordinate"),
@@ -378,8 +573,11 @@ object UpstreamUnavailableReviewDispatchPort : ReviewRemoteDispatchPort {
 
 enum class ChangeRequestError(val wireId: String) {
     NO_SELECTED_VERSION("no_selected_version"),
+    VERSION_ID_INVALID("version_id_invalid"),
     ROUND_ID_REQUIRED("round_id_required"),
+    ROUND_ID_INVALID("round_id_invalid"),
     ISSUES_REQUIRED("issues_required"),
+    ISSUE_ID_INVALID("issue_id_invalid"),
     UNKNOWN_ISSUE("unknown_issue"),
     ISSUE_VERSION_MISMATCH("issue_version_mismatch"),
     DUPLICATE_ISSUE_IDS("duplicate_issue_ids"),
@@ -404,6 +602,17 @@ sealed interface ChangeRequestAttachResult {
 sealed interface VersionComparisonResult {
     data class Compared(val comparison: VersionComparison) : VersionComparisonResult
     data class Rejected(val detail: String) : VersionComparisonResult
+}
+
+/**
+ * Result of projecting a time point from [sourceVersionId] onto [targetVersionId].
+ *
+ * When durations differ, time points are never silently remapped: [Rejected] carries an explicit
+ * warning instead of a guessed offset.
+ */
+sealed interface TimeProjectionResult {
+    data class Projected(val timeMs: Long, val exact: Boolean = true) : TimeProjectionResult
+    data class Rejected(val detail: String) : TimeProjectionResult
 }
 
 enum class ReviewDecisionStatus(val wireId: String) {
@@ -457,16 +666,21 @@ data class AutomatedQualityReport(
 
 enum class ReviewDecisionError(val wireId: String) {
     UNKNOWN_VERSION("unknown_version"),
+    VERSION_ID_INVALID("version_id_invalid"),
     VERSION_UNAVAILABLE("version_unavailable"),
     HUMAN_TRIGGER_REQUIRED("human_trigger_required"),
     EXPLICIT_CONFIRMATION_REQUIRED("explicit_confirmation_required"),
     EMPTY_REPORT_ID("empty_report_id"),
+    REPORT_ID_INVALID("report_id_invalid"),
     EMPTY_REPORT_SUMMARY("empty_report_summary"),
     DUPLICATE_REPORT_ID("duplicate_report_id"),
 }
 
 sealed interface ReviewDecisionResult {
-    data class Accepted(val decision: ReviewDecision) : ReviewDecisionResult
+    data class Accepted(
+        val decision: ReviewDecision,
+        val reused: Boolean = false,
+    ) : ReviewDecisionResult
     data class Rejected(val error: ReviewDecisionError, val detail: String) : ReviewDecisionResult
 }
 
@@ -533,6 +747,24 @@ object ReviewDigest {
 object ReviewIds {
     fun changeRequestId(idempotencyKey: String): String =
         "cr-" + ReviewDigest.sha256Hex(idempotencyKey).take(24)
+
+    /**
+     * Injective idempotency key for one (workId, sourceVersionId, roundId) triple.
+     *
+     * Triples whose parts contain no `|` keep the v1 persisted shape `work|version|round`. Any part
+     * containing `|` switches to length prefixes (`3:a|b|1:c`), so `A` + `B|R` and `A|B` + `R` can
+     * never produce the same key: a plain key has exactly two separators, a prefixed one at least
+     * three, and the prefixes make the prefixed form unambiguous.
+     */
+    fun changeRequestKey(workId: String, sourceVersionId: String, roundId: String): String {
+        val parts = listOf(workId, sourceVersionId, roundId)
+        if (parts.none { it.contains('|') }) return parts.joinToString("|")
+        return parts.joinToString("|") { "${it.length}:$it" }
+    }
+
+    /** Explicit versioned key used when a legacy v1 key already occupies [baseKey]. */
+    fun changeRequestKeyV2(baseKey: String, attempt: Int): String =
+        if (attempt <= 0) "v2:$baseKey" else "v2:$baseKey#$attempt"
 }
 
 object ReviewComparisonEngine {

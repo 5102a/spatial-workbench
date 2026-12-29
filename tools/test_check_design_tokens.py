@@ -121,11 +121,18 @@ class RepositoryPassTests(CheckerTestCase):
         colors = payload["hardcodedColors"]
         self.assertTrue(colors["ok"])
         self.assertEqual(colors["mode"], "whitelist")
-        self.assertGreater(colors["baselineCount"], 0)
+        # The repository baseline may reach zero once the whitelist is emptied;
+        # non-zero waiver semantics are pinned by the isolated fixtures in
+        # ColorGateTests instead of by the live repository state.
+        self.assertGreaterEqual(colors["baselineCount"], 0)
+        self.assertGreater(colors["scannedFiles"], 0)
         self.assertEqual(colors["baselineCount"], len(colors["occurrences"]))
         self.assertEqual(colors["baselineCount"], sum(colors["byPattern"].values()))
         self.assertEqual(colors["waivedCount"], colors["baselineCount"])
         self.assertEqual(colors["violations"], [])
+        self.assertEqual(colors["configIssues"], [])
+        self.assertEqual(colors["staleWhitelistEntries"], [])
+        self.assertEqual(colors["expiredWhitelistEntries"], [])
         self.assertIn("named_color", colors["byPattern"])
 
     def test_scanner_detects_literals_and_ignores_comments_tests_build_and_packages(self):
@@ -465,6 +472,104 @@ class ColorGateTests(CheckerTestCase):
         self.assertEqual(code, 1)
         self.assert_has_failure(payload, "whitelist_expired")
         self.assertEqual(len(payload["hardcodedColors"]["expiredWhitelistEntries"]), 1)
+
+    def test_nonzero_whitelist_fixture_waives_every_baseline_color(self):
+        root = self.make_temp_root(copy_default_whitelist=False)
+        self.write_text(
+            root / FIXTURE_FILE,
+            'val a = Color(0xFF112233)\n'
+            'val b = "#AABBCC"\n'
+            'val c = "rgba(10, 14, 22, 0.64)"\n'
+            'val d = Color.White\n',
+        )
+        self.write_json(
+            root / WHITELIST_RELATIVE,
+            self.single_whitelist_entry({
+                "Color(0xFF112233)": 1,
+                "#AABBCC": 1,
+                "rgba(10, 14, 22, 0.64)": 1,
+                "Color.White": 1,
+            }),
+        )
+        for today in ("2027-03-30", "2027-03-31"):
+            with self.subTest(today=today):
+                code, payload = self.invoke("--root", root, "--today", today, "--json")
+                self.assertEqual(code, 0, payload["failures"])
+                colors = payload["hardcodedColors"]
+                self.assertEqual(colors["mode"], "whitelist")
+                self.assertGreater(colors["baselineCount"], 0)
+                self.assertEqual(colors["baselineCount"], 4)
+                self.assertGreater(colors["waivedCount"], 0)
+                self.assertEqual(colors["waivedCount"], colors["baselineCount"])
+                self.assertEqual(
+                    colors["byPattern"],
+                    {"color_int": 1, "rgba_literal": 1, "hex_literal": 1, "named_color": 1},
+                )
+                self.assertEqual(colors["violations"], [])
+                self.assertEqual(colors["staleWhitelistEntries"], [])
+                self.assertEqual(colors["expiredWhitelistEntries"], [])
+                self.assertEqual(colors["configIssues"], [])
+
+    def test_empty_whitelist_zero_baseline_passes_before_and_after_expiry(self):
+        root = self.make_temp_root(copy_default_whitelist=False)
+        self.write_text(root / FIXTURE_FILE, "val safe = 1\n")
+        self.write_json(root / WHITELIST_RELATIVE, {"schemaVersion": 1, "entries": []})
+        for today in (None, "2027-04-01"):
+            with self.subTest(today=today):
+                args = ["--root", root, "--json"] if today is None else [
+                    "--root", root, "--today", today, "--json",
+                ]
+                code, payload = self.invoke(*args)
+                self.assertEqual(code, 0, payload["failures"])
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["verdict"], "PASSED")
+                self.assertEqual(payload["exitCode"], 0)
+                colors = payload["hardcodedColors"]
+                self.assertEqual(colors["mode"], "whitelist")
+                self.assertEqual(colors["baselineCount"], 0)
+                self.assertEqual(colors["waivedCount"], 0)
+                self.assertEqual(colors["occurrences"], [])
+                self.assertEqual(colors["violations"], [])
+                self.assertEqual(colors["staleWhitelistEntries"], [])
+                self.assertEqual(colors["expiredWhitelistEntries"], [])
+                self.assertEqual(colors["configIssues"], [])
+                self.assertGreater(colors["scannedFiles"], 0)
+
+    def test_empty_whitelist_fails_on_any_new_hardcoded_color(self):
+        root = self.make_temp_root(copy_default_whitelist=False)
+        fixture = root / FIXTURE_FILE
+        self.write_json(root / WHITELIST_RELATIVE, {"schemaVersion": 1, "entries": []})
+        cases = (
+            ("val c = Color(0xFF112233)\n", "Color(0xFF112233)", "color_int"),
+            ('val c = "#AABBCC"\n', "#AABBCC", "hex_literal"),
+            ('val c = "rgba(10, 14, 22, 0.64)"\n', "rgba(10, 14, 22, 0.64)", "rgba_literal"),
+            ("val c = Color.White\n", "Color.White", "named_color"),
+        )
+        for source, literal, pattern in cases:
+            with self.subTest(pattern=pattern):
+                self.write_text(fixture, "val safe = 1\n")
+                code, payload = self.invoke("--root", root, "--json")
+                self.assertEqual(code, 0, payload["failures"])
+                self.assertEqual(payload["hardcodedColors"]["baselineCount"], 0)
+                self.write_text(fixture, source)
+                code, payload = self.invoke("--root", root, "--json")
+                self.assertEqual(code, 1)
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["verdict"], "FAILED")
+                self.assertEqual(payload["exitCode"], 1)
+                self.assert_has_failure(payload, "hardcoded_color_unwaived", category="hardcoded_color")
+                colors = payload["hardcodedColors"]
+                self.assertEqual(colors["baselineCount"], 1)
+                self.assertEqual(colors["waivedCount"], 0)
+                self.assertEqual(len(colors["violations"]), 1)
+                violation = colors["violations"][0]
+                self.assertEqual(violation["code"], "hardcoded_color_unwaived")
+                self.assertEqual(violation["file"], FIXTURE_FILE)
+                self.assertEqual(violation["literal"], literal)
+                self.assertEqual(violation["pattern"], pattern)
+                self.assertEqual(violation["waiver"], "none")
+                self.assertEqual(colors["staleWhitelistEntries"], [])
+                self.assertEqual(colors["expiredWhitelistEntries"], [])
 
     def test_expired_whitelist_entry_fails_even_without_occurrences(self):
         root = self.make_temp_root(copy_default_whitelist=False)

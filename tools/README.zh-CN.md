@@ -63,6 +63,10 @@ python -B tools/test_check_design_tokens.py
 
 请使用单行行内链接或单行引用定义。空格可写成 `%20`，也可用尖括号包住路径。检查器跳过围栏代码块和简单的行内代码，忽略外部网址、查询参数和页内锚点。它不验证完整 Markdown 语法、HTML、引用标签配对或带嵌套括号的链接。扫描跳过符号链接、目录联接和 node_modules。隐藏目录中仅检查 `.github` 目录及根目录下的 `.harness/skills.json`。
 
+## AgentOS 契约消费方
+
+运行 `python3 -I -B tools/agentos_contract_consumer/verify.py`，按已内置并经 SHA-256 锚定的 Schema 核对 `decision-receipt/v1`、`resource-lease/v1`、`action-receipt/v1` 的合成空间工作台样例，详见[目录说明](agentos_contract_consumer/README.zh-CN.md)。加 `--upstream <AgentOS 检出目录>` 可只读复核冻结的上游检出并回放其样例。它不写入任何文件。
+
 ## 排查问题
 
 成功时检查器输出 `OK: layout and local Markdown paths`，退出码为 0。失败时退出码为 1。看到 `Missing file` 时检查目录和文件名。看到 `invalid local path` 时按文件名和行号核对目标、大小写和相对层级，修正后重跑。

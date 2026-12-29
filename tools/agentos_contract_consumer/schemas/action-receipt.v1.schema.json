@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentos.invalid/contracts/action-receipt/v1/action-receipt.v1.schema.json",
+  "title": "action-receipt/v1 - AgentOS action result receipt over correlation E",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "contract",
+    "receipt_id",
+    "correlation",
+    "issued_at",
+    "expires_at",
+    "status",
+    "revoked_at",
+    "provenance",
+    "digest",
+    "action"
+  ],
+  "properties": {
+    "schema_version": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/schema_version"},
+    "contract": {"const": "action-receipt/v1"},
+    "receipt_id": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/identifier"},
+    "correlation": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/correlation"},
+    "issued_at": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/rfc3339"},
+    "expires_at": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/rfc3339"},
+    "status": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/status"},
+    "revoked_at": {"oneOf": [{"type": "null"}, {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/rfc3339"}]},
+    "provenance": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/provenance"},
+    "digest": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/sha256"},
+    "action": {"$ref": "#/$defs/action"}
+  },
+  "allOf": [
+    {"if": {"required": ["action"], "properties": {"action": {"required": ["evidence_tier"], "properties": {"evidence_tier": {"const": "policy"}}}}},
+     "then": {"properties": {"provenance": {"properties": {"tier": {"const": "policy"}}}}}},
+    {"if": {"required": ["action"], "properties": {"action": {"required": ["evidence_tier"], "properties": {"evidence_tier": {"const": "broker"}}}}},
+     "then": {"properties": {"provenance": {"properties": {"tier": {"const": "broker"}}}}}},
+    {"if": {"required": ["action"], "properties": {"action": {"required": ["evidence_tier"], "properties": {"evidence_tier": {"const": "observed"}}}}},
+     "then": {"properties": {"provenance": {"properties": {"tier": {"const": "observed"}}}}}},
+    {"if": {"required": ["action"], "properties": {"action": {"required": ["evidence_tier"], "properties": {"evidence_tier": {"const": "reported"}}}}},
+     "then": {"properties": {"provenance": {"properties": {"tier": {"const": "reported"}}}}}},
+    {"if": {"required": ["action"], "properties": {"action": {"required": ["strong_audit"], "properties": {"strong_audit": {"const": true}}}}},
+     "then": {"properties": {
+       "provenance": {"required": ["tier", "broker_id", "broker_digest"], "properties": {"tier": {"const": "broker"}, "broker_id": {"$ref": "#/$defs/identifier"}, "broker_digest": {"$ref": "#/$defs/sha256"}}},
+       "action": {"properties": {"outcome": {"enum": ["succeeded", "failed", "denied"]}, "enforcement_confirmed": {"type": "boolean"}}}
+     }}},
+    {"if": {"required": ["action"], "properties": {"action": {"required": ["outcome"], "properties": {"outcome": {"const": "deny_requested"}}}}},
+     "then": {"properties": {"action": {"properties": {"strong_audit": {"const": false}, "enforcement_confirmed": {"const": false}}}}}},
+    {"if": {"required": ["action"], "properties": {"action": {"required": ["enforcement_confirmed"], "properties": {"enforcement_confirmed": {"const": true}}}}},
+     "then": {"properties": {
+       "provenance": {"properties": {"tier": {"const": "broker"}}},
+       "action": {"properties": {"outcome": {"const": "denied"}, "strong_audit": {"const": true}}}
+     }}},
+    {"if": {"required": ["action"], "properties": {"action": {"required": ["action_kind", "outcome"], "properties": {"action_kind": {"enum": ["fixed_put", "offline_verify_run"]}, "outcome": {"enum": ["succeeded", "denied"]}}}}},
+     "then": {"properties": {"provenance": {"properties": {"tier": {"const": "broker"}}}}}},
+    {"if": {"required": ["action"], "properties": {"action": {"required": ["action_kind"], "properties": {"action_kind": {"const": "interactive_hook"}}}}},
+     "then": {"properties": {"provenance": {"properties": {"tier": {"const": "observed"}}}}}},
+    {"if": {"required": ["action"], "properties": {"action": {"required": ["action_kind"], "properties": {"action_kind": {"const": "client_report"}}}}},
+     "then": {"properties": {"provenance": {"properties": {"tier": {"const": "reported"}}}}}},
+    {"if": {"required": ["action"], "properties": {"action": {"required": ["outcome"], "properties": {"outcome": {"enum": ["pending", "unknown"]}}}}},
+     "then": {"properties": {"action": {"properties": {"resolved_at": {"type": "null"}, "strong_audit": {"const": false}, "enforcement_confirmed": {"const": false}}}}}},
+    {"if": {"required": ["action"], "properties": {"action": {"required": ["outcome"], "properties": {"outcome": {"enum": ["succeeded", "failed", "denied", "deny_requested"]}}}}},
+     "then": {"properties": {"action": {"properties": {"resolved_at": {"$ref": "#/$defs/rfc3339"}}}}}},
+    {"if": {"required": ["action"], "properties": {"action": {"required": ["lease_receipt_id"], "properties": {"lease_receipt_id": {"type": "null"}}}}},
+     "then": {"properties": {"action": {"properties": {"fencing_token": {"type": "null"}}}}}},
+    {"if": {"required": ["action"], "properties": {"action": {"required": ["lease_receipt_id"], "properties": {"lease_receipt_id": {"$ref": "#/$defs/identifier"}}}}},
+     "then": {"properties": {"action": {"properties": {"fencing_token": {"type": "integer", "minimum": 1, "maximum": 1000000000}}}}}}
+  ],
+  "$defs": {
+    "safe_text": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/safe_text"},
+    "identifier": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/identifier"},
+    "rfc3339": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/rfc3339"},
+    "sha256": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/sha256"},
+    "tier": {"enum": ["policy", "broker", "observed", "reported"]},
+    "path_pattern": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "allOf": [
+        {"$ref": "#/$defs/safe_text"},
+        {"not": {"pattern": "^(/|~/|[A-Za-z]:)"}},
+        {"not": {"pattern": "\\.\\./"}}
+      ]
+    },
+    "action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action_id",
+        "action_kind",
+        "evidence_tier",
+        "decision_receipt_id",
+        "lease_receipt_id",
+        "fencing_token",
+        "outcome",
+        "resolved_at",
+        "strong_audit",
+        "enforcement_confirmed",
+        "artifact_digests",
+        "path_patterns",
+        "reason"
+      ],
+      "properties": {
+        "action_id": {"$ref": "#/$defs/identifier"},
+        "action_kind": {"enum": ["fixed_put", "offline_verify_run", "interactive_hook", "client_report"]},
+        "evidence_tier": {"$ref": "#/$defs/tier"},
+        "decision_receipt_id": {"$ref": "#/$defs/identifier"},
+        "lease_receipt_id": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/identifier"}]},
+        "fencing_token": {"oneOf": [{"type": "null"}, {"type": "integer", "minimum": 1, "maximum": 1000000000}]},
+        "outcome": {"enum": ["succeeded", "failed", "denied", "deny_requested", "pending", "unknown"]},
+        "resolved_at": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/rfc3339"}]},
+        "strong_audit": {"type": "boolean"},
+        "enforcement_confirmed": {"type": "boolean"},
+        "artifact_digests": {"type": "array", "uniqueItems": true, "maxItems": 32, "items": {"$ref": "#/$defs/sha256"}},
+        "path_patterns": {"type": "array", "uniqueItems": true, "maxItems": 32, "items": {"$ref": "#/$defs/path_pattern"}},
+        "reason": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/safe_text"}]}
+      }
+    }
+  }
+}

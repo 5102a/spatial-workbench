@@ -63,6 +63,10 @@ The checker also validates the [skill manifest](../.harness/skills.json) and its
 
 Use single-line inline links or single-line reference definitions. Encode spaces as `%20` or enclose the path in angle brackets. The checker skips fenced code blocks and simple inline code. It ignores external URLs, query strings, and fragments. It does not validate full Markdown syntax, HTML, reference label matching, or nested parentheses in links. It skips symlinks, directory junctions, node_modules, and hidden directories except `.github` and the manifest in `.harness`.
 
+## AgentOS contract consumer
+
+Run `python3 -I -B tools/agentos_contract_consumer/verify.py` to check the synthetic spatial-workbench fixtures for `decision-receipt/v1`, `resource-lease/v1` and `action-receipt/v1` against the vendored, SHA-256 pinned schemas; see the [directory guide](agentos_contract_consumer/README.md). Add `--upstream <agentos-checkout>` to re-check a frozen upstream checkout read-only and replay its fixtures. It never writes files.
+
 ## Troubleshooting
 
 The checker prints `OK: layout and local Markdown paths` and exits with 0 on success. It exits with 1 on failure. It never rewrites files.

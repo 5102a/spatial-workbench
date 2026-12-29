@@ -16,10 +16,15 @@ class SpaceLayoutRestoreTest {
         return mutation as SpaceLayoutMutation.Applied
     }
 
-    private fun rejected(mutation: SpaceLayoutMutation, reason: SpaceLayoutRejection) {
+    private fun rejected(
+        mutation: SpaceLayoutMutation,
+        reason: SpaceLayoutRejection,
+        detail: SpaceLayoutRejectionDetail? = null,
+    ) {
         assertTrue("expected Rejected but was $mutation", mutation is SpaceLayoutMutation.Rejected)
         val rejection = mutation as SpaceLayoutMutation.Rejected
         assertEquals(reason, rejection.reason)
+        assertEquals(detail, rejection.detail)
     }
 
     private fun objectId(
@@ -30,7 +35,7 @@ class SpaceLayoutRestoreTest {
 
     private fun twoWindowLayout(): Pair<SpaceLayout, Pair<SpatialObjectId, SpatialObjectId>> {
         val primary = objectId("architect", SpatialObjectKind.AGENT_SESSION, "workspace")
-        val secondary = objectId("cinema", SpatialObjectKind.MEDIA_ASSET, "cinema-url")
+        val secondary = objectId("https://media.example/cinema.mp4", SpatialObjectKind.MEDIA_ASSET, "cinema-url")
         val bounds = SpaceLayoutBounds(width = 1600, height = 900, minWindowWidth = 320, minWindowHeight = 240)
         var layout = SpaceLayout.initial(primary, bounds)
         layout = applied(SpaceLayoutOps.bindWindow(layout, "cinema", secondary, WindowRect(500, 200, 640, 360))).layout
@@ -1094,5 +1099,1529 @@ class SpaceLayoutRestoreTest {
             PlaybackCheckpoint(firstId!!, 1_200L, 6_000L, wasPlaying = true),
             SpaceWorkspaceBridge.capturePlayback(first),
         )
+    }
+
+    // Instance identity, dual-instance layout, offline restore
+
+    @Test
+    fun windowInstanceIdentitySeparatesDeviceScreenInstanceAndGeneration() {
+        val base = SpaceWindowInstanceId.parse(WorkspaceContainerId.AUX_LOG_PLANAR)!!
+        assertTrue(base.isValid)
+        assertEquals("", base.instanceTag)
+        assertEquals(WorkspaceContainerId.AUX_LOG_PLANAR, base.containerId)
+
+        val taggedId = "${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-2"
+        val tagged = SpaceWindowInstanceId.parse(taggedId)!!
+        assertEquals("stream-2", tagged.instanceTag)
+        assertEquals(taggedId, tagged.containerId)
+        assertFalse(base.sameInstance(tagged))
+        assertNotEquals(base.stableKey, tagged.stableKey)
+
+        val otherDevice = SpaceWindowInstanceId.parse(taggedId, deviceId = "device:second")!!
+        val otherScreen = SpaceWindowInstanceId.parse(taggedId, screenId = "screen:external")!!
+        val nextGeneration = tagged.nextGeneration()
+        assertFalse(tagged.sameInstance(otherDevice))
+        assertFalse(tagged.sameInstance(otherScreen))
+        assertFalse(tagged.sameInstance(nextGeneration))
+        assertEquals(4, listOf(base, tagged, otherDevice, otherScreen).map { it.stableKey }.toSet().size)
+        assertEquals(5, listOf(base, tagged, otherDevice, otherScreen, nextGeneration).map { it.stableKey }.toSet().size)
+
+        assertNull(SpaceWindowInstanceId.parse(" "))
+        assertNull(SpaceWindowInstanceId.parse("${WorkspaceContainerId.AUX_LOG_PLANAR}: bad tag"))
+        assertNull(SpaceWorkspaceBridge.windowInstanceId(" "))
+        assertEquals("stream-2", SpaceWorkspaceBridge.windowInstanceId(taggedId)?.instanceTag)
+        assertEquals(
+            SpatialObjectKind.STREAM_TARGET,
+            SpaceWorkspaceBridge.instanceObjectId(
+                WorkspaceState.initial(),
+                taggedId,
+            )?.kind,
+        )
+    }
+
+    @Test
+    fun dualInstanceSwapCloseAndReopenAreIdempotentWithoutDuplicateWindows() {
+        val bounds = SpaceLayoutBounds(width = 1600, height = 900, minWindowWidth = 320, minWindowHeight = 240)
+        val firstContainer = "${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-1"
+        val secondContainer = "${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-2"
+        val first = objectId("stream-main#stream-1", SpatialObjectKind.STREAM_TARGET, "workspace")
+        val second = objectId("stream-main#stream-2", SpatialObjectKind.STREAM_TARGET, "workspace")
+        var layout = SpaceLayout.initial(first, bounds, firstContainer)
+        layout = applied(
+            SpaceLayoutOps.bindWindow(layout, secondContainer, second, WindowRect(600, 300, 640, 360)),
+        ).layout
+        layout = applied(SpaceLayoutOps.assignSecondary(layout, secondContainer)).layout
+        assertEquals(2, layout.windows.size)
+
+        val swapped = applied(SpaceLayoutOps.swapWindowRects(layout, firstContainer, secondContainer)).layout
+        assertEquals(layout.window(firstContainer)!!.rect, swapped.window(secondContainer)!!.rect)
+        assertEquals(layout.window(secondContainer)!!.rect, swapped.window(firstContainer)!!.rect)
+        assertEquals(first, swapped.window(firstContainer)?.objectId)
+        assertEquals(second, swapped.window(secondContainer)?.objectId)
+        assertEquals(SpaceWindowRole.PRIMARY, swapped.roleOf(firstContainer))
+        assertEquals(SpaceWindowRole.SECONDARY, swapped.roleOf(secondContainer))
+        assertEquals(layout, applied(SpaceLayoutOps.swapWindowRects(swapped, firstContainer, secondContainer)).layout)
+        assertTrue(swapped.isValidStructure)
+        rejected(
+            SpaceLayoutOps.swapWindowRects(layout, firstContainer, firstContainer),
+            SpaceLayoutRejection.INVALID_CONTAINER,
+            SpaceLayoutRejectionDetail.SAME_WINDOW_INSTANCE,
+        )
+        rejected(
+            SpaceLayoutOps.swapWindowRects(layout, firstContainer, "missing"),
+            SpaceLayoutRejection.UNKNOWN_WINDOW,
+        )
+        rejected(
+            SpaceLayoutOps.swapWindowRects(layout, " ", secondContainer),
+            SpaceLayoutRejection.INVALID_CONTAINER,
+        )
+
+        val closed = applied(SpaceLayoutOps.closeWindow(swapped, secondContainer)).layout
+        assertNull(closed.window(secondContainer))
+        assertEquals(1, closed.closedWindows.size)
+
+        val reopened = applied(SpaceLayoutOps.reopenWindow(closed, secondContainer, second))
+        assertEquals(secondContainer, reopened.restoredContainerId)
+        val once = reopened.layout
+        assertEquals(2, once.windows.size)
+        assertEquals(second, once.window(secondContainer)?.objectId)
+        assertEquals(SpaceWindowRole.SECONDARY, once.roleOf(secondContainer))
+        assertTrue(once.closedWindows.isEmpty())
+        assertTrue(once.isValidStructure)
+
+        var repeated = once
+        repeat(3) {
+            val again = applied(SpaceLayoutOps.reopenWindow(repeated, secondContainer, second))
+            assertEquals(secondContainer, again.restoredContainerId)
+            repeated = again.layout
+            assertEquals(2, repeated.windows.size)
+            assertTrue(repeated.isValidStructure)
+        }
+        assertEquals(once, repeated)
+
+        rejected(
+            SpaceLayoutOps.reopenWindow(once, secondContainer, first),
+            SpaceLayoutRejection.INVALID_OBJECT,
+            SpaceLayoutRejectionDetail.INSTANCE_OBJECT_MISMATCH,
+        )
+        rejected(
+            SpaceLayoutOps.reopenWindow(once, "third", second),
+            SpaceLayoutRejection.OBJECT_ALREADY_BOUND,
+        )
+        rejected(
+            SpaceLayoutOps.reopenWindow(once, " ", second),
+            SpaceLayoutRejection.INVALID_CONTAINER,
+        )
+        rejected(
+            SpaceLayoutOps.reopenWindow(once, secondContainer, SpatialObjectId(SpatialObjectKind.DOCUMENT, " ", "x")),
+            SpaceLayoutRejection.INVALID_OBJECT,
+        )
+        val stale = applied(SpaceLayoutOps.closeWindow(once, secondContainer)).layout
+        val unbound = objectId("stream-main#stream-3", SpatialObjectKind.STREAM_TARGET, "workspace")
+        rejected(
+            SpaceLayoutOps.reopenWindow(stale, secondContainer, unbound),
+            SpaceLayoutRejection.INVALID_OBJECT,
+            SpaceLayoutRejectionDetail.INSTANCE_OBJECT_MISMATCH,
+        )
+        rejected(
+            SpaceLayoutOps.reopenWindow(stale, secondContainer, first),
+            SpaceLayoutRejection.OBJECT_ALREADY_BOUND,
+        )
+        assertEquals(1, stale.windows.size)
+    }
+
+    @Test
+    fun offlineRestoreKeepsRemotePositionsOnlyAndNeverReplaysControlOrApprovals() {
+        val bounds = SpaceLayoutBounds(width = 1600, height = 900, minWindowWidth = 320, minWindowHeight = 240)
+        val remoteAgent = objectId("architect", SpatialObjectKind.AGENT_SESSION, "workspace")
+        val remoteStream = objectId("stream-main", SpatialObjectKind.STREAM_TARGET, "workspace")
+        val localDoc = objectId("doc-1", SpatialObjectKind.DOCUMENT, "vault")
+        var layout = SpaceLayout.initial(remoteAgent, bounds, WorkspaceContainerId.MAIN_PLANAR)
+        layout = applied(
+            SpaceLayoutOps.bindWindow(layout, WorkspaceContainerId.AUX_LOG_PLANAR, remoteStream, WindowRect(500, 200, 640, 360)),
+        ).layout
+        layout = applied(
+            SpaceLayoutOps.bindWindow(layout, "local-doc", localDoc, WindowRect(120, 120, 480, 320)),
+        ).layout
+        layout = applied(
+            SpaceLayoutOps.configureWing(layout, WingSlotSide.LEFT, WingSlotModule.CINEMA_NOW_PLAYING, remoteStream),
+        ).layout
+        val snapshot = SpaceLeaveSnapshotFactory.capture(
+            snapshotId = "leave-offline",
+            trigger = SpaceLeaveTrigger.FOCUS_LOST,
+            sceneId = "scene:cave",
+            nowMs = 1_000L,
+            layout = layout,
+            selectedObject = remoteAgent,
+            playback = PlaybackCheckpoint(remoteStream, 1_200L, 6_000L, wasPlaying = true),
+            pendingDecision = PendingDecision("req-9", "sha256-9"),
+        )
+        val available = setOf(remoteAgent, remoteStream, localDoc)
+        val authority = SpaceControlAuthority(remoteStream, "device:local#epoch-3", 3L)
+
+        val restored = SpaceOfflineRestore.restore(snapshot, available, listOf(authority))
+        assertEquals(3, restored.layout.windows.size)
+        assertTrue(restored.layout.isValidStructure)
+        assertEquals(listOf(remoteAgent, remoteStream), restored.offlineObjects)
+        assertEquals(listOf(localDoc), restored.localObjects)
+        assertEquals(
+            layout.window(WorkspaceContainerId.AUX_LOG_PLANAR)!!.rect,
+            restored.layout.window(WorkspaceContainerId.AUX_LOG_PLANAR)?.rect,
+        )
+        assertEquals(1, restored.droppedAuthorityCount)
+        assertEquals(listOf("req-9"), restored.droppedDecisionIds.map { it.requestId })
+        assertNull(restored.layout.wing(WingSlotSide.LEFT).objectId)
+        assertEquals(WingSlotModule.CINEMA_NOW_PLAYING, restored.layout.wing(WingSlotSide.LEFT).module)
+
+        val again = SpaceOfflineRestore.restore(snapshot, available, listOf(authority))
+        assertEquals(restored.layout, again.layout)
+
+        // A vanished remote object is dropped, never rebound to a same-source neighbour.
+        val streamGone = SpaceOfflineRestore.restore(snapshot, setOf(remoteAgent, localDoc))
+        assertNull(streamGone.layout.window(WorkspaceContainerId.AUX_LOG_PLANAR))
+        assertEquals(2, streamGone.layout.windows.size)
+        assertEquals(listOf(localDoc), streamGone.localObjects)
+
+        assertEquals(SpaceObjectResidency.REMOTE, remoteStream.residency)
+        assertEquals(SpaceObjectResidency.LOCAL, localDoc.residency)
+        assertEquals(
+            SpaceObjectResidency.REMOTE,
+            SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, SpaceWorkspaceBridge.SOURCE_CINEMA_URL, "https://media.example/u").residency,
+        )
+
+        val reentry = SpaceReentryEngine.reenter(
+            SpaceReentrySession(),
+            SpaceReentryRequest(snapshot, ReentryAvailability.OFFLINE, available, nowMs = 2_000L),
+        ).outcome
+        assertEquals(ReentryStatus.OFFLINE_RETAINED, reentry.status)
+        assertFalse(reentry.online)
+        assertFalse(reentry.decisionAutoApproved)
+        assertFalse(reentry.autoPlay)
+        assertEquals(snapshot, reentry.retainedSnapshot)
+        assertEquals(snapshot.pendingDecision, reentry.pendingDecision)
+    }
+
+    // Blind-review regressions (route 402)
+
+    @Test
+    fun instanceIdentityRejectsInvalidFieldsOnConstructionAndCopy() {
+        val base = SpaceWindowInstanceId.parse(WorkspaceContainerId.AUX_LOG_PLANAR)!!
+        for (bad in listOf("", " ", "dev id", "dev\tid", "dev\u0000id")) {
+            assertThrows(IllegalArgumentException::class.java) { base.copy(deviceId = bad) }
+            assertThrows(IllegalArgumentException::class.java) { base.copy(screenId = bad) }
+            assertThrows(IllegalArgumentException::class.java) { base.copy(baseContainerId = bad) }
+        }
+        for (bad in listOf(" ", "dev id", "dev\tid", "dev\u0000id")) {
+            assertThrows(IllegalArgumentException::class.java) { base.copy(instanceTag = bad) }
+        }
+        assertThrows(IllegalArgumentException::class.java) { base.copy(baseContainerId = "a:b") }
+        assertThrows(IllegalArgumentException::class.java) { base.copy(generation = -1L) }
+        assertThrows(IllegalArgumentException::class.java) { base.copy(generation = Long.MIN_VALUE) }
+        assertThrows(IllegalArgumentException::class.java) { SpaceControlAuthority(objectId("d"), "holder id", 0L) }
+        assertThrows(IllegalArgumentException::class.java) { SpaceControlAuthority(objectId("d"), "h", -1L) }
+        assertNull(SpaceWindowInstanceId.parse(WorkspaceContainerId.AUX_LOG_PLANAR, deviceId = " "))
+        assertNull(SpaceWindowInstanceId.parse("${WorkspaceContainerId.AUX_LOG_PLANAR}:a\nb"))
+        assertEquals(Long.MAX_VALUE, base.copy(generation = Long.MAX_VALUE).nextGeneration().generation)
+        assertEquals(1L, base.nextGeneration().generation)
+    }
+
+    @Test
+    fun instanceObjectIdsUseLengthPrefixesAndNeverCollide() {
+        val state = WorkspaceState.initial()
+        fun id(baseId: String, tag: String): String? =
+            SpaceWorkspaceBridge.instanceObjectId(
+                state.copy(openWindowIds = emptySet()),
+                SpaceWindowInstanceId("dev", "scr", baseId, tag, 0L).containerId,
+            )?.id
+        // Old `base#tag` encoding made `("x", "y")` and `("x#y", "")` the same id.
+        val xTagY = id("x", "y")!!
+        val xHashY = id("x#y", "")!!
+        assertEquals("x#y", xHashY)
+        assertNotEquals(xTagY, xHashY)
+        assertNotEquals(id("x", "y"), id("x", "yy"))
+        assertNotEquals(id("ab", "c"), id("a", "bc"))
+        val cutUrl = "https://media.example/a#cut"
+        val taggedCut = SpaceWorkspaceBridge.instanceObjectId(
+            WorkspaceState.initial().copy(
+                openWindowIds = setOf(WorkspaceContainerId.CINEMA_PLAYER_PLANAR),
+                cinemaState = CinemaPlaybackState(sourceUrl = cutUrl),
+            ),
+            "${WorkspaceContainerId.CINEMA_PLAYER_PLANAR}:t",
+        )!!
+        val plainCut = SpaceWorkspaceBridge.cinemaMediaObjectId(CinemaPlaybackState(sourceUrl = cutUrl))!!
+        assertTrue(plainCut.id.contains("#cut"))
+        assertNotEquals(plainCut.stableKey, taggedCut.stableKey)
+        assertFalse(taggedCut.id.startsWith("$cutUrl#"))
+        // Decoding both ids through the v1 codec keeps them distinct.
+        val layout = SpaceLayout.initial(taggedCut, containerId = "${WorkspaceContainerId.CINEMA_PLAYER_PLANAR}:t")
+        val decoded = (SpaceLayoutCodec.decode(SpaceLayoutCodec.encode(layout)) as SpaceLayoutDecodeResult.Decoded).layout
+        assertEquals(taggedCut, decoded.windows.single().objectId)
+    }
+
+    @Test
+    fun reopenNeverCrossBindsInstancesOrOverlapsPrimaryAndSecondary() {
+        val first = objectId("a")
+        val second = objectId("b")
+        val third = objectId("c")
+        val bounds = SpaceLayoutBounds(width = 1600, height = 900, minWindowWidth = 320, minWindowHeight = 240)
+        val container = "${WorkspaceContainerId.AUX_LOG_PLANAR}:one"
+        val other = "${WorkspaceContainerId.AUX_LOG_PLANAR}:two"
+        var layout = SpaceLayout.initial(first, bounds)
+        layout = applied(SpaceLayoutOps.bindWindow(layout, container, second, WindowRect(600, 300, 640, 360))).layout
+        layout = applied(SpaceLayoutOps.assignSecondary(layout, container)).layout
+        layout = applied(SpaceLayoutOps.bindWindow(layout, other, third, WindowRect(100, 100, 640, 360))).layout
+        val closedB = applied(SpaceLayoutOps.closeWindow(layout, container)).layout
+
+        // Object of closed B must not be bound to a different open container C.
+        rejected(
+            SpaceLayoutOps.reopenWindow(closedB, other, second),
+            SpaceLayoutRejection.INVALID_OBJECT,
+            SpaceLayoutRejectionDetail.INSTANCE_OBJECT_MISMATCH,
+        )
+        rejected(
+            SpaceLayoutOps.reopenWindow(closedB, "cinema", second),
+            SpaceLayoutRejection.OBJECT_ALREADY_BOUND,
+            SpaceLayoutRejectionDetail.INSTANCE_OBJECT_MISMATCH,
+        )
+        // Object of open C must not be reused for closed B.
+        rejected(SpaceLayoutOps.reopenWindow(closedB, container, third), SpaceLayoutRejection.OBJECT_ALREADY_BOUND)
+        // Invalid / whitespace / unparseable container ids.
+        rejected(SpaceLayoutOps.reopenWindow(closedB, "bad id", second), SpaceLayoutRejection.INVALID_CONTAINER)
+        rejected(SpaceLayoutOps.reopenWindow(closedB, ":tag", second), SpaceLayoutRejection.INVALID_CONTAINER)
+        rejected(SpaceLayoutOps.reopenWindow(closedB, "a:b:c ", second), SpaceLayoutRejection.INVALID_CONTAINER)
+        // Structural garbage on entry is rejected before anything is applied.
+        val broken = closedB.copy(primaryContainerId = null, secondaryContainerId = "nope")
+        assertFalse(broken.isValidStructure)
+        rejected(
+            SpaceLayoutOps.reopenWindow(broken, container, second),
+            SpaceLayoutRejection.INVALID_CONTAINER,
+            SpaceLayoutRejectionDetail.INVALID_STRUCTURE,
+        )
+        rejected(
+            SpaceLayoutOps.swapWindowRects(broken, other, WorkspaceContainerId.MAIN_PLANAR),
+            SpaceLayoutRejection.INVALID_CONTAINER,
+            SpaceLayoutRejectionDetail.INVALID_STRUCTURE,
+        )
+
+        // Reopen filling the empty primary slot never leaves primary == secondary.
+        val emptyPrimary = closedB.copy(
+            windows = emptyList(),
+            primaryContainerId = null,
+            secondaryContainerId = null,
+            closedWindows = closedB.closedWindows + ClosedWindowRecord(other, third, WindowRect(100, 100, 640, 360), wasSecondary = true),
+        )
+        assertTrue(emptyPrimary.isValidStructure)
+        val fill = applied(SpaceLayoutOps.reopenWindow(emptyPrimary, other, third))
+        assertEquals(other, fill.layout.primaryContainerId)
+        assertNull(fill.layout.secondaryContainerId)
+        assertNotEquals(fill.layout.primaryContainerId, fill.layout.secondaryContainerId)
+        assertTrue(fill.layout.isValidStructure)
+        val both = applied(SpaceLayoutOps.reopenWindow(fill.layout, container, second)).layout
+        assertEquals(other, both.primaryContainerId)
+        assertEquals(container, both.secondaryContainerId)
+        assertNotEquals(both.primaryContainerId, both.secondaryContainerId)
+        val swapped = applied(SpaceLayoutOps.swapWindowRects(both, other, container)).layout
+        assertEquals(fill.layout.window(other)!!.rect, swapped.window(container)!!.rect)
+        assertTrue(swapped.isValidStructure)
+    }
+
+    @Test
+    fun reopenMatchesTheFullFivePartInstanceIdentity() {
+        val state = WorkspaceState.initial()
+        val tagged = "${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-1"
+        fun instanceObject(device: String, screen: String, generation: Long): SpatialObjectId =
+            SpaceWorkspaceBridge.instanceObjectId(
+                state,
+                SpaceWindowInstanceId(device, screen, WorkspaceContainerId.AUX_LOG_PLANAR, "stream-1", generation),
+            )!!
+        val same = instanceObject(SpaceWindowInstanceId.DEFAULT_DEVICE_ID, SpaceWindowInstanceId.DEFAULT_SCREEN_ID, 0L)
+        val open = SpaceLayout.initial(objectId("p"))
+        val bound = applied(SpaceLayoutOps.bindWindow(open, tagged, same)).layout
+        val layout = applied(SpaceLayoutOps.assignSecondary(bound, tagged)).layout
+        val closed = applied(SpaceLayoutOps.closeWindow(layout, tagged)).layout
+        assertTrue(closed.closedWindows.single().wasSecondary)
+
+        val sameInstance = SpaceWindowInstanceId.parse(tagged)!!
+        val reopened = applied(SpaceLayoutOps.reopenWindow(closed, sameInstance, same))
+        assertEquals(tagged, reopened.restoredContainerId)
+        assertEquals(SpaceWindowRole.SECONDARY, reopened.layout.roleOf(tagged))
+
+        val otherDevice = instanceObject("device:second", SpaceWindowInstanceId.DEFAULT_SCREEN_ID, 0L)
+        val otherScreen = instanceObject(SpaceWindowInstanceId.DEFAULT_DEVICE_ID, "screen:external", 0L)
+        val nextGeneration = instanceObject(SpaceWindowInstanceId.DEFAULT_DEVICE_ID, SpaceWindowInstanceId.DEFAULT_SCREEN_ID, 1L)
+        assertNotEquals(same.stableKey, otherDevice.stableKey)
+        assertNotEquals(same.stableKey, otherScreen.stableKey)
+        assertNotEquals(same.stableKey, nextGeneration.stableKey)
+        for (different in listOf(otherDevice, otherScreen, nextGeneration)) {
+            rejected(
+                SpaceLayoutOps.reopenWindow(reopened.layout, tagged, different),
+                SpaceLayoutRejection.INVALID_OBJECT,
+                SpaceLayoutRejectionDetail.INSTANCE_OBJECT_MISMATCH,
+            )
+            rejected(
+                SpaceLayoutOps.reopenWindow(closed, tagged, different),
+                SpaceLayoutRejection.INVALID_OBJECT,
+                SpaceLayoutRejectionDetail.INSTANCE_OBJECT_MISMATCH,
+            )
+        }
+        assertFalse(sameInstance.sameInstance(sameInstance.copy(generation = 1L)))
+        assertEquals(2, reopened.layout.windows.size)
+        assertEquals(1, closed.closedWindows.size)
+        assertTrue(reopened.layout.isValidStructure)
+    }
+
+    @Test
+    fun offlineRestoreIsRedactedKeepsLocalBindingsAndDegradesIncompleteSnapshots() {
+        val remoteAgent = objectId("architect", SpatialObjectKind.AGENT_SESSION, "workspace")
+        val localDoc = objectId("doc-1", SpatialObjectKind.DOCUMENT, "vault")
+        val remoteStream = objectId("stream-main", SpatialObjectKind.STREAM_TARGET, "workspace")
+        var layout = SpaceLayout.initial(remoteAgent)
+        layout = applied(SpaceLayoutOps.bindWindow(layout, "local-doc", localDoc)).layout
+        layout = applied(SpaceLayoutOps.configureWing(layout, WingSlotSide.LEFT, WingSlotModule.CINEMA_NOW_PLAYING, localDoc)).layout
+        layout = applied(SpaceLayoutOps.configureWing(layout, WingSlotSide.RIGHT, WingSlotModule.ENVIRONMENT_CONTROLS, remoteStream)).layout
+        val pending = PendingDecision("req-9", "sha256-9")
+        val snapshot = SpaceLeaveSnapshotFactory.capture(
+            snapshotId = "leave-offline",
+            trigger = SpaceLeaveTrigger.FOCUS_LOST,
+            sceneId = "scene:cave",
+            nowMs = 1_000L,
+            layout = layout,
+            pendingDecision = pending,
+        )
+        val restored = SpaceOfflineRestore.restore(snapshot, setOf(remoteAgent, localDoc, remoteStream), listOf(SpaceControlAuthority(remoteStream, "device:local", 3L)))
+        assertEquals(localDoc, restored.layout.wing(WingSlotSide.LEFT).objectId)
+        assertNull(restored.layout.wing(WingSlotSide.RIGHT).objectId)
+        assertEquals(1, restored.droppedAuthorityCount)
+        assertEquals(listOf("req-9"), restored.droppedDecisionIds.map { it.requestId })
+        assertTrue(restored.layout.isValidStructure)
+
+        val incomplete = snapshot.copy(sceneId = " ")
+        assertFalse(incomplete.isComplete)
+        val degraded = SpaceOfflineRestore.restore(incomplete, setOf(remoteAgent, localDoc, remoteStream), listOf(SpaceControlAuthority(remoteStream, "device:local", 3L)))
+        assertTrue(degraded.layout.windows.isEmpty())
+        assertTrue(degraded.localObjects.isEmpty())
+        assertTrue(degraded.offlineObjects.isEmpty())
+        assertNull(degraded.playback)
+        assertEquals(1, degraded.droppedAuthorityCount)
+        assertEquals(listOf("req-9"), degraded.droppedDecisionIds.map { it.requestId })
+
+        assertThrows(IllegalArgumentException::class.java) {
+            SpaceOfflineRestoreResult(SpaceLayout.safeDefault(), listOf(localDoc), listOf(localDoc), 0, emptyList())
+        }
+    }
+
+    @Test
+    fun localMediaUrisAreLocalAndTaggedCinemaKeepsItsCheckpointOffline() {
+        assertEquals(SpaceObjectResidency.LOCAL, SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, "cinema-url", "content://media/external/video/12").residency)
+        assertEquals(SpaceObjectResidency.LOCAL, SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, "cinema-url", "file:///sdcard/clip.mp4").residency)
+        assertEquals(SpaceObjectResidency.REMOTE, SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, "vault", "content://x").residency)
+        assertEquals(SpaceObjectResidency.REMOTE, SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, "cinema-url", "https://media.example/a.mp4").residency)
+        assertEquals(SpaceObjectResidency.REMOTE, SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, "cinema-url", "rtsp://cam/live").residency)
+        assertEquals(SpaceObjectResidency.REMOTE, objectId("s", SpatialObjectKind.STREAM_TARGET, "workspace").residency)
+
+        val taggedCinema = "${WorkspaceContainerId.CINEMA_PLAYER_PLANAR}:late-night"
+        val localUrl = "content://media/external/video/12"
+        val state = WorkspaceState.initial().copy(
+            openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, taggedCinema),
+            cinemaState = CinemaPlaybackState(positionMs = 2_400L, durationMs = 6_000L, sourceUrl = localUrl),
+        )
+        val checkpoint = SpaceWorkspaceBridge.capturePlayback(state)!!
+        val cinemaObject = SpaceWorkspaceBridge.instanceObjectId(state, taggedCinema)!!
+        assertEquals(cinemaObject, checkpoint.objectId)
+        assertEquals(SpaceObjectResidency.LOCAL, cinemaObject.residency)
+        val snapshot = SpaceWorkspaceBridge.captureInstanceSnapshot(state, "leave-tagged", SpaceLeaveTrigger.HOME, 1_000L)
+        assertEquals(checkpoint, snapshot.playback)
+        assertTrue(snapshot.isComplete)
+        val restored = SpaceOfflineRestore.restore(snapshot, snapshot.layout.windows.map { it.objectId }.toSet())
+        assertEquals(checkpoint, restored.playback)
+        assertEquals(cinemaObject, restored.localObjects.single())
+        assertEquals(
+            SpaceWorkspaceBridge.agentObjectId(state.activeAgentId ?: ""),
+            restored.offlineObjects.single(),
+        )
+    }
+
+    @Test
+    fun extremeValuesNeverOverflow() {
+        val atMax = SpaceLeaveSnapshotFactory.capture("s", SpaceLeaveTrigger.HOME, "scene", Long.MAX_VALUE, Long.MAX_VALUE, SpaceLayout.safeDefault())
+        assertEquals(Long.MAX_VALUE, atMax.capturedAtMs)
+        assertEquals(Long.MAX_VALUE, atMax.expiresAtMs)
+        assertFalse(atMax.isExpired(Long.MAX_VALUE))
+        val big = SpaceLayoutBounds(width = Int.MAX_VALUE, height = Int.MAX_VALUE, minWindowWidth = 320, minWindowHeight = 240)
+        val primary = objectId("architect", SpatialObjectKind.AGENT_SESSION, "workspace")
+        var layout = SpaceLayout.initial(primary, big)
+        assertEquals(WindowRect(48, 48, Int.MAX_VALUE - 96, Int.MAX_VALUE - 96), layout.windows.single().rect)
+        layout = applied(SpaceLayoutOps.reopenWindow(layout, "cinema", objectId("c"))).layout
+        val rect = layout.window("cinema")!!.rect
+        val threeFifths = (Int.MAX_VALUE.toLong() * 3L / 5L).toInt()
+        assertEquals(WindowRect(64, 64, threeFifths, threeFifths), rect)
+        assertTrue(layout.isValidStructure)
+        val tiny = SpaceLayoutBounds(width = 1, height = 1, minWindowWidth = 1, minWindowHeight = 1)
+        val tinyLayout = applied(SpaceLayoutOps.reopenWindow(SpaceLayout.initial(primary, tiny), "cinema", objectId("c"))).layout
+        assertEquals(WindowRect(0, 0, 1, 1), tinyLayout.window("cinema")!!.rect)
+        val state = WorkspaceState.initial().copy(
+            openWindowIds = setOf(WorkspaceContainerId.MAIN_PLANAR, "${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-1"),
+        )
+        val captured = SpaceWorkspaceBridge.captureInstanceLayout(state, big)
+        assertEquals(
+            WindowRect(96, 72, (Int.MAX_VALUE.toLong() * 2L / 5L).toInt(), (Int.MAX_VALUE.toLong() * 2L / 3L).toInt()),
+            captured.window("${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-1")!!.rect,
+        )
+        assertTrue(captured.windows.all { it.rect.width > 0 })
+        assertTrue(captured.isValidStructure)
+    }
+
+    @Test
+    fun bridgeInstanceCaptureKeepsDualInstancesDistinctAndReentryFree() {
+        val base = WorkspaceState.initial()
+        val firstId = "${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-1"
+        val secondId = "${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-2"
+        val state = base.copy(openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, firstId, secondId))
+        val layout = SpaceWorkspaceBridge.captureInstanceLayout(state)
+        assertEquals(3, layout.windows.size)
+        assertTrue(layout.isValidStructure)
+        val first = layout.window(firstId)!!.objectId
+        val second = layout.window(secondId)!!.objectId
+        assertEquals(SpatialObjectKind.STREAM_TARGET, first.kind)
+        assertEquals("workspace", first.source)
+        assertNotEquals(first.stableKey, second.stableKey)
+        assertNotEquals(SpaceWorkspaceBridge.containerObjectId(state, WorkspaceContainerId.AUX_LOG_PLANAR), first)
+
+        val snapshot = SpaceWorkspaceBridge.captureInstanceSnapshot(
+            state = state,
+            snapshotId = "leave-instances",
+            trigger = SpaceLeaveTrigger.BACKGROUND,
+            nowMs = 5_000L,
+            sceneId = "scene:alpine",
+        )
+        val decoded = (SpaceSnapshotCodec.decode(SpaceSnapshotCodec.encode(snapshot)) as SpaceSnapshotDecodeResult.Decoded).snapshot
+        assertEquals(snapshot, decoded)
+
+        val result = SpaceReentryEngine.reenter(
+            SpaceReentrySession(),
+            SpaceReentryRequest(
+                decoded,
+                ReentryAvailability.ONLINE,
+                decoded.layout.windows.map { it.objectId }.toSet(),
+                nowMs = 6_000L,
+            ),
+        )
+        assertEquals(ReentryStatus.RESTORED, result.outcome.status)
+        assertEquals(3, result.outcome.layout.windows.size)
+        val repeated = SpaceReentryEngine.reenter(
+            result.session,
+            SpaceReentryRequest(
+                decoded,
+                ReentryAvailability.ONLINE,
+                decoded.layout.windows.map { it.objectId }.toSet(),
+                nowMs = 6_000L,
+            ),
+        )
+        assertFalse(repeated.ledgerAppended)
+        assertTrue(repeated.outcome.alreadyApplied)
+        assertEquals(3, repeated.outcome.layout.windows.size)
+
+        var reopened = result.outcome.layout
+        repeat(2) {
+            for (window in result.outcome.layout.windows) {
+                reopened = applied(
+                    SpaceLayoutOps.reopenWindow(reopened, window.containerId, window.objectId),
+                ).layout
+            }
+        }
+        assertEquals(3, reopened.windows.size)
+        assertEquals(result.outcome.layout, reopened)
+    }
+
+    // Blind-review regressions (route 475)
+
+    @Test
+    fun publicRejectionEnumKeepsItsTenCompatibleValues() {
+        assertEquals(10, SpaceLayoutRejection.entries.size)
+        assertEquals(
+            listOf(
+                "INVALID_BOUNDS",
+                "INVALID_CONTAINER",
+                "INVALID_OBJECT",
+                "UNKNOWN_WINDOW",
+                "OBJECT_ALREADY_BOUND",
+                "TARGET_IS_PRIMARY",
+                "PRIMARY_NOT_CLOSABLE",
+                "WINDOW_ALREADY_CLOSED",
+                "NO_CLOSED_WINDOW",
+                "NO_SECONDARY_WINDOW",
+            ),
+            SpaceLayoutRejection.entries.map { it.name },
+        )
+        // Refined instance/structure reasons live outside the public enum.
+        assertEquals(
+            listOf(
+                "INVALID_STRUCTURE",
+                "SAME_WINDOW_INSTANCE",
+                "INSTANCE_OBJECT_MISMATCH",
+                "INSTANCE_IDENTITY_MISMATCH",
+            ),
+            SpaceLayoutRejectionDetail.entries.map { it.name },
+        )
+    }
+
+    @Test
+    fun instanceParsingRejectsTrailingColonAndAmbiguousTags() {
+        val base = WorkspaceContainerId.AUX_LOG_PLANAR
+        assertNull(SpaceWindowInstanceId.parse("$base:"))
+        assertNull(SpaceWindowInstanceId.parse("$base::a"))
+        assertNull(SpaceWindowInstanceId.parse("$base:a:b"))
+        assertNull(SpaceWorkspaceBridge.windowInstanceId("$base:"))
+        val bare = SpaceWindowInstanceId.parse(base)!!
+        val tagged = SpaceWindowInstanceId.parse("$base:a")!!
+        assertNotEquals(bare.stableKey, tagged.stableKey)
+        assertThrows(IllegalArgumentException::class.java) { bare.copy(instanceTag = "a:b") }
+
+        val layout = SpaceLayout.initial(objectId("p"), containerId = base)
+        for (ambiguous in listOf("$base:", "$base::a", "$base:a:b")) {
+            rejected(
+                SpaceLayoutOps.reopenWindow(layout, ambiguous, objectId("x")),
+                SpaceLayoutRejection.INVALID_CONTAINER,
+            )
+        }
+        assertEquals(1, layout.windows.size)
+        assertTrue(layout.isValidStructure)
+    }
+
+    @Test
+    fun instanceBoundIdsStayDisjointFromBareBusinessIds() {
+        val state = WorkspaceState.initial()
+        val bare = SpaceWorkspaceBridge.containerObjectId(state, WorkspaceContainerId.AUX_LOG_PLANAR)!!
+        val instances = listOf(
+            SpaceWindowInstanceId("device:second", SpaceWindowInstanceId.DEFAULT_SCREEN_ID, WorkspaceContainerId.AUX_LOG_PLANAR, "", 0L),
+            SpaceWindowInstanceId(SpaceWindowInstanceId.DEFAULT_DEVICE_ID, "screen:external", WorkspaceContainerId.AUX_LOG_PLANAR, "", 0L),
+            SpaceWindowInstanceId(SpaceWindowInstanceId.DEFAULT_DEVICE_ID, SpaceWindowInstanceId.DEFAULT_SCREEN_ID, WorkspaceContainerId.AUX_LOG_PLANAR, "", 1L),
+            SpaceWindowInstanceId(SpaceWindowInstanceId.DEFAULT_DEVICE_ID, SpaceWindowInstanceId.DEFAULT_SCREEN_ID, WorkspaceContainerId.AUX_LOG_PLANAR, "stream-1", 0L),
+        )
+        val bound = instances.map { SpaceWorkspaceBridge.instanceObjectId(state, it)!! }
+        assertNull(SpaceWorkspaceBridge.instanceOf(bare))
+        assertEquals(bare, SpaceWorkspaceBridge.baseObjectId(bare))
+        for ((index, objectId) in bound.withIndex()) {
+            assertTrue(objectId.id.startsWith(SpaceWorkspaceBridge.INSTANCE_OBJECT_ID_PREFIX))
+            assertNotEquals(bare.stableKey, objectId.stableKey)
+            assertEquals(instances[index], SpaceWorkspaceBridge.instanceOf(objectId))
+            assertEquals(bare, SpaceWorkspaceBridge.baseObjectId(objectId))
+        }
+        assertEquals(bound.size, bound.map { it.stableKey }.toSet().size)
+        // A raw business id shaped like the old encoding never becomes an instance binding.
+        val crafted = bare.copy(id = "${bare.id}|d=12:device:local|s=14:screen:primary|b=1:x|t=0:|g=0")
+        assertNull(SpaceWorkspaceBridge.instanceOf(crafted))
+        assertNotEquals(crafted.stableKey, bound.first().stableKey)
+    }
+
+    @Test
+    fun typedReopenVerifiesTheCarriedFivePartIdentity() {
+        val state = WorkspaceState.initial()
+        val tagged = "${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-1"
+        fun instanceObject(device: String, screen: String, generation: Long): SpatialObjectId =
+            SpaceWorkspaceBridge.instanceObjectId(
+                state,
+                SpaceWindowInstanceId(device, screen, WorkspaceContainerId.AUX_LOG_PLANAR, "stream-1", generation),
+            )!!
+        val current = instanceObject(SpaceWindowInstanceId.DEFAULT_DEVICE_ID, SpaceWindowInstanceId.DEFAULT_SCREEN_ID, 0L)
+        val bound = applied(SpaceLayoutOps.bindWindow(SpaceLayout.initial(objectId("p")), tagged, current)).layout
+        val closed = applied(SpaceLayoutOps.closeWindow(bound, tagged)).layout
+        val instance = SpaceWindowInstanceId.parse(tagged)!!
+        assertEquals(1, closed.closedWindows.size)
+        assertEquals(1, closed.windows.size)
+
+        // Moved device / screen / generation still carrying the old object: rejected, untouched.
+        for (moved in listOf(
+            instance.copy(deviceId = "device:second"),
+            instance.copy(screenId = "screen:external"),
+            instance.nextGeneration(),
+        )) {
+            val mutation = SpaceLayoutOps.reopenWindow(closed, moved, current)
+            rejected(
+                mutation,
+                SpaceLayoutRejection.INVALID_OBJECT,
+                SpaceLayoutRejectionDetail.INSTANCE_IDENTITY_MISMATCH,
+            )
+            assertEquals(closed, observedLayout(mutation))
+        }
+        // Old identity paired with a new-generation object: rejected, untouched.
+        val nextGeneration = SpaceLayoutOps.reopenWindow(
+            closed,
+            instance,
+            instanceObject(SpaceWindowInstanceId.DEFAULT_DEVICE_ID, SpaceWindowInstanceId.DEFAULT_SCREEN_ID, 1L),
+        )
+        rejected(
+            nextGeneration,
+            SpaceLayoutRejection.INVALID_OBJECT,
+            SpaceLayoutRejectionDetail.INSTANCE_IDENTITY_MISMATCH,
+        )
+        assertEquals(closed, observedLayout(nextGeneration))
+        assertEquals(1, closed.closedWindows.size)
+        assertTrue(closed.isValidStructure)
+
+        // The matching identity reopens.
+        val reopened = applied(SpaceLayoutOps.reopenWindow(closed, instance, current))
+        assertEquals(tagged, reopened.restoredContainerId)
+        assertEquals(current, reopened.layout.window(tagged)?.objectId)
+
+        // A bare business id is only ever the base instance's object.
+        val bare = SpaceWorkspaceBridge.containerObjectId(state, WorkspaceContainerId.AUX_LOG_PLANAR)!!
+        val baseInstance = SpaceWindowInstanceId.parse(WorkspaceContainerId.AUX_LOG_PLANAR)!!
+        val auxBound = applied(
+            SpaceLayoutOps.bindWindow(SpaceLayout.initial(objectId("p")), WorkspaceContainerId.AUX_LOG_PLANAR, bare),
+        ).layout
+        val auxClosed = applied(SpaceLayoutOps.closeWindow(auxBound, WorkspaceContainerId.AUX_LOG_PLANAR)).layout
+        rejected(
+            SpaceLayoutOps.reopenWindow(auxClosed, instance, bare),
+            SpaceLayoutRejection.INVALID_OBJECT,
+            SpaceLayoutRejectionDetail.INSTANCE_IDENTITY_MISMATCH,
+        )
+        rejected(
+            SpaceLayoutOps.reopenWindow(auxClosed, baseInstance.copy(deviceId = "device:second"), bare),
+            SpaceLayoutRejection.INVALID_OBJECT,
+            SpaceLayoutRejectionDetail.INSTANCE_IDENTITY_MISMATCH,
+        )
+        assertEquals(1, auxClosed.closedWindows.size)
+        val baseReopened = applied(SpaceLayoutOps.reopenWindow(auxClosed, baseInstance, bare))
+        assertEquals(WorkspaceContainerId.AUX_LOG_PLANAR, baseReopened.restoredContainerId)
+        assertEquals(bare, baseReopened.layout.window(WorkspaceContainerId.AUX_LOG_PLANAR)?.objectId)
+    }
+
+    @Test
+    fun offlineRestoreNeverThrowsForLegacyPendingDecisionIds() {
+        val (layout, ids) = twoWindowLayout()
+        val available = setOf(ids.first, ids.second)
+        for (requestId in listOf("req 7", "req\t7", "req\n7", "req\u00007", " req-7", "req-7 ")) {
+            val captured = SpaceLeaveSnapshotFactory.capture(
+                snapshotId = "leave-legacy",
+                trigger = SpaceLeaveTrigger.FOCUS_LOST,
+                sceneId = "scene:cave",
+                nowMs = 1_000L,
+                layout = layout,
+                pendingDecision = PendingDecision(requestId, "sha256-legacy"),
+            )
+            val decoded = SpaceSnapshotCodec.decode(SpaceSnapshotCodec.encode(captured))
+            assertTrue("expected Decoded but was $decoded", decoded is SpaceSnapshotDecodeResult.Decoded)
+            val snapshot = (decoded as SpaceSnapshotDecodeResult.Decoded).snapshot
+            assertTrue(snapshot.isComplete)
+
+            val restored = SpaceOfflineRestore.restore(snapshot, available)
+            assertEquals(
+                listOf(SpaceOfflineRestore.REDACTED_DECISION_ID),
+                restored.droppedDecisionIds.map { it.requestId },
+            )
+            assertEquals(2, restored.layout.windows.size)
+            assertTrue(restored.layout.isValidStructure)
+
+            val degraded = SpaceOfflineRestore.restore(snapshot.copy(sceneId = " "), available)
+            assertEquals(
+                listOf(SpaceOfflineRestore.REDACTED_DECISION_ID),
+                degraded.droppedDecisionIds.map { it.requestId },
+            )
+            assertTrue(degraded.layout.windows.isEmpty())
+        }
+
+        // A structurally safe id is still reported verbatim.
+        val safe = SpaceLeaveSnapshotFactory.capture(
+            snapshotId = "leave-safe",
+            trigger = SpaceLeaveTrigger.HOME,
+            sceneId = "scene:cave",
+            nowMs = 1_000L,
+            layout = layout,
+            pendingDecision = PendingDecision("req-9", "sha256-9"),
+        )
+        assertEquals(
+            listOf("req-9"),
+            SpaceOfflineRestore.restore(safe, available).droppedDecisionIds.map { it.requestId },
+        )
+    }
+
+    @Test
+    fun mediaResidencyMatchesTheNetworkTableAndRejectsMalformedLocalUris() {
+        fun media(id: String): SpatialObjectId =
+            SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, SpaceWorkspaceBridge.SOURCE_CINEMA_URL, id)
+
+        for (remote in listOf(
+            "http://media.example/a.mp4",
+            "HTTPS://media.example/a.mp4",
+            "https://media.example/a.mp4",
+            "rtsp://cam/live",
+            "RTSPS://cam/live",
+            "rtsps://cam/live",
+        )) {
+            assertEquals(SpaceObjectResidency.REMOTE, media(remote).residency)
+            assertTrue(media(remote).isUsableMedia)
+        }
+        for (local in listOf("content://media/external/video/12", "file:///sdcard/clip.mp4")) {
+            assertEquals(SpaceObjectResidency.LOCAL, media(local).residency)
+            assertTrue(media(local).isUsableMedia)
+        }
+        for (malformed in listOf("content://", "content://media", "file://", "file:///", "not-a-uri", "https://", "data:text/plain,x")) {
+            assertFalse(malformed, media(malformed).isUsableMedia)
+            assertEquals(SpaceObjectResidency.REMOTE, media(malformed).residency)
+        }
+
+        val state = WorkspaceState.initial().copy(
+            openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, WorkspaceContainerId.CINEMA_PLAYER_PLANAR),
+            cinemaState = CinemaPlaybackState(positionMs = 2_400L, durationMs = 6_000L, sourceUrl = "content://"),
+        )
+        val snapshot = SpaceWorkspaceBridge.captureInstanceSnapshot(state, "leave-malformed", SpaceLeaveTrigger.HOME, 1_000L)
+        assertNull(snapshot.playback)
+        val restored = SpaceOfflineRestore.restore(snapshot, snapshot.layout.windows.map { it.objectId }.toSet())
+        assertTrue(restored.localObjects.none { it.kind == SpatialObjectKind.MEDIA_ASSET })
+        assertNull(restored.playback)
+    }
+
+    @Test
+    fun dualCinemaWithoutContainerEvidenceNeverGuessesTheCheckpoint() {
+        val firstId = "${WorkspaceContainerId.CINEMA_PLAYER_PLANAR}:a"
+        val secondId = "${WorkspaceContainerId.CINEMA_PLAYER_PLANAR}:b"
+        val dual = WorkspaceState.initial().copy(
+            openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, firstId, secondId),
+            cinemaState = CinemaPlaybackState(
+                positionMs = 2_400L,
+                durationMs = 6_000L,
+                sourceUrl = "https://media.example/a.mp4",
+            ),
+        )
+        assertNull(SpaceWorkspaceBridge.capturePlayback(dual))
+        val dualSnapshot = SpaceWorkspaceBridge.captureInstanceSnapshot(dual, "leave-dual", SpaceLeaveTrigger.HOME, 1_000L)
+        assertNull(dualSnapshot.playback)
+
+        // One cinema instance keeps its checkpoint, bound to the very object of its window.
+        val single = dual.copy(openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, firstId))
+        val checkpoint = SpaceWorkspaceBridge.capturePlayback(single)!!
+        val instanceWindow = SpaceWorkspaceBridge.captureInstanceLayout(single).window(firstId)!!
+        assertEquals(instanceWindow.objectId, checkpoint.objectId)
+
+        // Both capture paths bind the same object type, so an offline restore keeps progress.
+        val legacyLayout = SpaceWorkspaceBridge.captureLayout(single)
+        assertEquals(instanceWindow.objectId, legacyLayout.window(firstId)?.objectId)
+        val legacySnapshot = SpaceWorkspaceBridge.captureSnapshot(
+            state = single,
+            snapshotId = "leave-legacy-path",
+            trigger = SpaceLeaveTrigger.HOME,
+            nowMs = 1_000L,
+        )
+        assertEquals(checkpoint, legacySnapshot.playback)
+        val restored = SpaceOfflineRestore.restore(legacySnapshot, legacySnapshot.layout.windows.map { it.objectId }.toSet())
+        assertEquals(checkpoint, restored.playback)
+    }
+
+    // Blind-review regressions (route 542)
+
+    @Test
+    fun instanceEncodingRejectsOverflowingSignedAndNonCanonicalNumbers() {
+        val prefix = SpaceWorkspaceBridge.INSTANCE_OBJECT_ID_PREFIX
+        val instance = SpaceWindowInstanceId("dev", "scr", "base", "tag", 0L)
+        val tail = SpaceWorkspaceBridge.encodeInstanceId(instance)
+        assertEquals(instance, SpaceWorkspaceBridge.instanceOf(objectId("$prefix|b=1:x|$tail")))
+        val malformed = listOf(
+            "$prefix|b=2147483647:x|$tail",
+            "$prefix|b=1:x|d=2147483647:a|s=3:scr|b=4:base|t=3:tag|g=0",
+            "$prefix|b=+1:x|$tail",
+            "$prefix|b=1:x|d=+2:dv|s=3:scr|b=4:base|t=3:tag|g=0",
+            "$prefix|b=1:x|d=2:dv|s=3:scr|b=4:base|t=3:tag|g=+0",
+            "$prefix|b=1:x|d=2:dv|s=3:scr|b=4:base|t=3:tag|g=-1",
+            "$prefix|b=1:x|d=2:dv|s=3:scr|b=4:base|t=3:tag|g=00",
+            "$prefix|b=01:x|$tail",
+            "$prefix|b=99999999999999999999:x|$tail",
+            "$prefix|b=1:x|d=2:dv|s=3:scr|b=4:base|t=3:tag|g=\uFF10",
+            "$prefix|b=1:x|$tail|junk",
+            "$prefix|b=1:x|d=2:dv|s=3:scr|b=4:base|t=3:tag",
+        )
+        for (id in malformed) {
+            val crafted = objectId(id)
+            assertNull(id, SpaceWorkspaceBridge.instanceOf(crafted))
+            assertEquals(id, SpaceWorkspaceBridge.baseObjectId(crafted).id)
+        }
+    }
+
+    @Test
+    fun malformedInstancePrefixNeverUnwrapsIntoUsableLocalMedia() {
+        val forgedId = "${SpaceWorkspaceBridge.INSTANCE_OBJECT_ID_PREFIX}|b=16:file:///clip.mp4|junk"
+        val forged = SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, SpaceWorkspaceBridge.SOURCE_CINEMA_URL, forgedId)
+        assertNull(SpaceWorkspaceBridge.instanceOf(forged))
+        assertEquals(forgedId, SpaceWorkspaceBridge.baseObjectId(forged).id)
+        assertEquals(SpaceObjectResidency.REMOTE, forged.residency)
+        assertFalse(forged.isUsableMedia)
+
+        val layout = applied(
+            SpaceLayoutOps.bindWindow(SpaceLayout.safeDefault(), WorkspaceContainerId.CINEMA_PLAYER_PLANAR, forged),
+        ).layout
+        val snapshot = SpaceLeaveSnapshotFactory.capture(
+            snapshotId = "leave-forged",
+            trigger = SpaceLeaveTrigger.HOME,
+            sceneId = "scene:cave",
+            nowMs = 1_000L,
+            layout = layout,
+            playback = PlaybackCheckpoint(forged, 2_400L, 6_000L, wasPlaying = true),
+        )
+        val restored = SpaceOfflineRestore.restore(snapshot, setOf(forged))
+        assertTrue(restored.layout.windows.isEmpty())
+        assertTrue(restored.localObjects.isEmpty())
+        assertNull(restored.playback)
+    }
+
+    @Test
+    fun bareBusinessIdsNeverBindAcrossInstances() {
+        val state = WorkspaceState.initial()
+        val tagged = "${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-1"
+        val instance = SpaceWindowInstanceId.parse(tagged)!!
+        val baseInstance = SpaceWindowInstanceId.parse(WorkspaceContainerId.AUX_LOG_PLANAR)!!
+        val bare = SpaceWorkspaceBridge.containerObjectId(state, WorkspaceContainerId.AUX_LOG_PLANAR)!!
+        val bound = SpaceWorkspaceBridge.instanceObjectId(state, instance)!!
+        val layout = applied(
+            SpaceLayoutOps.bindWindow(SpaceLayout.initial(objectId("p")), tagged, bound),
+        ).layout
+        val closed = applied(SpaceLayoutOps.closeWindow(layout, tagged)).layout
+        assertEquals(1, closed.closedWindows.size)
+
+        // A bare business id is never the tagged instance's object.
+        rejected(
+            SpaceLayoutOps.reopenWindow(closed, instance, bare),
+            SpaceLayoutRejection.INVALID_OBJECT,
+            SpaceLayoutRejectionDetail.INSTANCE_IDENTITY_MISMATCH,
+        )
+        assertEquals(1, closed.closedWindows.size)
+
+        // Sanitize never keeps a window whose object belongs to another instance.
+        val crossBound = SpaceLayout(
+            windows = listOf(BoundWindow(tagged, bare, WindowRect(100, 100, 640, 360))),
+            primaryContainerId = tagged,
+        )
+        assertTrue(SpaceLayoutOps.sanitizeForObjects(crossBound, setOf(bare)).windows.isEmpty())
+
+        // An id crafted to look like an encoding is malformed, never a bare business id.
+        val crafted = bare.copy(id = "${SpaceWorkspaceBridge.INSTANCE_OBJECT_ID_PREFIX}|b=11:stream-main")
+        val craftedLayout = SpaceLayout(
+            windows = listOf(BoundWindow(WorkspaceContainerId.AUX_LOG_PLANAR, crafted, WindowRect(100, 100, 640, 360))),
+            primaryContainerId = WorkspaceContainerId.AUX_LOG_PLANAR,
+        )
+        assertTrue(SpaceLayoutOps.sanitizeForObjects(craftedLayout, setOf(crafted)).windows.isEmpty())
+        rejected(
+            SpaceLayoutOps.reopenWindow(closed, baseInstance, crafted),
+            SpaceLayoutRejection.INVALID_OBJECT,
+            SpaceLayoutRejectionDetail.INSTANCE_IDENTITY_MISMATCH,
+        )
+    }
+
+    @Test
+    fun localMediaUrisRejectTraversalEmptySegmentsAndQueryOnlyPaths() {
+        fun media(id: String): SpatialObjectId =
+            SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, SpaceWorkspaceBridge.SOURCE_CINEMA_URL, id)
+        for (malformed in listOf(
+            "content://media/?x=1",
+            "content://media/#frag",
+            "file:////",
+            "content://media//",
+            "content://media/a//b",
+            "content://media/../secret",
+            "content://media/..",
+            "content://media/a/../b",
+            "file:///../etc/passwd",
+            "file:///a/../b",
+            "content://media/./a",
+            "content://media/a\\b",
+        )) {
+            assertFalse(malformed, media(malformed).isUsableMedia)
+            assertEquals(malformed, SpaceObjectResidency.REMOTE, media(malformed).residency)
+        }
+        assertEquals(SpaceObjectResidency.LOCAL, media("content://media/external/video/12?x=1").residency)
+        assertEquals(SpaceObjectResidency.LOCAL, media("file:///sdcard/clip.mp4#t=3").residency)
+    }
+
+    @Test
+    fun pendingDecisionIdsAreBoundedWhitelistedAndInstanceIdsRejectFormatCharacters() {
+        val (layout, ids) = twoWindowLayout()
+        val available = setOf(ids.first, ids.second)
+        for (requestId in listOf("a".repeat(1024), "req|1%2;token=secret", "req\u200b7", "req\u202e7", "req 7")) {
+            val snapshot = SpaceLeaveSnapshotFactory.capture(
+                snapshotId = "leave-unsafe-id",
+                trigger = SpaceLeaveTrigger.HOME,
+                sceneId = "scene:cave",
+                nowMs = 1_000L,
+                layout = layout,
+                pendingDecision = PendingDecision(requestId, "sha256-x"),
+            )
+            assertEquals(
+                listOf(SpaceOfflineRestore.REDACTED_DECISION_ID),
+                SpaceOfflineRestore.restore(snapshot, available).droppedDecisionIds.map { it.requestId },
+            )
+        }
+        val safe = SpaceLeaveSnapshotFactory.capture(
+            snapshotId = "leave-safe-id",
+            trigger = SpaceLeaveTrigger.HOME,
+            sceneId = "scene:cave",
+            nowMs = 1_000L,
+            layout = layout,
+            pendingDecision = PendingDecision("a".repeat(128), "sha256-x"),
+        )
+        assertEquals(
+            listOf("a".repeat(128)),
+            SpaceOfflineRestore.restore(safe, available).droppedDecisionIds.map { it.requestId },
+        )
+
+        val base = WorkspaceContainerId.AUX_LOG_PLANAR
+        for (format in listOf("\u200b", "\ufeff", "\u202e")) {
+            assertNull(SpaceWindowInstanceId.parse("$base:tag$format"))
+            assertNull(SpaceWindowInstanceId.parse("$base$format"))
+            assertThrows(IllegalArgumentException::class.java) {
+                SpaceWindowInstanceId("dev", "scr", base, "tag$format", 0L)
+            }
+        }
+    }
+
+    @Test
+    fun rejectedKeepsItsTwoParameterBinarySignature() {
+        val type = SpaceLayoutMutation.Rejected::class.java
+        assertEquals(
+            SpaceLayoutMutation.Rejected::class.java,
+            type.getConstructor(SpaceLayoutRejection::class.java, SpaceLayout::class.java).declaringClass,
+        )
+        assertEquals(
+            SpaceLayoutMutation.Rejected::class.java,
+            type.getMethod("copy", SpaceLayoutRejection::class.java, SpaceLayout::class.java).returnType,
+        )
+        assertEquals(
+            SpaceLayoutMutation.Rejected::class.java,
+            type.getConstructor(
+                SpaceLayoutRejection::class.java,
+                SpaceLayout::class.java,
+                SpaceLayoutRejectionDetail::class.java,
+            ).declaringClass,
+        )
+        val detailed = SpaceLayoutMutation.Rejected(
+            SpaceLayoutRejection.INVALID_OBJECT,
+            SpaceLayout.safeDefault(),
+            SpaceLayoutRejectionDetail.INSTANCE_OBJECT_MISMATCH,
+        )
+        assertEquals(SpaceLayoutRejectionDetail.INSTANCE_OBJECT_MISMATCH, detailed.detail)
+        val legacy = SpaceLayoutMutation.Rejected(SpaceLayoutRejection.INVALID_OBJECT, SpaceLayout.safeDefault())
+        assertNull(legacy.detail)
+        assertEquals(
+            SpaceLayoutRejection.UNKNOWN_WINDOW,
+            legacy.copy(SpaceLayoutRejection.UNKNOWN_WINDOW, SpaceLayout.safeDefault()).reason,
+        )
+    }
+
+    // Blind-review regressions (route 683)
+
+    @Test
+    fun reservedNamespaceEscapingSeparatesOwnTaggedWindowsFromCrossStateImpostors() {
+        val tagged = "${WorkspaceContainerId.CINEMA_PLAYER_PLANAR}:cut"
+        val source = "file:///sdcard/clip.mp4"
+        val ownState = WorkspaceState.initial().copy(
+            openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, tagged),
+            cinemaState = CinemaPlaybackState(positionMs = 2_400L, durationMs = 6_000L, sourceUrl = source),
+        )
+        val taggedObject = SpaceWorkspaceBridge.instanceObjectId(ownState, tagged)!!
+        val layout = SpaceWorkspaceBridge.captureInstanceLayout(ownState)
+        assertEquals(taggedObject, layout.window(tagged)?.objectId)
+
+        // Quadrant 1: the runtime only offers the base business object; the own tagged window stays.
+        val baseOnly = setOf(SpaceWorkspaceBridge.cinemaMediaObjectId(ownState.cinemaState)!!)
+        val sanitized = SpaceLayoutOps.sanitizeForObjects(layout, baseOnly)
+        assertEquals(1, sanitized.windows.size)
+        assertEquals(taggedObject, sanitized.window(tagged)?.objectId)
+
+        // Quadrant 2: another runtime whose raw business id is the instance-encoded string itself.
+        val mediaImpostor = SpaceWorkspaceBridge.cinemaMediaObjectId(
+            CinemaPlaybackState(sourceUrl = taggedObject.id),
+        )!!
+        val agentImpostor = SpaceWorkspaceBridge.agentObjectId(taggedObject.id)
+        for (impostor in listOf(mediaImpostor, agentImpostor)) {
+            assertTrue(impostor.id.startsWith(SpaceWorkspaceBridge.RAW_OBJECT_ID_PREFIX))
+            assertNotEquals(taggedObject.stableKey, impostor.stableKey)
+            assertNotEquals(SpaceWorkspaceBridge.baseObjectId(taggedObject).stableKey, impostor.stableKey)
+            assertEquals(taggedObject.id, SpaceWorkspaceBridge.baseObjectId(impostor).id)
+            assertTrue(SpaceLayoutOps.sanitizeForObjects(layout, setOf(impostor)).windows.isEmpty())
+        }
+        rejected(
+            SpaceLayoutOps.reopenWindow(layout, SpaceWindowInstanceId.parse(tagged)!!, mediaImpostor),
+            SpaceLayoutRejection.INVALID_OBJECT,
+            SpaceLayoutRejectionDetail.INSTANCE_IDENTITY_MISMATCH,
+        )
+
+        // No offline restore and no inherited progress for the impostor runtime.
+        val snapshot = SpaceLeaveSnapshotFactory.capture(
+            snapshotId = "leave-impostor",
+            trigger = SpaceLeaveTrigger.HOME,
+            sceneId = "scene:cave",
+            nowMs = 1_000L,
+            layout = layout,
+            playback = PlaybackCheckpoint(taggedObject, 2_400L, 6_000L, wasPlaying = true),
+        )
+        val restored = SpaceOfflineRestore.restore(snapshot, setOf(mediaImpostor))
+        assertTrue(restored.layout.windows.isEmpty())
+        assertNull(restored.playback)
+
+        // Quadrant 3: an escaped raw id on an untagged container is a plain business object.
+        val untagged = SpaceLayout(
+            windows = listOf(
+                BoundWindow(WorkspaceContainerId.MAIN_PLANAR, agentImpostor, WindowRect(100, 100, 640, 360)),
+            ),
+            primaryContainerId = WorkspaceContainerId.MAIN_PLANAR,
+        )
+        assertEquals(1, SpaceLayoutOps.sanitizeForObjects(untagged, setOf(agentImpostor)).windows.size)
+
+        // Quadrant 4: a legacy v1 tagged window carrying a bare unencoded object never comes back.
+        val legacy = SpaceLayout(
+            windows = listOf(
+                BoundWindow(tagged, SpaceWorkspaceBridge.cinemaMediaObjectId(ownState.cinemaState)!!, WindowRect(100, 100, 640, 360)),
+            ),
+            primaryContainerId = tagged,
+        )
+        assertTrue(SpaceLayoutOps.sanitizeForObjects(legacy, baseOnly).windows.isEmpty())
+    }
+
+    @Test
+    fun localMediaUrisRejectMalformedPercentEscapesAndInvisibleCodePoints() {
+        fun media(id: String): SpatialObjectId =
+            SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, SpaceWorkspaceBridge.SOURCE_CINEMA_URL, id)
+        for (malformed in listOf(
+            "file:///a%",
+            "file:///a%0",
+            "file:///a%GG",
+            "file:///a%zz",
+            "file:///a%2fx",
+            "file:///a%2F%2Fb",
+            "file:///a%5cb",
+            "file:///a/%2e%2e%2fb",
+            "file:///%2e%2e/secret",
+            "file:///%2e/a",
+            "file:///%00a",
+            "file:///%7Fa",
+            "file:///%C0%80",
+            "file:///%FF",
+            "content://media/a%2Fb",
+        )) {
+            assertFalse(malformed, media(malformed).isUsableMedia)
+            assertEquals(malformed, SpaceObjectResidency.REMOTE, media(malformed).residency)
+        }
+        for (invisible in listOf("file:///a\u200bb.mp4", "file:///a\u202eb.mp4", "file:///a\u3164b.mp4")) {
+            assertFalse(invisible, media(invisible).isUsableMedia)
+            assertEquals(invisible, SpaceObjectResidency.REMOTE, media(invisible).residency)
+        }
+        for (legal in listOf(
+            "file:///a%20b.mp4",
+            "content://media/external/video%3A42",
+            "file:///sdcard/clip.mp4?t=3",
+            "file:///sdcard/clip.mp4#frag",
+        )) {
+            assertTrue(legal, media(legal).isUsableMedia)
+            assertEquals(legal, SpaceObjectResidency.LOCAL, media(legal).residency)
+        }
+
+        // The same rules hold for a tagged instance binding and for capture/restore.
+        val tagged = "${WorkspaceContainerId.CINEMA_PLAYER_PLANAR}:cut"
+        val state = WorkspaceState.initial().copy(
+            openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, tagged),
+            cinemaState = CinemaPlaybackState(positionMs = 2_400L, durationMs = 6_000L, sourceUrl = "file:///a%2fb"),
+        )
+        val bound = SpaceWorkspaceBridge.instanceObjectId(state, tagged)!!
+        assertFalse(bound.isUsableMedia)
+        assertNull(SpaceWorkspaceBridge.capturePlayback(state))
+        val snapshot = SpaceWorkspaceBridge.captureInstanceSnapshot(state, "leave-bad-escape", SpaceLeaveTrigger.HOME, 1_000L)
+        assertNull(snapshot.playback)
+        assertNull(SpaceOfflineRestore.restore(snapshot, snapshot.layout.windows.map { it.objectId }.toSet()).playback)
+    }
+
+    @Test
+    fun structuralIdentitiesRejectEveryUnsafeCodePointClassAndLegacyContainers() {
+        val base = WorkspaceContainerId.AUX_LOG_PLANAR
+        for (unsafe in listOf(
+            "x\uD800",
+            "x\u0000",
+            "x\uDB40\uDC01",
+            "x\uDB40\uDC61",
+            "x\u2065",
+            "x\uE000",
+            "x\u034F",
+            "x\u20DD",
+            "x\u3164",
+        )) {
+            assertNull(unsafe, SpaceWindowInstanceId.parse("$base:$unsafe"))
+            assertNull(unsafe, SpaceWindowInstanceId.parse("$base$unsafe"))
+            assertThrows(IllegalArgumentException::class.java) { SpaceWindowInstanceId("dev", "scr", base, unsafe, 0L) }
+            assertThrows(IllegalArgumentException::class.java) { SpaceControlAuthority(objectId("o"), unsafe, 0L) }
+            assertThrows(IllegalArgumentException::class.java) { DroppedDecisionSummary(unsafe) }
+        }
+        // A legal surrogate pair is an ordinary character, never an unsafe identity.
+        assertTrue(SpaceWindowInstanceId.parse("$base:tag\uD83D\uDE00") != null)
+
+        // Colon-less legacy containers never survive a sanitize round-trip.
+        for (legacyContainer in listOf("x\u0000", "x z", "x\u200b")) {
+            val layout = SpaceLayout(
+                windows = listOf(BoundWindow(legacyContainer, objectId("o"), WindowRect(100, 100, 640, 360))),
+                primaryContainerId = legacyContainer,
+            )
+            assertTrue(
+                legacyContainer,
+                SpaceLayoutOps.sanitizeForObjects(layout, setOf(objectId("o"))).windows.isEmpty(),
+            )
+        }
+    }
+
+    @Test
+    fun malformedReservedNamespacesAndBlankBasesAreRejectedAtEveryEntryPoint() {
+        val prefix = SpaceWorkspaceBridge.INSTANCE_OBJECT_ID_PREFIX
+        val rawPrefix = SpaceWorkspaceBridge.RAW_OBJECT_ID_PREFIX
+        val tagged = "${WorkspaceContainerId.AUX_LOG_PLANAR}:cut"
+        val instance = SpaceWindowInstanceId.parse(tagged)!!
+        val tail = SpaceWorkspaceBridge.encodeInstanceId(instance)
+        for (id in listOf(
+            "$prefix|b=1: |$tail",
+            "$prefix|b=0:|$tail",
+            "$prefix|b=1:x|junk",
+            "$rawPrefix|b=1: ",
+            "$rawPrefix|b=1:x|junk",
+            "$rawPrefix|junk",
+        )) {
+            val crafted = objectId(id)
+            assertTrue(id, SpaceWorkspaceBridge.claimsInstanceNamespace(crafted))
+            assertNull(id, SpaceWorkspaceBridge.instanceOf(crafted))
+            assertEquals(id, SpaceWorkspaceBridge.baseObjectId(crafted).id)
+            assertFalse(id, isWellFormedObjectId(crafted))
+            val pristine = SpaceLayout.initial(objectId("p"))
+            rejected(
+                SpaceLayoutOps.reopenWindow(pristine, tagged, crafted),
+                SpaceLayoutRejection.INVALID_OBJECT,
+                SpaceLayoutRejectionDetail.INSTANCE_OBJECT_MISMATCH,
+            )
+            rejected(
+                SpaceLayoutOps.reopenWindow(pristine, instance, crafted),
+                SpaceLayoutRejection.INVALID_OBJECT,
+                SpaceLayoutRejectionDetail.INSTANCE_IDENTITY_MISMATCH,
+            )
+            val layout = SpaceLayout(
+                windows = listOf(BoundWindow(tagged, crafted, WindowRect(100, 100, 640, 360))),
+                primaryContainerId = tagged,
+            )
+            assertTrue(id, SpaceLayoutOps.sanitizeForObjects(layout, setOf(crafted)).windows.isEmpty())
+            val winged = applied(
+                SpaceLayoutOps.configureWing(pristine, WingSlotSide.LEFT, WingSlotModule.AGENT_QUEUE, crafted),
+            ).layout
+            assertNull(id, SpaceLayoutOps.sanitizeForObjects(winged, setOf(crafted)).wing(WingSlotSide.LEFT).objectId)
+            val snapshot = SpaceLeaveSnapshotFactory.capture(
+                snapshotId = "leave-malformed",
+                trigger = SpaceLeaveTrigger.HOME,
+                sceneId = "scene:cave",
+                nowMs = 1_000L,
+                layout = layout,
+                playback = PlaybackCheckpoint(crafted, 1L, 2L, wasPlaying = false),
+            )
+            assertNull(id, SpaceOfflineRestore.restore(snapshot, setOf(crafted)).playback)
+        }
+    }
+
+    @Test
+    fun capturePlaybackKeepsItsSingleArgumentDescriptorAndRefusesForeignLayouts() {
+        val method = SpaceWorkspaceBridge::class.java.getMethod("capturePlayback", WorkspaceState::class.java)
+        assertEquals(PlaybackCheckpoint::class.java, method.returnType)
+
+        val url = "https://media.example/a.mp4"
+        val cinema = WorkspaceContainerId.CINEMA_PLAYER_PLANAR
+        val state = WorkspaceState.initial().copy(
+            openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, cinema),
+            cinemaState = CinemaPlaybackState(positionMs = 1_200L, durationMs = 6_000L, sourceUrl = url),
+        )
+        val layout = SpaceWorkspaceBridge.captureLayout(state)
+        assertTrue(SpaceWorkspaceBridge.capturePlayback(state, layout) != null)
+        assertEquals(
+            SpaceWorkspaceBridge.capturePlayback(state, layout),
+            SpaceWorkspaceBridge.capturePlayback(state),
+        )
+
+        // Wrong source, wrong kind, empty window set and a stale single-window layout under a
+        // dual-cinema runtime all fail closed.
+        val wrongSource = layout.copy(
+            windows = layout.windows.map {
+                if (it.containerId == cinema) {
+                    it.copy(objectId = SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, "cinema-url", "file:///z"))
+                } else {
+                    it
+                }
+            },
+        )
+        assertNull(SpaceWorkspaceBridge.capturePlayback(state, wrongSource))
+        val wrongKind = layout.copy(
+            windows = layout.windows.map {
+                if (it.containerId == cinema) {
+                    it.copy(objectId = SpatialObjectId(SpatialObjectKind.DOCUMENT, "cinema-url", url))
+                } else {
+                    it
+                }
+            },
+        )
+        assertNull(SpaceWorkspaceBridge.capturePlayback(state, wrongKind))
+        val empty = layout.copy(windows = emptyList(), primaryContainerId = null, secondaryContainerId = null)
+        assertNull(SpaceWorkspaceBridge.capturePlayback(state, empty))
+        val dual = state.copy(openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, "$cinema:a", "$cinema:b"))
+        assertNull(SpaceWorkspaceBridge.capturePlayback(dual, layout))
+    }
+
+    @Test
+    fun rejectedCopyPreservesDetailAndIdentityIncludesIt() {
+        val layout = SpaceLayout.safeDefault()
+        val first = SpaceLayoutMutation.Rejected(
+            SpaceLayoutRejection.INVALID_OBJECT,
+            layout,
+            SpaceLayoutRejectionDetail.INSTANCE_OBJECT_MISMATCH,
+        )
+        val second = SpaceLayoutMutation.Rejected(
+            SpaceLayoutRejection.INVALID_OBJECT,
+            layout,
+            SpaceLayoutRejectionDetail.INSTANCE_IDENTITY_MISMATCH,
+        )
+        assertEquals(2, setOf(first, second).size)
+        assertNotEquals(first, second)
+        assertEquals(first, first.copy())
+        assertEquals(SpaceLayoutRejectionDetail.INSTANCE_OBJECT_MISMATCH, first.copy().detail)
+        assertEquals(
+            SpaceLayoutRejectionDetail.INSTANCE_IDENTITY_MISMATCH,
+            first.copyWithDetail(detail = SpaceLayoutRejectionDetail.INSTANCE_IDENTITY_MISMATCH).detail,
+        )
+        assertTrue(first.toString().contains("INSTANCE_OBJECT_MISMATCH"))
+        val (reason, observed) = first
+        assertEquals(SpaceLayoutRejection.INVALID_OBJECT, reason)
+        assertEquals(layout, observed)
+        assertTrue(SpaceLayoutMutation.Rejected::class.java.methods.none { it.name == "setDetail" })
+    }
+
+    // Blind-review regressions (route 721)
+
+    @Test
+    fun restoreLastClosedWindowSharesTheContainerStructureAndInstanceOwnershipCheck() {
+        val rect = WindowRect(100, 100, 640, 360)
+        val base = objectId("o")
+        val instance = SpaceWindowInstanceId.parse("${WorkspaceContainerId.AUX_LOG_PLANAR}:cut")!!
+        val other = SpaceWindowInstanceId.parse("${WorkspaceContainerId.AUX_LOG_PLANAR}:other")!!
+        val own = SpaceWorkspaceBridge.encodeInstanceObjectId(base, instance)
+        val foreign = SpaceWorkspaceBridge.encodeInstanceObjectId(base, other)
+        val instPrefix = SpaceWorkspaceBridge.INSTANCE_OBJECT_ID_PREFIX
+        val rawPrefix = SpaceWorkspaceBridge.RAW_OBJECT_ID_PREFIX
+        for ((containerId, id) in listOf(
+            "x\u0000" to base,
+            "x z" to base,
+            "x\u200b" to base,
+            "x\uD800" to base,
+            "x\uDB40\uDC01" to base,
+            instance.containerId to base,
+            instance.containerId to foreign,
+            WorkspaceContainerId.AUX_LOG_PLANAR to objectId(instPrefix),
+            WorkspaceContainerId.AUX_LOG_PLANAR to objectId(rawPrefix),
+            WorkspaceContainerId.AUX_LOG_PLANAR to objectId("$rawPrefix|b=1:\u200b"),
+        )) {
+            val layout = SpaceLayout(
+                windows = listOf(BoundWindow("main", objectId("p"), rect)),
+                primaryContainerId = "main",
+                closedWindows = listOf(ClosedWindowRecord(containerId, id, rect, wasSecondary = false)),
+            )
+            val available = setOf(objectId("p"), base, id, own)
+            val label = "$containerId/${id.id}"
+            assertFalse(label, SpaceLayoutOps.restoreLastClosedWindow(layout, available) is SpaceLayoutMutation.Applied)
+            rejected(
+                SpaceLayoutOps.restoreLastClosedWindow(layout, available),
+                SpaceLayoutRejection.NO_CLOSED_WINDOW,
+            )
+            assertTrue(label, SpaceLayoutOps.sanitizeForObjects(layout, available).closedWindows.isEmpty())
+        }
+
+        // The own instance binding of a legal tagged container still restores.
+        val legal = SpaceLayout(
+            windows = listOf(BoundWindow("main", objectId("p"), rect)),
+            primaryContainerId = "main",
+            closedWindows = listOf(ClosedWindowRecord(instance.containerId, own, rect, wasSecondary = false)),
+        )
+        val restored = applied(SpaceLayoutOps.restoreLastClosedWindow(legal, setOf(objectId("p"), base, own)))
+        assertEquals(instance.containerId, restored.restoredContainerId)
+    }
+
+    @Test
+    fun capturePlaybackRefusesForgedLayoutsAndUnsafeCinemaContainers() {
+        val url = "file:///a"
+        val cinema = WorkspaceContainerId.CINEMA_PLAYER_PLANAR
+        val rect = WindowRect(100, 100, 640, 360)
+        val media = SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, SpaceWorkspaceBridge.SOURCE_CINEMA_URL, url)
+        val state = WorkspaceState.initial().copy(
+            openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, cinema),
+            cinemaState = CinemaPlaybackState(positionMs = 1_200L, durationMs = 6_000L, sourceUrl = url),
+        )
+        fun layoutOf(containerId: String, bound: SpatialObjectId): SpaceLayout = SpaceLayout(
+            windows = listOf(
+                BoundWindow(WorkspaceContainerId.MAIN_PLANAR, objectId("main"), rect),
+                BoundWindow(containerId, bound, rect),
+            ),
+            primaryContainerId = WorkspaceContainerId.MAIN_PLANAR,
+            secondaryContainerId = containerId,
+        )
+        assertTrue(SpaceWorkspaceBridge.capturePlayback(state, layoutOf(cinema, media)) != null)
+
+        // 1. A layout whose structure does not hold.
+        val broken = layoutOf(cinema, media).copy(primaryContainerId = "ghost")
+        assertFalse(broken.isValidStructure)
+        assertNull(SpaceWorkspaceBridge.capturePlayback(state, broken))
+        // 2. An unparseable cinema container in the runtime state.
+        val unsafeState = state.copy(
+            openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, cinema, "$cinema:bad\u0000"),
+        )
+        assertNull(SpaceWorkspaceBridge.capturePlayback(unsafeState, layoutOf(cinema, media)))
+        // 3. A bare object on a tagged cinema window.
+        val tagged = "$cinema:cut"
+        val taggedState = state.copy(openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, tagged))
+        assertNull(SpaceWorkspaceBridge.capturePlayback(taggedState, layoutOf(tagged, media)))
+        // 4. Another source claiming the very same business id.
+        assertNull(SpaceWorkspaceBridge.capturePlayback(state, layoutOf(cinema, media.copy(source = "other-source"))))
+        // 5. A non-canonical manual `sw-raw/v1` wrapper around a plain business id.
+        val wrapped = media.copy(id = "${SpaceWorkspaceBridge.RAW_OBJECT_ID_PREFIX}|b=${url.length}:$url")
+        assertNull(SpaceWorkspaceBridge.capturePlayback(state, layoutOf(cinema, wrapped)))
+        // 6. A window bound to another instance's object.
+        val crossObject = SpaceWorkspaceBridge.encodeInstanceObjectId(media, SpaceWindowInstanceId.parse("$cinema:a")!!)
+        val crossState = state.copy(openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, "$cinema:b"))
+        assertNull(SpaceWorkspaceBridge.capturePlayback(crossState, layoutOf("$cinema:b", crossObject)))
+    }
+
+    @Test
+    fun reservedNamespaceDecodingRejectsNonCanonicalAndDangerousInnerIds() {
+        val instPrefix = SpaceWorkspaceBridge.INSTANCE_OBJECT_ID_PREFIX
+        val rawPrefix = SpaceWorkspaceBridge.RAW_OBJECT_ID_PREFIX
+        val instance = SpaceWindowInstanceId("dev", "scr", "base", "tag", 0L)
+        val tail = SpaceWorkspaceBridge.encodeInstanceId(instance)
+
+        // 1. A manual `sw-raw/v1` wrapper around a plain business id is not a canonical escape.
+        val plain = "file:///clip.mp4"
+        val wrappedId = "$rawPrefix|b=${plain.length}:$plain"
+        val wrapped = objectId(wrappedId)
+        assertNull(wrappedId, SpaceWorkspaceBridge.instanceOf(wrapped))
+        assertEquals(wrappedId, SpaceWorkspaceBridge.baseObjectId(wrapped).id)
+        assertFalse(wrappedId, SpaceWorkspaceBridge.isEscapedRawBusinessId(wrapped))
+        assertFalse(wrappedId, isWellFormedObjectId(wrapped))
+
+        // 2. An escape whose inner id carries an unsafe code point never unwraps.
+        for (inner in listOf("$instPrefix|\u200b", "$instPrefix|\u0000", "$instPrefix|\uD800")) {
+            val id = "$rawPrefix|b=${inner.length}:$inner"
+            assertNull(id, SpaceWorkspaceBridge.instanceOf(objectId(id)))
+            assertEquals(id, SpaceWorkspaceBridge.baseObjectId(objectId(id)).id)
+            assertFalse(id, SpaceWorkspaceBridge.isEscapedRawBusinessId(objectId(id)))
+        }
+
+        // 3. An instance encoding whose inner base id is unsafe or claims a reserved namespace
+        // without being escaped never decodes.
+        for (base in listOf("x\u200b", "x\u0000", "x\uD800")) {
+            val id = "$instPrefix|b=${base.length}:$base|$tail"
+            assertNull(id, SpaceWorkspaceBridge.instanceOf(objectId(id)))
+            assertEquals(id, SpaceWorkspaceBridge.baseObjectId(objectId(id)).id)
+        }
+        val unescapedInner = "$instPrefix|b=1:x|$tail"
+        val unescaped = "$instPrefix|b=${unescapedInner.length}:$unescapedInner|$tail"
+        assertNull(unescaped, SpaceWorkspaceBridge.instanceOf(objectId(unescaped)))
+        assertEquals(unescaped, SpaceWorkspaceBridge.baseObjectId(objectId(unescaped)).id)
+
+        // A properly escaped inner id still decodes to the very same instance.
+        val escapedInner = SpaceWorkspaceBridge.encodeRawBusinessId(unescapedInner)
+        val legal = "$instPrefix|b=${escapedInner.length}:$escapedInner|$tail"
+        assertEquals(instance, SpaceWorkspaceBridge.instanceOf(objectId(legal)))
+    }
+
+    @Test
+    fun contentAuthoritiesRejectMalformedEscapesAndSmuggledCodePoints() {
+        fun media(id: String): SpatialObjectId =
+            SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, SpaceWorkspaceBridge.SOURCE_CINEMA_URL, id)
+        val malformed = listOf(
+            "content://med%ia/clip.mp4",
+            "content://med%2/clip.mp4",
+            "content://%2F%2Fevil/clip.mp4",
+            "content://%2e%2e/clip.mp4",
+            "content://%00media/clip.mp4",
+            "content://%E2%80%8Bmedia/clip.mp4",
+            "content://%ED%A0%80media/clip.mp4",
+        )
+        for (uri in malformed) {
+            assertFalse(uri, media(uri).isUsableMedia)
+            assertEquals(uri, SpaceObjectResidency.REMOTE, media(uri).residency)
+        }
+        for (legal in listOf(
+            "content://media/clip.mp4",
+            "content://com.android.providers.media.documents/video/42",
+        )) {
+            assertTrue(legal, media(legal).isUsableMedia)
+            assertEquals(legal, SpaceObjectResidency.LOCAL, media(legal).residency)
+        }
+
+        // A malformed authority never yields a playback checkpoint.
+        val tagged = "${WorkspaceContainerId.CINEMA_PLAYER_PLANAR}:cut"
+        malformed.forEachIndexed { index, uri ->
+            val state = WorkspaceState.initial().copy(
+                openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, tagged),
+                cinemaState = CinemaPlaybackState(positionMs = 2_400L, durationMs = 6_000L, sourceUrl = uri),
+            )
+            assertNull(uri, SpaceWorkspaceBridge.capturePlayback(state))
+            val snapshot = SpaceWorkspaceBridge.captureInstanceSnapshot(
+                state,
+                "leave-authority-$index",
+                SpaceLeaveTrigger.HOME,
+                1_000L,
+            )
+            assertNull(uri, snapshot.playback)
+        }
+    }
+
+    @Test
+    fun reentryAndSceneSwitchDropMalformedSelectionsAndOrphanedCheckpoints() {
+        val malformed = objectId("${SpaceWorkspaceBridge.INSTANCE_OBJECT_ID_PREFIX}|b=1:x|junk")
+        val (snapshot, available) = sampleSnapshot()
+        val crafted = snapshot.copy(selectedObject = malformed)
+        val outcome = SpaceReentryEngine.reenter(
+            SpaceReentrySession(),
+            SpaceReentryRequest(crafted, ReentryAvailability.ONLINE, available + malformed, nowMs = 2_000L),
+        ).outcome
+        assertEquals(ReentryStatus.RESTORED, outcome.status)
+        assertNull(outcome.selectedObject)
+
+        val rect = WindowRect(100, 100, 640, 360)
+        val media = SpatialObjectId(SpatialObjectKind.MEDIA_ASSET, "cinema-url", "https://media.example/a.mp4")
+        val checkpoint = PlaybackCheckpoint(media, 1_200L, 6_000L, wasPlaying = true)
+        val tagged = "${WorkspaceContainerId.CINEMA_PLAYER_PLANAR}:cut"
+        val state = SpaceSceneState(activeSceneId = "scene:cave", layout = SpaceLayout.safeDefault()).copy(
+            preservedScenes = mapOf(
+                "tab:cinema" to PreservedSceneState(
+                    sceneId = "tab:cinema",
+                    layout = SpaceLayout(
+                        windows = listOf(BoundWindow(tagged, media, rect)),
+                        primaryContainerId = tagged,
+                    ),
+                    selectedObject = malformed,
+                    playback = checkpoint,
+                    pendingDecision = null,
+                ),
+            ),
+        )
+        // The tagged window carries a bare object, so sanitizing empties it and no checkpoint
+        // survives its own window.
+        val switched = SpaceSceneSwitch.switchScene(state, "tab:cinema", setOf(media, malformed))
+        assertTrue(switched.layout.windows.isEmpty())
+        assertNull(switched.selectedObject)
+        assertNull(switched.playback)
+
+        // The same checkpoint survives while its own window survives.
+        val kept = state.copy(
+            preservedScenes = mapOf(
+                "tab:cinema" to PreservedSceneState(
+                    sceneId = "tab:cinema",
+                    layout = SpaceLayout(
+                        windows = listOf(BoundWindow(WorkspaceContainerId.CINEMA_PLAYER_PLANAR, media, rect)),
+                        primaryContainerId = WorkspaceContainerId.CINEMA_PLAYER_PLANAR,
+                    ),
+                    selectedObject = media,
+                    playback = checkpoint,
+                    pendingDecision = null,
+                ),
+            ),
+        )
+        val keptSwitch = SpaceSceneSwitch.switchScene(kept, "tab:cinema", setOf(media))
+        assertEquals(1, keptSwitch.layout.windows.size)
+        assertEquals(media, keptSwitch.selectedObject)
+        assertEquals(checkpoint, keptSwitch.playback)
     }
 }

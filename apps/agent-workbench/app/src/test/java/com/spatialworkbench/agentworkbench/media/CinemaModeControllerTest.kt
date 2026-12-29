@@ -158,4 +158,103 @@ class CinemaModeControllerTest {
         assertEquals(work.openWindowIds, exited.state.openWindowIds)
         assertEquals(work.centerDeckModule, exited.state.centerDeckModule)
     }
+
+    @Test
+    fun tenCinemaRoundTripsPreservePlaybackPositionVolumeMuteAndNeverDuplicateThePlayerWindow() {
+        val work = workState()
+        var state = work
+        var modeState = CinemaModeState()
+
+        for (round in 0 until 10) {
+            val entered = CinemaModeController.enterCinema(state, modeState)
+            assertEquals("round $round mode", CinemaPresentationMode.CINEMA, entered.modeState.mode)
+            assertEquals(
+                "round $round single player window",
+                1,
+                entered.state.openWindowIds.count { it == WorkspaceContainerId.CINEMA_PLAYER_PLANAR },
+            )
+
+            val playback = entered.state.cinemaState.copy(
+                isPlaying = round % 2 == 0,
+                volume = if (round % 4 == 0) 0f else 0.1f * round,
+                positionMs = 3_000L * round + 500L,
+                durationMs = 60_000L,
+                theaterDimming = round % 2 == 0,
+                sourceUrl = if (round % 2 == 0) "content://docs/a.mp4" else "content://docs/b.mp4",
+                activeTitle = if (round % 2 == 0) "a.mp4" else "b.mp4",
+            )
+            val inCinema = WorkspaceReducer.reduce(
+                entered.state,
+                WorkspaceAction.UpdateCinemaState { playback },
+            )
+            assertEquals("round $round in-cinema playback", playback, inCinema.cinemaState)
+
+            val exited = CinemaModeController.exitCinema(inCinema, entered.modeState)
+            assertEquals("round $round exit mode", CinemaPresentationMode.WINDOW, exited.modeState.mode)
+            assertNull("round $round saved layout", exited.modeState.savedLayout)
+            assertEquals("round $round playback", playback, exited.state.cinemaState)
+            assertEquals(
+                "round $round position",
+                playback.positionMs,
+                exited.state.cinemaState.positionMs,
+            )
+            assertEquals("round $round volume", playback.volume, exited.state.cinemaState.volume, 0.0001f)
+            assertEquals("round $round windows", work.openWindowIds, exited.state.openWindowIds)
+            assertEquals("round $round deck", work.centerDeckModule, exited.state.centerDeckModule)
+            assertEquals("round $round left wing", work.leftWingVisible, exited.state.leftWingVisible)
+            assertEquals("round $round right wing", work.rightWingVisible, exited.state.rightWingVisible)
+            assertEquals(
+                "round $round single player window after exit",
+                1,
+                exited.state.openWindowIds.count { it == WorkspaceContainerId.CINEMA_PLAYER_PLANAR },
+            )
+
+            state = exited.state
+            modeState = exited.modeState
+        }
+
+        // Cold restart of the final round: the persisted snapshot keeps origin, position, volume.
+        val saved = CinemaPlaybackMapping.savedFromPlayback(state.cinemaState)
+        assertNotNull(saved)
+        val decoded = SavedPlaybackCodec.decode(SavedPlaybackCodec.encode(saved!!))
+        assertNotNull(decoded)
+        assertEquals(MediaSourceKind.LOCAL_DOCUMENT, decoded!!.source.kind)
+        assertEquals(state.cinemaState.positionMs, decoded.positionMs)
+        assertEquals(state.cinemaState.volume, decoded.volume, 0.0001f)
+        val handoff = MediaReviewHandoff.from(decoded, versionId = "v10")
+        assertEquals(MediaOriginKind.LOCAL_USER_DOCUMENT, handoff.originKind)
+        assertTrue(
+            MediaReviewHandoff.positionWithinTolerance(
+                state.cinemaState.positionMs,
+                handoff.positionMs,
+            ),
+        )
+    }
+
+    @Test
+    fun layoutSnapshotNeverCapturesPlaybackAndExitKeepsTheLatestPlayback() {
+        val work = workState()
+        val entered = CinemaModeController.enterCinema(work)
+        val snapshot = entered.modeState.savedLayout!!
+
+        val advanced = entered.state.cinemaState.copy(
+            isPlaying = true,
+            volume = 0f,
+            positionMs = 48_000L,
+            durationMs = 60_000L,
+        )
+        val inCinema = WorkspaceReducer.reduce(
+            entered.state,
+            WorkspaceAction.UpdateCinemaState { advanced },
+        )
+        val exited = CinemaModeController.exitCinema(inCinema, entered.modeState)
+
+        assertEquals(advanced, exited.state.cinemaState)
+        assertEquals(48_000L, exited.state.cinemaState.positionMs)
+        assertEquals(0f, exited.state.cinemaState.volume, 0.0001f)
+        assertTrue(exited.state.cinemaState.isPlaying)
+        assertEquals(snapshot.openWindowIds, exited.state.openWindowIds)
+        assertEquals(snapshot.centerDeckModule, exited.state.centerDeckModule)
+        assertEquals(snapshot.activeWindowTopology, exited.state.activeWindowTopology)
+    }
 }

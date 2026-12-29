@@ -252,6 +252,26 @@ sealed interface LocalMediaValidationOutcome {
 }
 
 object CinemaPlaybackMapping {
+    /**
+     * Single clamping rule for playback positions: never negative, and never past a known
+     * duration. An unknown duration (`<= 0`) only enforces the lower bound so a position
+     * restored before the backend reports its duration is not silently truncated to zero.
+     */
+    fun clampPosition(positionMs: Long, durationMs: Long): Long {
+        val lowerBounded = positionMs.coerceAtLeast(0L)
+        return if (durationMs > 0L) lowerBounded.coerceAtMost(durationMs) else lowerBounded
+    }
+
+    /**
+     * Volume clamp that also survives non-finite input. `Float.NaN.coerceIn(0f, 1f)` still
+     * returns `NaN`, which would serialize as `null` and make a persisted snapshot undecodable,
+     * so `NaN`/`Infinity` fall back to a valid volume (muted by default) instead.
+     */
+    fun clampVolume(value: Float, fallback: Float = 0f): Float {
+        val safeFallback = if (fallback.isFinite()) fallback.coerceIn(0f, 1f) else 0f
+        return if (value.isFinite()) value.coerceIn(0f, 1f) else safeFallback
+    }
+
     fun sourceFromUrl(sourceUrl: String, activeTitle: String): MediaSource? {
         val trimmed = sourceUrl.trim()
         return when {
@@ -276,9 +296,9 @@ object CinemaPlaybackMapping {
         source: MediaSource,
     ): SavedPlaybackState = SavedPlaybackState(
         source = source,
-        positionMs = playback.positionMs.coerceAtLeast(0L),
+        positionMs = clampPosition(playback.positionMs, playback.durationMs.coerceAtLeast(0L)),
         durationMs = playback.durationMs.coerceAtLeast(0L),
-        volume = playback.volume.coerceIn(0f, 1f),
+        volume = clampVolume(playback.volume),
         isPlaying = playback.isPlaying,
         theaterDimming = playback.theaterDimming,
         audioDuckingEnabled = playback.audioDuckingEnabled,
@@ -295,15 +315,123 @@ object CinemaPlaybackMapping {
         isPlaying: Boolean = false,
     ): CinemaPlaybackState = CinemaPlaybackState(
         isPlaying = isPlaying,
-        volume = saved.volume.coerceIn(0f, 1f),
+        volume = clampVolume(saved.volume),
         aspectRatio = saved.aspectRatio,
         theaterDimming = saved.theaterDimming,
         audioDuckingEnabled = saved.audioDuckingEnabled,
-        positionMs = saved.positionMs.coerceAtLeast(0L),
+        positionMs = clampPosition(saved.positionMs, saved.durationMs.coerceAtLeast(0L)),
         durationMs = saved.durationMs.coerceAtLeast(0L),
         sourceUrl = saved.source.location,
         activeTitle = activeTitleFor(saved.source),
     )
+}
+
+/**
+ * Origin classification for handoff to the local review workspace.
+ *
+ * [LOCAL_SYNTHETIC] is the built-in demo asset only. A user-selected authorized `content://`
+ * document is always [LOCAL_USER_DOCUMENT]; the two must never be reported interchangeably, so a
+ * synthetic demo path can never be presented as a real user-owned video and vice versa.
+ */
+enum class MediaOriginKind(val wireId: String) {
+    LOCAL_SYNTHETIC("local_synthetic"),
+    LOCAL_USER_DOCUMENT("local_user_document"),
+    NETWORK_URL("network_url"),
+}
+
+object MediaOriginMapping {
+    fun originKindOf(source: MediaSource): MediaOriginKind = when (source) {
+        MediaSource.BuiltInDemo -> MediaOriginKind.LOCAL_SYNTHETIC
+        is MediaSource.LocalDocument -> MediaOriginKind.LOCAL_USER_DOCUMENT
+        is MediaSource.NetworkUrl -> MediaOriginKind.NETWORK_URL
+    }
+
+    fun isSyntheticDemo(source: MediaSource): Boolean =
+        originKindOf(source) == MediaOriginKind.LOCAL_SYNTHETIC
+
+    fun isUserSelectedLocal(source: MediaSource): Boolean =
+        originKindOf(source) == MediaOriginKind.LOCAL_USER_DOCUMENT
+}
+
+/**
+ * Normalized content-area region (0..1 on both axes, origin top-left) that a review annotation
+ * can point at. Invalid or out-of-bounds rectangles are rejected instead of clamped so a
+ * handoff never carries a silently distorted region.
+ */
+data class MediaContentRegion(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+) {
+    val width: Float get() = right - left
+    val height: Float get() = bottom - top
+
+    val isValid: Boolean
+        get() = left.isFinite() && top.isFinite() && right.isFinite() && bottom.isFinite() &&
+            left >= 0f && top >= 0f && right <= 1f && bottom <= 1f &&
+            right > left && bottom > top
+
+    companion object {
+        fun validatedOrNull(
+            left: Float,
+            top: Float,
+            right: Float,
+            bottom: Float,
+        ): MediaContentRegion? = MediaContentRegion(left, top, right, bottom).takeIf { it.isValid }
+    }
+}
+
+/**
+ * Pure handoff snapshot from playback to the local review workspace: origin, version, duration,
+ * position and content region. It carries a display label only — never a raw `content://` URI —
+ * so the review side can register a version without receiving private document locations.
+ */
+data class MediaReviewHandoff(
+    val originKind: MediaOriginKind,
+    val sourceLabel: String,
+    val versionId: String?,
+    val durationMs: Long,
+    val positionMs: Long,
+    val isPaused: Boolean,
+    val contentRegion: MediaContentRegion?,
+) {
+    companion object {
+        /** Contractual position tolerance for restore/cold-restart round trips. */
+        const val POSITION_TOLERANCE_MS: Long = 1_000L
+
+        fun positionWithinTolerance(expectedMs: Long, actualMs: Long): Boolean =
+            kotlin.math.abs(expectedMs - actualMs) <= POSITION_TOLERANCE_MS
+
+        fun from(
+            source: MediaSource,
+            playback: CinemaPlaybackState,
+            versionId: String? = null,
+            contentRegion: MediaContentRegion? = null,
+        ): MediaReviewHandoff {
+            val duration = playback.durationMs.coerceAtLeast(0L)
+            return MediaReviewHandoff(
+                originKind = MediaOriginMapping.originKindOf(source),
+                sourceLabel = CinemaPlaybackMapping.activeTitleFor(source),
+                versionId = versionId?.trim()?.takeIf { it.isNotEmpty() },
+                durationMs = duration,
+                positionMs = CinemaPlaybackMapping.clampPosition(playback.positionMs, duration),
+                isPaused = !playback.isPlaying,
+                contentRegion = contentRegion?.takeIf { it.isValid },
+            )
+        }
+
+        fun from(
+            saved: SavedPlaybackState,
+            versionId: String? = null,
+            contentRegion: MediaContentRegion? = null,
+        ): MediaReviewHandoff = from(
+            source = saved.source,
+            playback = CinemaPlaybackMapping.playbackFromSaved(saved, isPlaying = saved.isPlaying),
+            versionId = versionId,
+            contentRegion = contentRegion,
+        )
+    }
 }
 
 /**
@@ -327,9 +455,15 @@ object SavedPlaybackCodec {
             put("sourceLocation", source.location)
             put("sourceDisplayName", source.displayName)
             put("sourceMimeType", (source as? MediaSource.LocalDocument)?.mimeType.orEmpty())
-            put("positionMs", saved.positionMs.coerceAtLeast(0L))
+            put(
+                "positionMs",
+                CinemaPlaybackMapping.clampPosition(
+                    saved.positionMs,
+                    saved.durationMs.coerceAtLeast(0L),
+                ),
+            )
             put("durationMs", saved.durationMs.coerceAtLeast(0L))
-            put("volume", saved.volume.coerceIn(0f, 1f).toDouble())
+            put("volume", CinemaPlaybackMapping.clampVolume(saved.volume).toDouble())
             put("isPlaying", saved.isPlaying)
             put("theaterDimming", saved.theaterDimming)
             put("audioDuckingEnabled", saved.audioDuckingEnabled)
@@ -369,11 +503,12 @@ object SavedPlaybackCodec {
         val aspectName = obj.str("aspectRatio") ?: return null
         val aspectRatio = CinemaAspectRatio.entries.firstOrNull { it.name == aspectName } ?: return null
         if (!position.isFinite() || !duration.isFinite() || !volume.isFinite()) return null
+        val durationMs = duration.toLong().coerceAtLeast(0L)
         return SavedPlaybackState(
             source = source,
-            positionMs = position.toLong().coerceAtLeast(0L),
-            durationMs = duration.toLong().coerceAtLeast(0L),
-            volume = volume.toFloat().coerceIn(0f, 1f),
+            positionMs = CinemaPlaybackMapping.clampPosition(position.toLong(), durationMs),
+            durationMs = durationMs,
+            volume = CinemaPlaybackMapping.clampVolume(volume.toFloat()),
             isPlaying = isPlaying,
             theaterDimming = theaterDimming,
             audioDuckingEnabled = audioDucking,

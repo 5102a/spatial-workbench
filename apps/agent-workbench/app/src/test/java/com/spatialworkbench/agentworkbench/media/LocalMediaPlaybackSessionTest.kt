@@ -937,6 +937,743 @@ class LocalMediaPlaybackSessionTest {
             assertEquals(0, syncBackend.createdPlayerCount)
         }
     }
+
+    @Test
+    fun revokedLocalAccessStopsPlaybackClearsPendingStateAndNeverReadsAgain() {
+        val backend = FakePlaybackBackend()
+        val store = InMemoryPlaybackStore()
+        val session = CinemaMediaSession(backend, store)
+        session.attachSurface("cinema_window", "surface")
+        session.selectLocalMedia(
+            LocalMediaPickResult.Authorized("content://docs/a.mp4", "a.mp4", "video/mp4"),
+        )
+        session.onBackendPrepared(60_000L)
+        session.seekTo(20_000L)
+        assertTrue(backend.isPlaying)
+
+        var validated: String? = null
+        val revoked = session.revalidateLocalAccess { uri ->
+            validated = uri
+            false
+        }
+
+        assertEquals("content://docs/a.mp4", validated)
+        assertEquals(PlaybackStatus.ERROR, revoked.status)
+        assertEquals(LocalMediaSelectionError.PERMISSION_DENIED, revoked.selection.error)
+        assertTrue(revoked.selection.canRetry)
+        assertTrue(revoked.selection.canExit)
+        assertFalse(revoked.playback.isPlaying)
+        assertFalse(backend.isPlaying)
+        assertEquals(0, backend.audioOutputCount)
+        assertFalse(revoked.errorMessage.orEmpty().contains("://"))
+        assertTrue(revoked.selection.detail.orEmpty().contains("authorized"))
+        val setSourceCount = backend.setSourceCalls.size
+        val prepareCount = backend.prepareCalls
+        val seekCount = backend.seekCalls.size
+        val startCount = backend.startCount
+
+        // Failed-closed session: no seek, no resume, no re-prepare and no late prepared callback
+        // may touch the backend again.
+        assertEquals(revoked, session.seekTo(30_000L))
+        assertEquals(revoked, session.seekBy(1_000L))
+        assertEquals(revoked, session.resume { true })
+        assertEquals(revoked, session.togglePlayPause { true })
+        session.ensurePrepared()
+        session.prepareCurrentSource()
+        assertEquals(revoked, session.current())
+        assertEquals(revoked, session.onBackendPrepared(60_000L))
+        assertEquals(setSourceCount, backend.setSourceCalls.size)
+        assertEquals(prepareCount, backend.prepareCalls)
+        assertEquals(seekCount, backend.seekCalls.size)
+        assertEquals(startCount, backend.startCount)
+        assertFalse(backend.isPlaying)
+
+        // Re-checking an authorized URI never clears the rejection on its own.
+        assertEquals(revoked, session.revalidateLocalAccess { true })
+
+        // Only an explicit new authorized selection leaves the failed-closed state.
+        val reselected = session.selectLocalMedia(
+            LocalMediaPickResult.Authorized("content://docs/b.mp4", "b.mp4", "video/mp4"),
+        )
+        assertEquals(PlaybackStatus.PREPARING, reselected.status)
+        assertNull(reselected.selection.error)
+        assertEquals(setSourceCount + 1, backend.setSourceCalls.size)
+    }
+
+    @Test
+    fun revokedLocalAccessDuringAnInFlightPrepareDropsThePendingSeek() {
+        val backend = FakePlaybackBackend()
+        val saved = SavedPlaybackState(
+            source = MediaSource.LocalDocument("content://docs/a.mp4", "a.mp4", "video/mp4"),
+            positionMs = 20_000L,
+            durationMs = 60_000L,
+            volume = 0.5f,
+            isPlaying = false,
+            theaterDimming = true,
+            audioDuckingEnabled = true,
+            aspectRatio = CinemaAspectRatio.WIDESCREEN_16_9,
+        )
+        val session = CinemaMediaSession(backend, InMemoryPlaybackStore().apply { this.saved = saved })
+        session.attachSurface("cinema_window", "surface")
+        session.restoreSaved { true }
+        assertEquals(1, backend.prepareCalls)
+
+        val revoked = session.revalidateLocalAccess { false }
+        assertEquals(PlaybackStatus.ERROR, revoked.status)
+        assertEquals(LocalMediaSelectionError.PERMISSION_DENIED, revoked.selection.error)
+
+        val late = session.onBackendPrepared(60_000L)
+        assertEquals(revoked, late)
+        assertTrue(backend.seekCalls.isEmpty())
+        assertEquals(0, backend.startCount)
+        assertFalse(backend.isPlaying)
+    }
+
+    @Test
+    fun staleBackendCallbacksForAPreviousSourceNeverTouchTheNewSource() {
+        val backend = FakePlaybackBackend()
+        val session = CinemaMediaSession(backend, InMemoryPlaybackStore())
+        session.attachSurface("cinema_window", "surface")
+        val sourceA = MediaSource.LocalDocument("content://docs/a.mp4", "a.mp4", "video/mp4")
+        session.selectLocalMedia(
+            LocalMediaPickResult.Authorized(sourceA.uri, sourceA.displayName, sourceA.mimeType),
+        )
+        session.onBackendPrepared(60_000L, sourceA)
+        session.seekTo(20_000L)
+        session.pause()
+
+        val sourceB = MediaSource.LocalDocument("content://docs/b.mp4", "b.mp4", "video/mp4")
+        val switching = session.selectLocalMedia(
+            LocalMediaPickResult.Authorized(sourceB.uri, sourceB.displayName, sourceB.mimeType),
+        )
+        assertEquals(PlaybackStatus.PREPARING, switching.status)
+        assertEquals(sourceB, switching.source)
+        assertEquals(0L, switching.playback.positionMs)
+        val seekCount = backend.seekCalls.size
+        val startCount = backend.startCount
+
+        val stalePrepared = session.onBackendPrepared(60_000L, sourceA)
+        assertEquals(switching, stalePrepared)
+        assertFalse(backend.isPlaying)
+        assertEquals(seekCount, backend.seekCalls.size)
+        assertEquals(startCount, backend.startCount)
+
+        val staleError = session.onBackendError("boom", sourceA)
+        assertEquals(switching, staleError)
+        assertNull(staleError.selection.error)
+
+        val preparedB = session.onBackendPrepared(90_000L, sourceB)
+        assertEquals(PlaybackStatus.PLAYING, preparedB.status)
+        assertEquals(90_000L, preparedB.playback.durationMs)
+        assertEquals(0L, preparedB.playback.positionMs)
+        assertEquals(seekCount, backend.seekCalls.size)
+        assertEquals(sourceB, backend.setSourceCalls.last())
+    }
+
+    @Test
+    fun cancellingDuringAnInFlightPrepareKeepsSourcePendingSeekAndBackendCalls() {
+        val backend = FakePlaybackBackend()
+        val saved = SavedPlaybackState(
+            source = MediaSource.LocalDocument("content://docs/a.mp4", "a.mp4", "video/mp4"),
+            positionMs = 20_000L,
+            durationMs = 60_000L,
+            volume = 0.5f,
+            isPlaying = false,
+            theaterDimming = true,
+            audioDuckingEnabled = true,
+            aspectRatio = CinemaAspectRatio.WIDESCREEN_16_9,
+        )
+        val session = CinemaMediaSession(backend, InMemoryPlaybackStore().apply { this.saved = saved })
+        session.attachSurface("cinema_window", "surface")
+        val restoring = session.restoreSaved { true }
+        val setSourceCount = backend.setSourceCalls.size
+        val prepareCount = backend.prepareCalls
+
+        val cancelled = session.selectLocalMedia(LocalMediaPickResult.Cancelled)
+
+        assertEquals(restoring.source, cancelled.source)
+        assertEquals(restoring.playback, cancelled.playback)
+        assertNull(cancelled.selection.error)
+        assertEquals(setSourceCount, backend.setSourceCalls.size)
+        assertEquals(prepareCount, backend.prepareCalls)
+        assertTrue(backend.seekCalls.isEmpty())
+
+        val prepared = session.onBackendPrepared(60_000L, restoring.source)
+        assertEquals(MediaSourceKind.LOCAL_DOCUMENT, prepared.source.kind)
+        assertEquals(20_000L, prepared.playback.positionMs)
+        assertEquals(listOf(20_000L), backend.seekCalls)
+        assertEquals(restoring.source, backend.setSourceCalls.last())
+    }
+
+    @Test
+    fun cancellingASecondPickNeverOverwritesTheAuthorizedSourceOrItsPosition() {
+        val backend = FakePlaybackBackend()
+        val session = CinemaMediaSession(backend, InMemoryPlaybackStore())
+        session.attachSurface("cinema_window", "surface")
+        session.selectLocalMedia(
+            LocalMediaPickResult.Authorized("content://docs/a.mp4", "a.mp4", "video/mp4"),
+        )
+        session.onBackendPrepared(60_000L)
+        session.seekTo(15_000L)
+        session.pause()
+        val before = session.current()
+
+        val retrying = session.retrySelection()
+        assertTrue(retrying.selection.inProgress)
+
+        val cancelled = session.selectLocalMedia(LocalMediaPickResult.Cancelled)
+
+        assertFalse(cancelled.selection.inProgress)
+        assertEquals(before.source, cancelled.source)
+        assertEquals(before.playback, cancelled.playback)
+        assertEquals(15_000L, cancelled.playback.positionMs)
+        assertEquals(1, backend.setSourceCalls.size)
+        assertEquals(1, backend.prepareCalls)
+        assertEquals(listOf(15_000L), backend.seekCalls)
+    }
+
+    @Test
+    fun tenRoundsOfSourceSwitchSurfaceSwapAndColdRestartKeepPositionVolumeMuteAndSinglePlayback() {
+        val picks = listOf(
+            LocalMediaPickResult.Authorized("content://docs/a.mp4", "a.mp4", "video/mp4"),
+            LocalMediaPickResult.Authorized("content://docs/b.mp4", "b.mp4", "video/mp4"),
+        )
+        val store = InMemoryPlaybackStore()
+        var backend = FakePlaybackBackend()
+        var session = CinemaMediaSession(backend, store)
+        session.attachSurface("cinema_window", "surface-window")
+
+        for (round in 0 until 10) {
+            val duration = 60_000L + round * 1_000L
+            val expectedPosition = 5_000L + round * 3_000L
+            val volume = if (round % 3 == 0) 0f else 0.25f + round * 0.05f
+
+            val selected = session.selectLocalMedia(picks[round % 2])
+            assertEquals("round $round status", PlaybackStatus.PREPARING, selected.status)
+            assertFalse("round $round must not double-play", backend.isPlaying)
+            assertEquals("round $round single player", 1, backend.createdPlayerCount)
+            assertTrue("round $round single audio output", backend.audioOutputCount <= 1)
+
+            val prepared = session.onBackendPrepared(duration, selected.source)
+            assertEquals("round $round prepared", PlaybackStatus.PLAYING, prepared.status)
+            assertEquals("round $round prepared audio", 1, backend.audioOutputCount)
+            session.seekTo(expectedPosition)
+            session.setVolume(volume)
+
+            // Cinema <-> window surface swap must move the surface, never the player or position.
+            val beforeSwap = session.current()
+            session.attachSurface("cinema_embedded", "surface-embedded")
+            val afterEnter = session.detachSurface("cinema_window")
+            assertEquals("round $round swap owner", "cinema_embedded", afterEnter.activeSurfaceOwner)
+            assertEquals("round $round swap position", beforeSwap.playback.positionMs, afterEnter.playback.positionMs)
+            assertEquals("round $round swap volume", volume, afterEnter.playback.volume, 0.0001f)
+            assertEquals("round $round swap player", 1, backend.createdPlayerCount)
+            assertTrue("round $round swap audio", backend.audioOutputCount <= 1)
+
+            backend.simulatePosition(expectedPosition + 500L)
+            val snapshot = session.saveSnapshot()
+            assertEquals("round $round snapshot kind", MediaSourceKind.LOCAL_DOCUMENT, snapshot.source.kind)
+            assertEquals("round $round snapshot volume", volume, snapshot.volume, 0.0001f)
+
+            // Cold restart: a brand new session and backend restore only the persisted snapshot.
+            val coldBackend = FakePlaybackBackend()
+            val coldSession = CinemaMediaSession(coldBackend, store)
+            coldSession.attachSurface("cinema_window", "surface-window")
+            val restored = coldSession.restoreSaved { true }
+            assertEquals("round $round restored kind", MediaSourceKind.LOCAL_DOCUMENT, restored.source.kind)
+            assertEquals("round $round restored position", expectedPosition + 500L, restored.playback.positionMs)
+            assertEquals("round $round restored volume", volume, restored.playback.volume, 0.0001f)
+            assertEquals("round $round restored duration", duration, restored.playback.durationMs)
+            assertFalse("round $round restored playback", restored.playback.isPlaying)
+
+            val coldPrepared = coldSession.onBackendPrepared(duration, restored.source)
+            assertEquals("round $round cold position", expectedPosition + 500L, coldPrepared.playback.positionMs)
+            assertTrue(
+                "round $round tolerance",
+                MediaReviewHandoff.positionWithinTolerance(
+                    expectedPosition + 500L,
+                    coldPrepared.playback.positionMs,
+                ),
+            )
+            assertEquals("round $round cold player", 1, coldBackend.createdPlayerCount)
+            assertEquals("round $round cold start", 0, coldBackend.startCount)
+            assertFalse("round $round cold backend", coldBackend.isPlaying)
+            assertEquals("round $round cold volume", volume, coldBackend.volumeCalls.last(), 0.0001f)
+            assertTrue("round $round cold audio", coldBackend.audioOutputCount <= 1)
+
+            backend = coldBackend
+            session = coldSession
+        }
+    }
+
+    @Test
+    fun positionsAreClampedToDurationOnCaptureSeekAndRestore() {
+        val backend = FakePlaybackBackend()
+        val store = InMemoryPlaybackStore()
+        val session = CinemaMediaSession(backend, store)
+        session.attachSurface("cinema_window", "surface")
+        session.selectLocalMedia(
+            LocalMediaPickResult.Authorized("content://docs/a.mp4", "a.mp4", "video/mp4"),
+        )
+        session.onBackendPrepared(60_000L)
+
+        assertEquals(60_000L, session.seekTo(90_000L).playback.positionMs)
+        assertEquals(0L, session.seekTo(-5_000L).playback.positionMs)
+        assertEquals(listOf(60_000L, 0L), backend.seekCalls)
+
+        backend.simulatePosition(120_000L)
+        assertEquals(60_000L, session.samplePosition().playback.positionMs)
+        assertEquals(60_000L, session.saveSnapshot().positionMs)
+
+        val restoredBackend = FakePlaybackBackend()
+        val restored = CinemaMediaSession(restoredBackend, store)
+        restored.attachSurface("cinema_window", "surface")
+        val restoredState = restored.restoreSaved { true }
+        assertEquals(60_000L, restoredState.playback.positionMs)
+        assertEquals(60_000L, restoredState.playback.durationMs)
+        val restoredPrepared = restored.onBackendPrepared(60_000L, restoredState.source)
+        assertEquals(60_000L, restoredPrepared.playback.positionMs)
+        assertEquals(listOf(60_000L), restoredBackend.seekCalls)
+    }
+
+    @Test
+    fun reviewHandoffSeparatesSyntheticDemoFromUserSelectedLocalDocuments() {
+        val local = MediaSource.LocalDocument("content://docs/a.mp4", "a.mp4", "video/mp4")
+        val localHandoff = MediaReviewHandoff.from(
+            source = local,
+            playback = CinemaPlaybackState(
+                isPlaying = true,
+                positionMs = 20_000L,
+                durationMs = 60_000L,
+                volume = 0.4f,
+                sourceUrl = local.uri,
+                activeTitle = local.displayName,
+            ),
+            versionId = "v2",
+        )
+        assertEquals(MediaOriginKind.LOCAL_USER_DOCUMENT, localHandoff.originKind)
+        assertTrue(MediaOriginMapping.isUserSelectedLocal(local))
+        assertFalse(MediaOriginMapping.isSyntheticDemo(local))
+        assertEquals("v2", localHandoff.versionId)
+        assertEquals(20_000L, localHandoff.positionMs)
+        assertEquals(60_000L, localHandoff.durationMs)
+        assertFalse(localHandoff.isPaused)
+        assertNull(localHandoff.contentRegion)
+        assertEquals("a.mp4", localHandoff.sourceLabel)
+        assertFalse(localHandoff.sourceLabel.contains("content://"))
+
+        val demoHandoff = MediaReviewHandoff.from(MediaSource.BuiltInDemo, CinemaPlaybackState())
+        assertEquals(MediaOriginKind.LOCAL_SYNTHETIC, demoHandoff.originKind)
+        assertTrue(MediaOriginMapping.isSyntheticDemo(MediaSource.BuiltInDemo))
+        assertFalse(MediaOriginMapping.isUserSelectedLocal(MediaSource.BuiltInDemo))
+        assertNull(demoHandoff.versionId)
+
+        val networkHandoff = MediaReviewHandoff.from(
+            MediaSource.NetworkUrl("https://example.com/a.mp4"),
+            CinemaPlaybackState(),
+        )
+        assertEquals(MediaOriginKind.NETWORK_URL, networkHandoff.originKind)
+
+        val region = MediaContentRegion.validatedOrNull(0.1f, 0.2f, 0.5f, 0.6f)
+        assertNotNull(region)
+        val clamped = MediaReviewHandoff.from(
+            source = local,
+            playback = CinemaPlaybackState(positionMs = 90_000L, durationMs = 60_000L),
+            contentRegion = region,
+        )
+        assertEquals(60_000L, clamped.positionMs)
+        assertEquals(region, clamped.contentRegion)
+        assertFalse(clamped.isPaused)
+
+        assertNull(MediaContentRegion.validatedOrNull(0.5f, 0.2f, 0.1f, 0.6f))
+        assertNull(MediaContentRegion.validatedOrNull(-0.1f, 0f, 0.5f, 0.5f))
+        assertNull(MediaContentRegion.validatedOrNull(0f, 0f, 1.5f, 0.5f))
+        assertNull(MediaContentRegion.validatedOrNull(0f, 0f, Float.NaN, 0.5f))
+        assertNull(
+            MediaReviewHandoff.from(
+                source = local,
+                playback = CinemaPlaybackState(),
+                contentRegion = MediaContentRegion(0.9f, 0.9f, 0.1f, 0.1f),
+            ).contentRegion,
+        )
+    }
+
+    @Test
+    fun rejectedOrCancelledSecondPickDuringAnInFlightPrepareNeverDropsTheOriginalPreparedCallback() {
+        val backend = FakePlaybackBackend()
+        val session = CinemaMediaSession(backend, InMemoryPlaybackStore())
+        session.attachSurface("cinema_window", "surface")
+        val sourceA = MediaSource.LocalDocument("content://docs/a.mp4", "a.mp4", "video/mp4")
+        val selecting = session.selectLocalMedia(
+            LocalMediaPickResult.Authorized(sourceA.uri, sourceA.displayName, sourceA.mimeType),
+        )
+        assertEquals(PlaybackStatus.PREPARING, selecting.status)
+        val setSourceCount = backend.setSourceCalls.size
+        val prepareCount = backend.prepareCalls
+
+        // A second pick that fails must not disturb the in-flight prepare of the authorized A.
+        val denied = session.selectLocalMedia(LocalMediaPickResult.PermissionDenied("read permission denied"))
+        assertEquals(LocalMediaSelectionError.PERMISSION_DENIED, denied.selection.error)
+        assertEquals(sourceA, denied.source)
+        assertEquals(PlaybackStatus.PREPARING, denied.status)
+
+        val unsupported = session.selectLocalMedia(
+            LocalMediaPickResult.UnsupportedFormat("image/png", "photo.png"),
+        )
+        assertEquals(LocalMediaSelectionError.UNSUPPORTED_FORMAT, unsupported.selection.error)
+        assertEquals(sourceA, unsupported.source)
+
+        val cancelled = session.selectLocalMedia(LocalMediaPickResult.Cancelled)
+        assertEquals(sourceA, cancelled.source)
+        assertEquals(PlaybackStatus.PREPARING, cancelled.status)
+        assertEquals(setSourceCount, backend.setSourceCalls.size)
+        assertEquals(prepareCount, backend.prepareCalls)
+        assertEquals(0, backend.startCount)
+        assertFalse(backend.isPlaying)
+
+        // Production wiring calls onBackendPrepared without a source token: A's callback must
+        // still be accepted instead of leaving the session stuck in PREPARING forever.
+        val prepared = session.onBackendPrepared(60_000L)
+        assertEquals(PlaybackStatus.PLAYING, prepared.status)
+        assertEquals(60_000L, prepared.playback.durationMs)
+        assertEquals(sourceA, prepared.source)
+        assertTrue(backend.isPlaying)
+        assertEquals(1, backend.startCount)
+        assertEquals(setSourceCount, backend.setSourceCalls.size)
+        assertEquals(prepareCount, backend.prepareCalls)
+
+        // A candidate that was rejected never became the session source: its late callback is stale.
+        val staleB = MediaSource.LocalDocument("content://docs/b.mp4", "b.mp4", "video/mp4")
+        val stale = session.onBackendPrepared(30_000L, staleB)
+        assertEquals(prepared, stale)
+        assertEquals(60_000L, stale.playback.durationMs)
+        assertEquals(sourceA, backend.setSourceCalls.last())
+
+        // A rejected candidate must not freeze the controls of the still-authorized A.
+        val seeked = session.seekTo(20_000L)
+        assertEquals(20_000L, seeked.playback.positionMs)
+        assertEquals(listOf(20_000L), backend.seekCalls)
+    }
+
+    @Test
+    fun rejectedSecondPickWhileTheOriginalSourceIsPlayingKeepsItsPreparedStateAndControls() {
+        val backend = FakePlaybackBackend()
+        val session = CinemaMediaSession(backend, InMemoryPlaybackStore())
+        session.attachSurface("cinema_window", "surface")
+        val sourceA = MediaSource.LocalDocument("content://docs/a.mp4", "a.mp4", "video/mp4")
+        session.selectLocalMedia(
+            LocalMediaPickResult.Authorized(sourceA.uri, sourceA.displayName, sourceA.mimeType),
+        )
+        session.onBackendPrepared(60_000L, sourceA)
+        session.seekTo(10_000L)
+
+        val denied = session.selectLocalMedia(LocalMediaPickResult.UriUnreadable("cannot open uri"))
+        assertEquals(LocalMediaSelectionError.URI_UNREADABLE, denied.selection.error)
+        assertEquals(sourceA, denied.source)
+
+        val seeked = session.seekTo(25_000L)
+        assertEquals(25_000L, seeked.playback.positionMs)
+        assertEquals(listOf(10_000L, 25_000L), backend.seekCalls)
+
+        // A source that was never selected can still not hijack the running session.
+        val stale = session.onBackendPrepared(30_000L, MediaSource.NetworkUrl("https://example.com/b.mp4"))
+        assertEquals(60_000L, stale.playback.durationMs)
+        assertEquals(sourceA, stale.source)
+    }
+
+    @Test
+    fun failedClosedSessionsStillDropLatePreparedCallbacksAfterACandidateRejection() {
+        val backend = FakePlaybackBackend()
+        val session = CinemaMediaSession(backend, InMemoryPlaybackStore())
+        session.attachSurface("cinema_window", "surface")
+        session.selectLocalMedia(
+            LocalMediaPickResult.Authorized("content://docs/a.mp4", "a.mp4", "video/mp4"),
+        )
+        session.onBackendPrepared(60_000L)
+
+        val revoked = session.revalidateLocalAccess { false }
+        assertEquals(PlaybackStatus.ERROR, revoked.status)
+
+        val rejectedPick = session.selectLocalMedia(LocalMediaPickResult.PermissionDenied("denied"))
+        assertEquals(LocalMediaSelectionError.PERMISSION_DENIED, rejectedPick.selection.error)
+
+        // Revocation of the active source keeps failing closed: no revive from a late callback.
+        assertEquals(rejectedPick, session.onBackendPrepared(60_000L))
+        assertEquals(rejectedPick, session.seekTo(20_000L))
+        assertEquals(rejectedPick, session.current())
+        assertEquals(1, backend.startCount)
+        assertFalse(backend.isPlaying)
+    }
+
+    @Test
+    fun revokedLocalAccessDuringPreparingAndReadyBlocksResumeAndTogglePlayPause() {
+        val entries = listOf<
+            Pair<String, (CinemaMediaSession, (String) -> Boolean) -> CinemaMediaState>,
+        >(
+            "resume" to { session, validate -> session.resume(validate) },
+            "togglePlayPause" to { session, validate -> session.togglePlayPause(validate) },
+        )
+        for ((label, play) in entries) {
+            // PREPARING -> pause() -> backendPrepared is false; a revoked resume must fail closed.
+            val preparingBackend = FakePlaybackBackend()
+            val preparingSession = CinemaMediaSession(preparingBackend, InMemoryPlaybackStore())
+            preparingSession.attachSurface("cinema_window", "surface")
+            preparingSession.selectLocalMedia(
+                LocalMediaPickResult.Authorized("content://docs/a.mp4", "a.mp4", "video/mp4"),
+            )
+            preparingSession.pause()
+            val preparingState = preparingSession.current()
+            assertEquals("$label preparing status", PlaybackStatus.PAUSED, preparingState.status)
+            val preparingStartBefore = preparingBackend.startCount
+            val preparingPrepared = play(preparingSession) { false }
+            assertEquals("$label preparing revoked", PlaybackStatus.ERROR, preparingPrepared.status)
+            assertEquals(
+                "$label preparing error",
+                LocalMediaSelectionError.PERMISSION_DENIED,
+                preparingPrepared.selection.error,
+            )
+            assertFalse("$label preparing play flag", preparingPrepared.playback.isPlaying)
+            assertEquals("$label preparing start", preparingStartBefore, preparingBackend.startCount)
+            assertFalse("$label preparing backend", preparingBackend.isPlaying)
+
+            // READY after restore with backendPrepared still false; revoked play must fail closed.
+            val readyBackend = FakePlaybackBackend()
+            val saved = SavedPlaybackState(
+                source = MediaSource.LocalDocument("content://docs/a.mp4", "a.mp4", "video/mp4"),
+                positionMs = 15_000L,
+                durationMs = 60_000L,
+                volume = 0.5f,
+                isPlaying = false,
+                theaterDimming = true,
+                audioDuckingEnabled = true,
+                aspectRatio = CinemaAspectRatio.WIDESCREEN_16_9,
+            )
+            val readySession = CinemaMediaSession(
+                readyBackend,
+                InMemoryPlaybackStore().apply { this.saved = saved },
+            )
+            readySession.attachSurface("cinema_window", "surface")
+            val restored = readySession.restoreSaved { true }
+            assertEquals("$label ready status", PlaybackStatus.READY, restored.status)
+            val readySetSourceBefore = readyBackend.setSourceCalls.size
+            val readyPrepareBefore = readyBackend.prepareCalls
+            val readyStartBefore = readyBackend.startCount
+            var validatedUri: String? = null
+
+            val rejected = play(readySession) { uri ->
+                validatedUri = uri
+                false
+            }
+
+            assertEquals("$label ready validated uri", "content://docs/a.mp4", validatedUri)
+            assertEquals("$label ready revoked", PlaybackStatus.ERROR, rejected.status)
+            assertEquals(
+                "$label ready error",
+                LocalMediaSelectionError.PERMISSION_DENIED,
+                rejected.selection.error,
+            )
+            assertFalse("$label ready play flag", rejected.playback.isPlaying)
+            assertEquals("$label ready setSource", readySetSourceBefore, readyBackend.setSourceCalls.size)
+            assertEquals("$label ready prepare", readyPrepareBefore, readyBackend.prepareCalls)
+            assertEquals("$label ready start", readyStartBefore, readyBackend.startCount)
+            assertFalse("$label ready backend", readyBackend.isPlaying)
+        }
+    }
+
+    @Test
+    fun invalidSavedNetworkUrlNeverInterruptsAnActiveSourceButFailsClosedWhenIdle() {
+        val invalidSaved = SavedPlaybackState(
+            source = MediaSource.NetworkUrl("file:///sdcard/secret.mp4"),
+            positionMs = 10_000L,
+            durationMs = 60_000L,
+            volume = 0.5f,
+            isPlaying = false,
+            theaterDimming = true,
+            audioDuckingEnabled = true,
+            aspectRatio = CinemaAspectRatio.WIDESCREEN_16_9,
+        )
+
+        // Active playing local source: rejected restore must keep playback untouched.
+        val activeBackend = FakePlaybackBackend()
+        val activeSession = CinemaMediaSession(activeBackend, InMemoryPlaybackStore())
+        activeSession.attachSurface("cinema_window", "surface")
+        val sourceA = MediaSource.LocalDocument("content://docs/a.mp4", "a.mp4", "video/mp4")
+        activeSession.selectLocalMedia(
+            LocalMediaPickResult.Authorized(sourceA.uri, sourceA.displayName, sourceA.mimeType),
+        )
+        activeSession.onBackendPrepared(60_000L, sourceA)
+        activeSession.seekTo(12_000L)
+        val before = activeSession.current()
+        val setSourceBefore = activeBackend.setSourceCalls.size
+        val prepareBefore = activeBackend.prepareCalls
+
+        val rejected = activeSession.restoreFromSaved(invalidSaved)
+
+        assertEquals(sourceA, rejected.source)
+        assertEquals(before.playback, rejected.playback)
+        assertEquals(PlaybackStatus.PLAYING, rejected.status)
+        assertEquals(LocalMediaSelectionError.INVALID_URI, rejected.selection.error)
+        assertNull(rejected.errorMessage)
+        assertTrue(activeBackend.isPlaying)
+        assertEquals(setSourceBefore, activeBackend.setSourceCalls.size)
+        assertEquals(prepareBefore, activeBackend.prepareCalls)
+
+        // Idle session with no active source: fails closed into ERROR without touching backend.
+        val idleBackend = FakePlaybackBackend()
+        val idleSession = CinemaMediaSession(idleBackend, InMemoryPlaybackStore())
+        val idleRejected = idleSession.restoreFromSaved(invalidSaved)
+        assertEquals(PlaybackStatus.ERROR, idleRejected.status)
+        assertEquals(LocalMediaSelectionError.INVALID_URI, idleRejected.selection.error)
+        assertNotNull(idleRejected.errorMessage)
+        assertTrue(idleBackend.setSourceCalls.isEmpty())
+        assertEquals(0, idleBackend.prepareCalls)
+        assertEquals(idleRejected, idleSession.onBackendPrepared(60_000L))
+        assertFalse(idleBackend.isPlaying)
+    }
+
+    @Test
+    fun restorePrepareFailureStaysErrorInsteadOfBeingOverwrittenToReady() {
+        val backend = FakePlaybackBackend(prepareFailure = IllegalStateException("decode failed"))
+        val saved = SavedPlaybackState(
+            source = MediaSource.LocalDocument("content://docs/a.mp4", "a.mp4", "video/mp4"),
+            positionMs = 15_000L,
+            durationMs = 60_000L,
+            volume = 0.5f,
+            isPlaying = false,
+            theaterDimming = true,
+            audioDuckingEnabled = true,
+            aspectRatio = CinemaAspectRatio.WIDESCREEN_16_9,
+        )
+        val session = CinemaMediaSession(backend, InMemoryPlaybackStore().apply { this.saved = saved })
+
+        val failed = session.restoreSaved { true }
+
+        assertEquals(PlaybackStatus.ERROR, failed.status)
+        assertNotNull(failed.selection.error)
+        assertEquals(failed, session.onBackendPrepared(60_000L))
+    }
+
+    @Test
+    fun secondPickRejectedDuringPrepareThenDismissedStillAcceptsThePreparedCallback() {
+        val backend = FakePlaybackBackend()
+        val session = CinemaMediaSession(backend, InMemoryPlaybackStore())
+        session.attachSurface("cinema_window", "surface")
+        val sourceA = MediaSource.LocalDocument("content://docs/a.mp4", "a.mp4", "video/mp4")
+        session.selectLocalMedia(
+            LocalMediaPickResult.Authorized(sourceA.uri, sourceA.displayName, sourceA.mimeType),
+        )
+        val denied = session.selectLocalMedia(LocalMediaPickResult.PermissionDenied("denied"))
+        assertEquals(PlaybackStatus.PREPARING, denied.status)
+        assertEquals(LocalMediaSelectionError.PERMISSION_DENIED, denied.selection.error)
+
+        val dismissed = session.dismissSelectionError()
+        assertNull(dismissed.selection.error)
+        assertEquals(PlaybackStatus.PREPARING, dismissed.status)
+        assertEquals(sourceA, dismissed.source)
+
+        val prepared = session.onBackendPrepared(60_000L)
+        assertEquals(PlaybackStatus.PLAYING, prepared.status)
+        assertTrue(prepared.playback.isPlaying)
+        assertNull(prepared.selection.error)
+        assertEquals(sourceA, prepared.source)
+        assertTrue(backend.isPlaying)
+        assertEquals(1, backend.startCount)
+    }
+
+    @Test
+    fun switchingSourceWhilePlayingPausesBackendBeforeSettingTheNewSource() {
+        val backend = FakePlaybackBackend()
+        val session = CinemaMediaSession(backend, InMemoryPlaybackStore())
+        session.attachSurface("cinema_window", "surface")
+        val sourceA = MediaSource.LocalDocument("content://docs/a.mp4", "a.mp4", "video/mp4")
+        val sourceB = MediaSource.LocalDocument("content://docs/b.mp4", "b.mp4", "video/mp4")
+        session.selectLocalMedia(
+            LocalMediaPickResult.Authorized(sourceA.uri, sourceA.displayName, sourceA.mimeType),
+        )
+        session.onBackendPrepared(60_000L, sourceA)
+        assertTrue(backend.isPlaying)
+        backend.events.clear()
+
+        val switching = session.selectLocalMedia(
+            LocalMediaPickResult.Authorized(sourceB.uri, sourceB.displayName, sourceB.mimeType),
+        )
+
+        assertEquals(sourceB, switching.source)
+        assertEquals(PlaybackStatus.PREPARING, switching.status)
+        assertFalse(backend.isPlaying)
+        val pauseIndex = backend.events.indexOf("pause")
+        val setSourceIndex = backend.events.indexOf("setSource")
+        assertTrue("pause must be called while switching: ${backend.events}", pauseIndex >= 0)
+        assertTrue("setSource must be called while switching: ${backend.events}", setSourceIndex >= 0)
+        assertTrue("pause must precede setSource: ${backend.events}", pauseIndex < setSourceIndex)
+    }
+
+    @Test
+    fun revokedLocalAccessBlocksExternalPlaySyncFromPausedAndReadyStates() {
+        // PAUSED with backendPrepared=true: same source, isPlaying=false -> true must fail closed.
+        val pausedBackend = FakePlaybackBackend()
+        val pausedSession = CinemaMediaSession(pausedBackend, InMemoryPlaybackStore())
+        pausedSession.attachSurface("cinema_window", "surface")
+        val sourceA = MediaSource.LocalDocument("content://docs/a.mp4", "a.mp4", "video/mp4")
+        pausedSession.selectLocalMedia(
+            LocalMediaPickResult.Authorized(sourceA.uri, sourceA.displayName, sourceA.mimeType),
+        )
+        pausedSession.onBackendPrepared(60_000L, sourceA)
+        pausedSession.pause()
+        val pausedBefore = pausedSession.current()
+        assertEquals(PlaybackStatus.PAUSED, pausedBefore.status)
+        assertFalse(pausedBefore.playback.isPlaying)
+        val pausedStartBefore = pausedBackend.startCount
+
+        val pausedRevoked = pausedSession.syncFromWorkspace(
+            pausedBefore.playback.copy(isPlaying = true),
+        ) { false }
+
+        assertEquals(PlaybackStatus.ERROR, pausedRevoked.status)
+        assertEquals(LocalMediaSelectionError.PERMISSION_DENIED, pausedRevoked.selection.error)
+        assertFalse(pausedRevoked.playback.isPlaying)
+        assertEquals(pausedStartBefore, pausedBackend.startCount)
+        assertFalse(pausedBackend.isPlaying)
+        val pausedLate = pausedSession.onBackendPrepared(60_000L, sourceA)
+        assertEquals(pausedRevoked, pausedLate)
+        assertEquals(pausedStartBefore, pausedBackend.startCount)
+        assertFalse(pausedBackend.isPlaying)
+
+        // READY with backendPrepared=false (restored snapshot): same source must also fail closed.
+        val readyBackend = FakePlaybackBackend()
+        val saved = SavedPlaybackState(
+            source = sourceA,
+            positionMs = 15_000L,
+            durationMs = 60_000L,
+            volume = 0.5f,
+            isPlaying = false,
+            theaterDimming = true,
+            audioDuckingEnabled = true,
+            aspectRatio = CinemaAspectRatio.WIDESCREEN_16_9,
+        )
+        val readySession = CinemaMediaSession(
+            readyBackend,
+            InMemoryPlaybackStore().apply { this.saved = saved },
+        )
+        readySession.attachSurface("cinema_window", "surface")
+        val readyBefore = readySession.restoreSaved { true }
+        assertEquals(PlaybackStatus.READY, readyBefore.status)
+        val readyStartBefore = readyBackend.startCount
+
+        val readyRevoked = readySession.syncFromWorkspace(
+            readyBefore.playback.copy(isPlaying = true),
+        ) { false }
+
+        assertEquals(PlaybackStatus.ERROR, readyRevoked.status)
+        assertEquals(LocalMediaSelectionError.PERMISSION_DENIED, readyRevoked.selection.error)
+        assertFalse(readyRevoked.playback.isPlaying)
+        assertEquals(readyStartBefore, readyBackend.startCount)
+        assertFalse(readyBackend.isPlaying)
+        val readyLate = readySession.onBackendPrepared(60_000L, sourceA)
+        assertEquals(readyRevoked, readyLate)
+        assertEquals(readyStartBefore, readyBackend.startCount)
+        assertFalse(readyBackend.isPlaying)
+    }
 }
 
 private class InMemoryPlaybackStore : PlaybackPositionStore {
@@ -953,7 +1690,9 @@ private class InMemoryPlaybackStore : PlaybackPositionStore {
     }
 }
 
-private class FakePlaybackBackend : PlaybackBackend {
+private class FakePlaybackBackend(
+    private val prepareFailure: Throwable? = null,
+) : PlaybackBackend {
     override var createdPlayerCount: Int = 0
         private set
     override var isPlaying: Boolean = false
@@ -965,6 +1704,7 @@ private class FakePlaybackBackend : PlaybackBackend {
     override val audioOutputCount: Int
         get() = if (isPlaying) 1 else 0
 
+    val events = mutableListOf<String>()
     val setSourceCalls = mutableListOf<MediaSource>()
     val seekCalls = mutableListOf<Long>()
     val volumeCalls = mutableListOf<Float>()
@@ -980,6 +1720,7 @@ private class FakePlaybackBackend : PlaybackBackend {
     private var source: MediaSource? = null
 
     override fun setSource(source: MediaSource) {
+        events += "setSource"
         if (this.source == null) createdPlayerCount = 1
         this.source = source
         setSourceCalls += source
@@ -990,11 +1731,14 @@ private class FakePlaybackBackend : PlaybackBackend {
     }
 
     override fun prepare() {
+        events += "prepare"
+        if (prepareFailure != null) throw prepareFailure
         prepareCalls += 1
         prepared = true
     }
 
     override fun start() {
+        events += "start"
         if (prepared) {
             isPlaying = true
             startCount += 1
@@ -1002,6 +1746,7 @@ private class FakePlaybackBackend : PlaybackBackend {
     }
 
     override fun pause() {
+        events += "pause"
         if (isPlaying) pauseCount += 1
         isPlaying = false
     }

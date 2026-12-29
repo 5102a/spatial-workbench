@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentos.invalid/contracts/decision-receipt/v1/decision-receipt.v1.schema.json",
+  "title": "decision-receipt/v1 - AgentOS decision receipt over correlation E",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "contract", "receipt_id", "correlation", "issued_at", "expires_at", "status", "revoked_at", "provenance", "digest", "decision"],
+  "properties": {
+    "schema_version": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/schema_version"},
+    "contract": {"const": "decision-receipt/v1"},
+    "receipt_id": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/identifier"},
+    "correlation": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/correlation"},
+    "issued_at": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/rfc3339"},
+    "expires_at": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/rfc3339"},
+    "status": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/status"},
+    "revoked_at": {"oneOf": [{"type": "null"}, {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/rfc3339"}]},
+    "provenance": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/provenance"},
+    "digest": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/sha256"},
+    "decision": {"$ref": "#/$defs/decision"}
+  },
+  "$defs": {
+    "safe_text": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/safe_text"},
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["client", "model", "effort", "pool", "vendor", "no_extra_charge", "wallet"],
+      "properties": {
+        "client": {"enum": ["codex", "agy"]},
+        "model": {"enum": ["gpt-6.3-astra", "gemini-4-neon", "gemini-helium"]},
+        "effort": {"enum": ["medium", "high", "xhigh", "max"]},
+        "pool": {"enum": ["codex", "agy"]},
+        "vendor": {"enum": ["openai", "google"]},
+        "no_extra_charge": {"const": true},
+        "wallet": {"const": false}
+      },
+      "oneOf": [
+        {"properties": {"client": {"const": "codex"}, "model": {"const": "gpt-6.3-astra"}, "pool": {"const": "codex"}, "vendor": {"const": "openai"}}},
+        {"properties": {"client": {"const": "agy"}, "model": {"enum": ["gemini-4-neon", "gemini-helium"]}, "pool": {"const": "agy"}, "vendor": {"const": "google"}, "effort": {"enum": ["medium", "high", "xhigh"]}}}
+      ]
+    },
+    "refusal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "detail"],
+      "properties": {
+        "code": {"enum": [
+          "hold", "wait", "partial", "policy", "quota_or_policy", "unsupported_kind",
+          "unverified_pair", "author_or_vendor", "external_checks", "worktree_unauthorized",
+          "admission_shortfall", "not_single", "seat_mismatch", "invalid_window",
+          "broker_unverified", "revoked", "expired", "unknown_version", "privacy_leak"
+        ]},
+        "detail": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/safe_text"}]}
+      }
+    },
+    "recommendation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "basis"],
+      "properties": {
+        "status": {"enum": ["recommended", "conditional", "alternative_only", "incompatible", "hold"]},
+        "basis": {"enum": ["screened", "packet", "conditional", "alternative", "none"]}
+      }
+    },
+    "admission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "shortfall"],
+      "properties": {
+        "status": {"enum": ["admitted", "rejected", "wait"]},
+        "shortfall": {"type": "integer", "minimum": 0, "maximum": 8}
+      }
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["recommendation", "admission", "execution_allowed", "execution_blockers", "binding", "refusal_reasons"],
+      "properties": {
+        "recommendation": {"$ref": "#/$defs/recommendation"},
+        "admission": {"$ref": "#/$defs/admission"},
+        "execution_allowed": {"type": "boolean"},
+        "execution_blockers": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/safe_text"}},
+        "binding": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/binding"}]},
+        "refusal_reasons": {"type": "array", "items": {"$ref": "#/$defs/refusal"}}
+      },
+      "allOf": [
+        {"if": {"required": ["execution_allowed"], "properties": {"execution_allowed": {"const": true}}},
+         "then": {"properties": {
+           "admission": {"properties": {"status": {"const": "admitted"}, "shortfall": {"const": 0}}},
+           "execution_blockers": {"maxItems": 0},
+           "binding": {"$ref": "#/$defs/binding"},
+           "refusal_reasons": {"maxItems": 0}
+         }}},
+        {"if": {"required": ["admission"], "properties": {"admission": {"required": ["status"], "properties": {"status": {"enum": ["rejected", "wait"]}}}}},
+         "then": {"properties": {
+           "execution_allowed": {"const": false},
+           "binding": {"type": "null"},
+           "refusal_reasons": {"minItems": 1}
+         }}}
+      ]
+    }
+  }
+}

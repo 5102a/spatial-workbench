@@ -1,0 +1,145 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentos.invalid/contracts/resource-lease/v1/resource-lease.v1.schema.json",
+  "title": "resource-lease/v1 - AgentOS managed local resource lease over correlation E",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "contract",
+    "receipt_id",
+    "correlation",
+    "issued_at",
+    "expires_at",
+    "status",
+    "revoked_at",
+    "provenance",
+    "digest",
+    "lease"
+  ],
+  "properties": {
+    "schema_version": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/schema_version"},
+    "contract": {"const": "resource-lease/v1"},
+    "receipt_id": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/identifier"},
+    "correlation": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/correlation"},
+    "issued_at": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/rfc3339"},
+    "expires_at": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/rfc3339"},
+    "status": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/status"},
+    "revoked_at": {"oneOf": [{"type": "null"}, {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/rfc3339"}]},
+    "provenance": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/provenance"},
+    "digest": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/sha256"},
+    "lease": {"$ref": "#/$defs/lease"}
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["lease"],
+        "properties": {"lease": {"required": ["state"], "properties": {"state": {"const": "revoked"}}}}
+      },
+      "then": {
+        "properties": {
+          "status": {"const": "revoked"},
+          "revoked_at": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/rfc3339"},
+          "lease": {"properties": {"released_at": {"type": "null"}}}
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["lease"],
+        "properties": {"lease": {"required": ["state"], "properties": {"state": {"enum": ["active", "released", "expired"]}}}}
+      },
+      "then": {
+        "properties": {
+          "status": {"const": "active"},
+          "revoked_at": {"type": "null"}
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["lease"],
+        "properties": {"lease": {"required": ["state"], "properties": {"state": {"enum": ["active", "expired"]}}}}
+      },
+      "then": {
+        "properties": {
+          "lease": {
+            "properties": {
+              "released_at": {"type": "null"}
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["lease"],
+        "properties": {"lease": {"required": ["state"], "properties": {"state": {"const": "released"}}}}
+      },
+      "then": {
+        "properties": {
+          "lease": {
+            "properties": {
+              "released_at": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/rfc3339"}
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "safe_text": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/safe_text"},
+    "identifier": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/identifier"},
+    "rfc3339": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/rfc3339"},
+    "sha256": {"$ref": "https://agentos.invalid/contracts/common/correlation-v1.schema.json#/$defs/sha256"},
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resource_type", "resource_id", "exclusive", "holder"],
+      "properties": {
+        "resource_type": {
+          "enum": ["local_build_slot", "local_simulator", "local_device", "local_workspace_lock"]
+        },
+        "resource_id": {"$ref": "#/$defs/identifier"},
+        "exclusive": {"type": "boolean"},
+        "holder": {"$ref": "#/$defs/identifier"}
+      }
+    },
+    "lease": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lease_id",
+        "scope",
+        "fencing_token",
+        "generation",
+        "ttl_seconds",
+        "acquired_at",
+        "idempotency_key",
+        "state",
+        "released_at",
+        "decision_receipt_id",
+        "grants_sdk_permission"
+      ],
+      "properties": {
+        "lease_id": {"$ref": "#/$defs/identifier"},
+        "scope": {"$ref": "#/$defs/scope"},
+        "fencing_token": {"type": "integer", "minimum": 1, "maximum": 1000000000},
+        "generation": {"type": "integer", "minimum": 1, "maximum": 1000000000},
+        "ttl_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+        "acquired_at": {"$ref": "#/$defs/rfc3339"},
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9._:-]*$"
+        },
+        "state": {"enum": ["active", "released", "expired", "revoked"]},
+        "released_at": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/rfc3339"}]},
+        "decision_receipt_id": {"$ref": "#/$defs/identifier"},
+        "grants_sdk_permission": {"type": "boolean", "const": false},
+        "reason": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/safe_text"}]}
+      }
+    }
+  }
+}

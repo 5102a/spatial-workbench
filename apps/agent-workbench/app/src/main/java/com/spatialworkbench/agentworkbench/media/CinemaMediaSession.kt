@@ -21,6 +21,14 @@ class CinemaMediaSession(
     private var pendingSeekMs: Long? = null
     private var attentionNeeded = false
     private var reminderAttentionNeeded = false
+
+    /**
+     * True only when the *active* source itself became unauthorized or errored: revoked grant,
+     * unauthorized restore/resume, backend failure or prepare failure. A rejected or cancelled
+     * candidate pick never sets this, so it can never drop the in-flight prepare callback of the
+     * still-authorized source or freeze that source's controls.
+     */
+    private var sourceInvalidated = false
     private val duckingFactor = CinemaReminderPolicy(duckFactor = reminderDuckFactor).effectiveDuckFactor
 
     fun current(): CinemaMediaState = state
@@ -87,6 +95,7 @@ class CinemaMediaSession(
         val failedClosed = state.status == PlaybackStatus.ERROR ||
             (state.status == PlaybackStatus.IDLE && state.selection.error != null)
         if (failedClosed) {
+            sourceInvalidated = false
             state = state.copy(
                 source = MediaSource.BuiltInDemo,
                 playback = state.playback.copy(
@@ -103,7 +112,7 @@ class CinemaMediaSession(
         } else {
             state = state.copy(
                 selection = LocalMediaSelectionState(),
-                errorMessage = if (state.status == PlaybackStatus.ERROR) null else state.errorMessage,
+                errorMessage = null,
             )
         }
         notifyState()
@@ -187,6 +196,12 @@ class CinemaMediaSession(
 
     fun resume(validateLocal: (String) -> Boolean): CinemaMediaState {
         if (state.selection.error != null || state.status == PlaybackStatus.ERROR) return state
+        // A local document may be revoked while PREPARING, READY or paused with the backend no
+        // longer flagged prepared; every non-IDLE resume revalidates before touching playback.
+        if (state.status != PlaybackStatus.IDLE) {
+            val revalidated = revalidateLocalAccess(validateLocal)
+            if (revalidated.selection.error != null) return revalidated
+        }
         if (state.playback.isPlaying && backendPrepared) return state
         state = state.copy(playback = state.playback.copy(isPlaying = true))
         when {
@@ -203,8 +218,11 @@ class CinemaMediaSession(
     }
 
     fun seekTo(positionMs: Long): CinemaMediaState {
-        val max = state.playback.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
-        val clamped = positionMs.coerceIn(0L, max)
+        // A failed-closed session must never re-arm a pending seek or touch the backend: an
+        // unauthorized or errored active source may only be replaced by an explicit new selection.
+        // A rejected candidate pick must never freeze the controls of the active source.
+        if (sourceInvalidated || state.status == PlaybackStatus.ERROR) return state
+        val clamped = CinemaPlaybackMapping.clampPosition(positionMs, state.playback.durationMs)
         state = state.copy(playback = state.playback.copy(positionMs = clamped))
         if (backendPrepared) {
             runCatching { backend.seekTo(clamped) }
@@ -216,10 +234,38 @@ class CinemaMediaSession(
         return state
     }
 
+    /**
+     * Re-checks authorization for the active local document. A SAF grant can be revoked at any
+     * time, so revocation stops the single backend, drops any pending seek and marks the session
+     * failed closed without reading any content. Only an explicit new selection can leave this
+     * state.
+     */
+    fun revalidateLocalAccess(validateLocal: (String) -> Boolean): CinemaMediaState {
+        val source = state.source
+        if (source !is MediaSource.LocalDocument) return state
+        if (validateLocal(source.uri)) return state
+        if (backend.isPlaying) runCatching { backend.pause() }
+        backendPrepared = false
+        pendingSeekMs = null
+        sourceInvalidated = true
+        val detail = "Local video access is no longer authorized; no content was read."
+        state = state.copy(
+            playback = state.playback.copy(isPlaying = false),
+            status = PlaybackStatus.ERROR,
+            selection = LocalMediaSelectionState(
+                error = LocalMediaSelectionError.PERMISSION_DENIED,
+                detail = detail,
+            ),
+            errorMessage = detail,
+        )
+        notifyState()
+        return state
+    }
+
     fun seekBy(deltaMs: Long): CinemaMediaState = seekTo(state.playback.positionMs + deltaMs)
 
     fun setVolume(volume: Float): CinemaMediaState {
-        val clamped = volume.coerceIn(0f, 1f)
+        val clamped = CinemaPlaybackMapping.clampVolume(volume)
         state = state.copy(playback = state.playback.copy(volume = clamped))
         applyVolume()
         saveSnapshot()
@@ -304,7 +350,17 @@ class CinemaMediaSession(
         return state
     }
 
-    fun onBackendPrepared(durationMs: Long): CinemaMediaState {
+    /**
+     * [preparedSource] is optional and lets the caller reject a late callback that belongs to a
+     * source the session has already switched away from. A stale callback must never start the
+     * backend, consume the current pending seek, or move the position of the new source.
+     */
+    fun onBackendPrepared(durationMs: Long, preparedSource: MediaSource? = null): CinemaMediaState {
+        if (preparedSource != null && preparedSource != state.source) return state
+        // A late prepare callback must never revive a session whose active source failed closed:
+        // no backend start, no seek and no pending-seek consumption until an explicit new
+        // selection. A rejected candidate pick must never drop the callback of the active source.
+        if (sourceInvalidated || state.status == PlaybackStatus.ERROR) return state
         backendPrepared = true
         val duration = durationMs.coerceAtLeast(0L)
         var next = state.copy(
@@ -339,8 +395,15 @@ class CinemaMediaSession(
         return state
     }
 
-    fun onBackendError(message: String): CinemaMediaState {
+    /**
+     * [failedSource] is optional and lets the caller reject a late failure that belongs to a
+     * source the session has already switched away from, so one source's error can never
+     * poison the currently selected source.
+     */
+    fun onBackendError(message: String, failedSource: MediaSource? = null): CinemaMediaState {
+        if (failedSource != null && failedSource != state.source) return state
         backendPrepared = false
+        sourceInvalidated = true
         val failure = MediaFailureClassifier.describe(state.source, message)
         state = state.copy(
             status = PlaybackStatus.ERROR,
@@ -400,14 +463,25 @@ class CinemaMediaSession(
         val source = saved.source
         if (source is MediaSource.NetworkUrl && !LocalMediaValidation.isAllowedNetworkUrl(source.url)) {
             val detail = "Saved network URL uses an unsupported scheme; choose a media source."
-            state = state.copy(
-                status = PlaybackStatus.ERROR,
-                selection = LocalMediaSelectionState(
-                    error = LocalMediaSelectionError.INVALID_URI,
-                    detail = detail,
-                ),
-                errorMessage = detail,
+            val rejectedSelection = LocalMediaSelectionState(
+                error = LocalMediaSelectionError.INVALID_URI,
+                detail = detail,
             )
+            val replacingActiveSource = state.status == PlaybackStatus.IDLE && !backendPrepared
+            if (replacingActiveSource) sourceInvalidated = true
+            state = if (replacingActiveSource) {
+                pendingSeekMs = null
+                state.copy(
+                    status = PlaybackStatus.ERROR,
+                    selection = rejectedSelection,
+                    errorMessage = detail,
+                )
+            } else {
+                state.copy(
+                    selection = rejectedSelection,
+                    errorMessage = null,
+                )
+            }
             notifyState()
             return state
         }
@@ -418,7 +492,9 @@ class CinemaMediaSession(
                 detail = detail,
             )
             val playback = CinemaPlaybackMapping.playbackFromSaved(saved, isPlaying = false)
-            state = if (state.status == PlaybackStatus.IDLE && !backendPrepared) {
+            val replacingActiveSource = state.status == PlaybackStatus.IDLE && !backendPrepared
+            if (replacingActiveSource) sourceInvalidated = true
+            state = if (replacingActiveSource) {
                 pendingSeekMs = null
                 state.copy(
                     source = source,
@@ -430,7 +506,7 @@ class CinemaMediaSession(
             } else {
                 state.copy(
                     selection = rejectedSelection,
-                    errorMessage = detail,
+                    errorMessage = null,
                 )
             }
             notifyState()
@@ -445,7 +521,9 @@ class CinemaMediaSession(
             errorMessage = null,
         )
         prepareSourceInternal(source, pendingSeek = saved.positionMs)
-        state = state.copy(status = PlaybackStatus.READY)
+        if (state.status != PlaybackStatus.ERROR) {
+            state = state.copy(status = PlaybackStatus.READY)
+        }
         notifyState()
         return state
     }
@@ -498,13 +576,14 @@ class CinemaMediaSession(
             )
             sourceChanged = true
         }
-        val volumeChanged = cinema.volume.coerceIn(0f, 1f) != current.volume ||
+        val safeVolume = CinemaPlaybackMapping.clampVolume(cinema.volume)
+        val volumeChanged = safeVolume != current.volume ||
             cinema.audioDuckingEnabled != current.audioDuckingEnabled
         // A rejected/error session must never be nudged into PREPARING or playback by an
         // external isPlaying=true (ACP cinema.control or wing panel play); it may only stop.
         val nextIsPlaying = if (rejected) state.playback.isPlaying && cinema.isPlaying else cinema.isPlaying
         val nextPlayback = state.playback.copy(
-            volume = cinema.volume.coerceIn(0f, 1f),
+            volume = safeVolume,
             aspectRatio = cinema.aspectRatio,
             theaterDimming = cinema.theaterDimming,
             audioDuckingEnabled = cinema.audioDuckingEnabled,
@@ -525,6 +604,13 @@ class CinemaMediaSession(
         val playbackToggled = nextPlayback.isPlaying != current.isPlaying
         if (playbackToggled) {
             if (state.playback.isPlaying) {
+                // Same contract as resume(): a non-IDLE local document is revalidated before any
+                // external isPlaying=true may restart playback, so a revoked grant fails closed.
+                if (state.status != PlaybackStatus.IDLE &&
+                    revalidateLocalAccess(validateLocal).selection.error != null
+                ) {
+                    return state
+                }
                 when {
                     backendPrepared && state.activeSurfaceOwner != null -> {
                         runCatching { backend.start() }
@@ -565,6 +651,7 @@ class CinemaMediaSession(
     private fun startFromIdle(validateLocal: (String) -> Boolean) {
         val source = state.source
         if (source is MediaSource.LocalDocument && !validateLocal(source.uri)) {
+            sourceInvalidated = true
             state = state.copy(
                 playback = state.playback.copy(isPlaying = false),
                 selection = LocalMediaSelectionState(
@@ -583,7 +670,11 @@ class CinemaMediaSession(
     }
 
     private fun prepareSourceInternal(source: MediaSource, pendingSeek: Long?) {
+        // Zero double-play: the previously selected source must be silent before the single
+        // backend is pointed at a new one.
+        if (backend.isPlaying) runCatching { backend.pause() }
         backendPrepared = false
+        sourceInvalidated = false
         pendingSeekMs = pendingSeek
         state = state.copy(
             source = source,
@@ -595,6 +686,7 @@ class CinemaMediaSession(
             applyVolume()
             backend.prepare()
         }.onFailure { exc ->
+            sourceInvalidated = true
             val failure = MediaFailureClassifier.describe(
                 source,
                 exc.message ?: "Failed to prepare media source",
@@ -616,11 +708,13 @@ class CinemaMediaSession(
         val position = runCatching { backend.currentPositionMs }.getOrNull()
         val duration = runCatching { backend.durationMs }.getOrNull()
         var playback = state.playback
-        if (position != null) {
-            playback = playback.copy(positionMs = position.coerceAtLeast(0L))
-        }
         if (duration != null && duration > 0L) {
             playback = playback.copy(durationMs = duration)
+        }
+        if (position != null) {
+            playback = playback.copy(
+                positionMs = CinemaPlaybackMapping.clampPosition(position, playback.durationMs),
+            )
         }
         if (playback != state.playback) {
             state = state.copy(playback = playback)
@@ -628,9 +722,9 @@ class CinemaMediaSession(
     }
 
     private fun applyVolume() {
-        val base = state.playback.volume.coerceIn(0f, 1f)
+        val base = CinemaPlaybackMapping.clampVolume(state.playback.volume)
         val ducked = state.playback.audioDuckingEnabled && (attentionNeeded || reminderAttentionNeeded)
-        val target = if (ducked) (base * duckingFactor).coerceIn(0f, 1f) else base
+        val target = if (ducked) CinemaPlaybackMapping.clampVolume(base * duckingFactor) else base
         runCatching { backend.setVolume(target) }
     }
 

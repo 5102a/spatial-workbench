@@ -307,13 +307,25 @@ object WorkspacePrefsStore {
      * Persists a leave snapshot under versioned keys without touching any other preference.
      * Incomplete snapshots are rejected fail-closed so a corrupt capture never replaces a
      * previously valid leave snapshot.
+     *
+     * A snapshot the encoder refuses (oversized in UTF-8 bytes, unsafe identity, non-hex digest)
+     * is skipped safely: nothing is staged, no preference edit is issued, the previously
+     * readable record stays intact and no exception escapes to the lifecycle caller.
+     *
+     * @return `true` only when a new record was actually written.
      */
-    internal fun saveSpaceSnapshot(prefs: SharedPreferences, snapshot: SpaceSnapshot) {
-        if (!snapshot.isComplete) return
+    internal fun saveSpaceSnapshot(prefs: SharedPreferences, snapshot: SpaceSnapshot): Boolean {
+        if (!snapshot.isComplete) return false
+        val payload = try {
+            SpaceSnapshotPrefsCodec.encode(snapshot)
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
         prefs.edit()
             .putInt(SpaceSnapshotPrefsCodec.KEY_VERSION, SpaceSnapshotPrefsCodec.VERSION)
-            .putString(SpaceSnapshotPrefsCodec.KEY_PAYLOAD, SpaceSnapshotPrefsCodec.encode(snapshot))
+            .putString(SpaceSnapshotPrefsCodec.KEY_PAYLOAD, payload)
             .apply()
+        return true
     }
 
     /**
@@ -337,12 +349,10 @@ object WorkspacePrefsStore {
         SpaceSnapshotLoadResult.Degraded(SpaceDecodeFailure.MALFORMED)
     }
 
-    fun saveSpaceSnapshot(context: Context, snapshot: SpaceSnapshot) {
-        saveSpaceSnapshot(
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
-            snapshot,
-        )
-    }
+    fun saveSpaceSnapshot(context: Context, snapshot: SpaceSnapshot): Boolean = saveSpaceSnapshot(
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+        snapshot,
+    )
 
     fun loadSpaceSnapshot(context: Context): SpaceSnapshotLoadResult = runCatching {
         loadSpaceSnapshot(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))

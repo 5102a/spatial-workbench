@@ -19,6 +19,7 @@ import com.spatialworkbench.agentworkbench.workspace.SpaceReentrySession
 import com.spatialworkbench.agentworkbench.workspace.SpaceSceneState
 import com.spatialworkbench.agentworkbench.workspace.SpaceSceneSwitch
 import com.spatialworkbench.agentworkbench.workspace.SpaceSnapshot
+import com.spatialworkbench.agentworkbench.workspace.SpaceSnapshotCodec
 import com.spatialworkbench.agentworkbench.workspace.SpaceWorkspaceBridge
 import com.spatialworkbench.agentworkbench.workspace.SpatialObjectId
 import com.spatialworkbench.agentworkbench.workspace.SpatialObjectKind
@@ -60,6 +61,31 @@ data class SpaceReentryUiState(
 class SpaceLayoutLifecycleCoordinator {
     private var session: SpaceReentrySession = SpaceReentrySession()
     private var sceneState: SpaceSceneState? = null
+
+    /**
+     * Pending decision the live workspace reported on the latest [resolveAvailability] call.
+     * It is the only source of a "still pending" truth at re-entry: a decision recorded inside a
+     * stored leave snapshot is history and is dropped unless this value confirms it.
+     */
+    private var livePendingDecision: PendingDecision? = null
+
+    /**
+     * Fingerprint of the inputs of the latest [reenter]. The shared engine caches outcomes per
+     * session, and its own key does not cover this round's live pending identity or the snapshot
+     * content, so a changed fingerprint starts from a clean session instead of replaying a cached
+     * outcome (or a cached degrade) computed for different inputs.
+     */
+    private var lastInputFingerprint: String? = null
+
+    /** Re-entrancy guard: a leave callback that re-enters another leave must not capture twice. */
+    private var inLeaveSave = false
+    private var lastLeaveRequest: LeaveRequest? = null
+    private var lastLeaveSnapshot: SpaceSnapshot? = null
+
+    /** Number of leave captures actually performed; duplicate/re-entrant requests do not count. */
+    var leaveCaptureCount: Int = 0
+        private set
+
     private val mutableUiState = MutableStateFlow(SpaceReentryUiState())
     val uiState: StateFlow<SpaceReentryUiState> = mutableUiState.asStateFlow()
 
@@ -71,21 +97,46 @@ class SpaceLayoutLifecycleCoordinator {
         ttlMs: Long = SpaceLeaveSnapshotFactory.DEFAULT_TTL_MS,
         pendingDecision: PendingDecision? = null,
         bounds: SpaceLayoutBounds = SpaceLayoutBounds(),
-    ): SpaceSnapshot = SpaceWorkspaceBridge.captureSnapshot(
-        state = state,
-        snapshotId = snapshotId,
-        trigger = trigger,
-        nowMs = nowMs,
-        ttlMs = ttlMs,
-        sceneId = state.activeEnvironmentPackId,
-        bounds = bounds,
-        pendingDecision = pendingDecision,
-    )
+    ): SpaceSnapshot {
+        val request = LeaveRequest(state, snapshotId, trigger, nowMs, ttlMs, pendingDecision, bounds)
+        // A nested leave callback (a save that re-enters another leave) reuses the capture that
+        // is already in flight or already stored; it never starts a second capture.
+        if (inLeaveSave) return lastLeaveSnapshot ?: captureLeave(request, counted = false)
+        lastLeaveRequest?.let { if (it == request) return lastLeaveSnapshot ?: captureLeave(request) }
+        return captureLeave(request)
+    }
+
+    private fun captureLeave(request: LeaveRequest, counted: Boolean = true): SpaceSnapshot {
+        inLeaveSave = true
+        try {
+            val snapshot = SpaceWorkspaceBridge.captureSnapshot(
+                state = request.state,
+                snapshotId = request.snapshotId,
+                trigger = request.trigger,
+                nowMs = request.nowMs,
+                ttlMs = request.ttlMs,
+                sceneId = request.state.activeEnvironmentPackId,
+                bounds = request.bounds,
+                pendingDecision = request.pendingDecision,
+            )
+            lastLeaveRequest = request
+            lastLeaveSnapshot = snapshot
+            if (counted) leaveCaptureCount += 1
+            return snapshot
+        } finally {
+            inLeaveSave = false
+        }
+    }
 
     /**
      * Real pending HITL approval when the host issued one, otherwise an awaiting active agent.
      * The default workspace has a non-active `AWAITING_APPROVAL` agent, so only the active agent
      * counts unless an approval-sheet request is actually pending.
+     *
+     * An agent-derived decision is only real once the live agent bus has actually synced. Before
+     * that the workspace still holds its built-in agents, so a restored selection (for example
+     * `SelectAgent("coder")`) would otherwise re-derive the very decision the previous process
+     * stored and resurrect it as pending.
      */
     fun pendingDecisionFor(state: WorkspaceState, pendingApprovalId: String? = null): PendingDecision? {
         val approvalId = pendingApprovalId?.trim()?.takeIf { it.isNotEmpty() }
@@ -95,6 +146,7 @@ class SpaceLayoutLifecycleCoordinator {
                 payloadSha256 = sha256Hex("approval|$approvalId"),
             )
         }
+        if (!state.companionState.liveAgentBusSynced) return null
         val active = state.agents.firstOrNull { it.id == state.activeAgentId } ?: return null
         if (active.status != AgentSessionStatus.AWAITING_APPROVAL) return null
         return PendingDecision(
@@ -112,11 +164,44 @@ class SpaceLayoutLifecycleCoordinator {
         state: WorkspaceState,
         pendingDecision: PendingDecision?,
         hostOnline: Boolean,
-    ): ReentryAvailability = when {
-        !hostOnline -> ReentryAvailability.OFFLINE
-        pendingDecision != null -> ReentryAvailability.PENDING_DECISION
-        else -> ReentryAvailability.ONLINE
+    ): ReentryAvailability {
+        livePendingDecision = pendingDecision?.takeIf { it.isStrictlyValid() }
+        return when {
+            !hostOnline -> ReentryAvailability.OFFLINE
+            livePendingDecision != null -> ReentryAvailability.PENDING_DECISION
+            else -> ReentryAvailability.ONLINE
+        }
     }
+
+    /**
+     * SPACE-04: the decision stored in the leave snapshot is only kept when the live workspace
+     * still reports the very same decision (same request, same payload digest). A stored decision
+     * that the live workspace no longer reports (or that differs from the live one) is cleared
+     * before the engine runs, so an old approval survives neither a restart nor a re-entry as a
+     * held or actionable item. The retained copy never carries a decision the live workspace did
+     * not confirm, and an offline retained copy additionally drops selection and playback, so
+     * nothing beyond window positions survives an offline re-entry.
+     */
+    private fun prepareSnapshot(snapshot: SpaceSnapshot): SpaceSnapshot {
+        val stored = snapshot.pendingDecision
+        val confirmed = stored != null && stored == livePendingDecision && stored.isStrictlyValid()
+        return snapshot.copy(pendingDecision = if (confirmed) stored else null)
+    }
+
+    private fun inputFingerprint(
+        snapshot: SpaceSnapshot,
+        availability: ReentryAvailability,
+        availableObjects: Set<SpatialObjectId>,
+        nowMs: Long,
+    ): String = listOf(
+        availability.name,
+        snapshot.isComplete.toString(),
+        snapshot.isExpired(nowMs).toString(),
+        SpaceSnapshotCodec.encode(snapshot),
+        livePendingDecision?.requestId.orEmpty(),
+        livePendingDecision?.payloadSha256.orEmpty(),
+        availableObjects.map { it.stableKey }.sorted().joinToString("|"),
+    ).joinToString("#")
 
     /**
      * Objects that actually exist in this workspace runtime. Agent identities come from the
@@ -152,15 +237,91 @@ class SpaceLayoutLifecycleCoordinator {
         availability: ReentryAvailability,
         nowMs: Long,
     ): SpaceReentryResult {
-        val request = SpaceReentryRequest(
-            snapshot = snapshot,
-            availability = availability,
-            availableObjects = availableObjects(state),
-            nowMs = nowMs,
+        val available = availableObjects(state)
+        val prepared = prepareSnapshot(snapshot)
+        val fingerprint = inputFingerprint(prepared, availability, available, nowMs)
+        if (fingerprint != lastInputFingerprint) session = SpaceReentrySession()
+        lastInputFingerprint = fingerprint
+        if (!hasSafeIdentity(prepared) || hasOutOfBoundsGeometry(prepared.layout)) {
+            return unsafeResult(snapshot, availability)
+        }
+        val result = SpaceReentryEngine.reenter(
+            session,
+            SpaceReentryRequest(
+                snapshot = prepared,
+                availability = availability,
+                availableObjects = available,
+                nowMs = nowMs,
+            ),
         )
-        val result = SpaceReentryEngine.reenter(session, request)
         session = result.session
-        val outcome = result.outcome
+        val outcome = sanitizeOutcome(result.outcome)
+        publish(outcome, snapshot.snapshotId)
+        return SpaceReentryResult(result.session, outcome, result.ledgerAppended)
+    }
+
+    /**
+     * Re-entry that owns its own application step: the round is only remembered as applied once
+     * [applyActions] returned normally. If it throws, the round is forgotten so the next re-entry
+     * restores everything again (including auxiliary windows that never got opened).
+     */
+    fun reenterAndApply(
+        state: WorkspaceState,
+        snapshot: SpaceSnapshot,
+        availability: ReentryAvailability,
+        nowMs: Long,
+        applyActions: (List<WorkspaceAction>) -> Unit,
+    ): SpaceReentryResult {
+        val result = reenter(state, snapshot, availability, nowMs)
+        if (result.outcome.alreadyApplied) return result
+        try {
+            applyActions(actionsForReentry(state, result.outcome))
+        } catch (error: Throwable) {
+            session = SpaceReentrySession()
+            lastInputFingerprint = null
+            throw error
+        }
+        return result
+    }
+
+    private fun unsafeResult(snapshot: SpaceSnapshot, availability: ReentryAvailability): SpaceReentryResult {
+        val outcome = ReentryOutcome(
+            status = ReentryStatus.DEGRADED_SAFE_DEFAULT,
+            online = availability != ReentryAvailability.OFFLINE,
+            layout = SpaceLayout.safeDefault(SpaceLayoutBounds.safe(snapshot.layout.bounds)),
+            selectedObject = null,
+            playback = null,
+            pendingDecision = null,
+            decisionAutoApproved = false,
+            autoPlay = false,
+            retainedSnapshot = null,
+            degradedReason = ReentryDegradeReason.SNAPSHOT_INCOMPLETE,
+            droppedWindowCount = snapshot.layout.windows.size,
+            effects = emptyList(),
+        )
+        publish(outcome, null)
+        return SpaceReentryResult(session, outcome, ledgerAppended = false)
+    }
+
+    private fun sanitizeOutcome(outcome: ReentryOutcome): ReentryOutcome {
+        val retained = outcome.retainedSnapshot ?: return outcome
+        val base = retained.copy(
+            pendingDecision = retained.pendingDecision
+                ?.takeIf { it == livePendingDecision && it.isStrictlyValid() },
+        )
+        val safeRetained = if (outcome.status == ReentryStatus.OFFLINE_RETAINED) {
+            base.copy(selectedObject = null, playback = null)
+        } else {
+            base
+        }
+        return outcome.copy(
+            retainedSnapshot = safeRetained,
+            pendingDecision = outcome.pendingDecision
+                ?.takeIf { it == livePendingDecision && it.isStrictlyValid() },
+        )
+    }
+
+    private fun publish(outcome: ReentryOutcome, snapshotId: String?) {
         mutableUiState.value = SpaceReentryUiState(
             status = outcome.status,
             online = outcome.online,
@@ -170,12 +331,17 @@ class SpaceLayoutLifecycleCoordinator {
             autoPlay = outcome.autoPlay,
             alreadyApplied = outcome.alreadyApplied,
             snapshotLoadFailure = null,
-            snapshotId = snapshot.snapshotId,
+            snapshotId = snapshotId,
         )
-        return result
     }
 
     fun markSnapshotDegraded(reason: SpaceDecodeFailure) {
+        // A damaged record invalidates everything the previous round confirmed or already
+        // applied: the engine's applied-outcome session, the input fingerprint that would
+        // otherwise replay a cached outcome, and the live pending-decision confirmation.
+        session = SpaceReentrySession()
+        lastInputFingerprint = null
+        livePendingDecision = null
         mutableUiState.value = SpaceReentryUiState(
             status = null,
             online = false,
@@ -210,6 +376,12 @@ class SpaceLayoutLifecycleCoordinator {
     fun reset() {
         session = SpaceReentrySession()
         sceneState = null
+        livePendingDecision = null
+        lastInputFingerprint = null
+        lastLeaveRequest = null
+        lastLeaveSnapshot = null
+        inLeaveSave = false
+        leaveCaptureCount = 0
         mutableUiState.value = SpaceReentryUiState()
     }
 
@@ -293,8 +465,12 @@ class SpaceLayoutLifecycleCoordinator {
             }
             if (playback != null && playback.isValid) {
                 val media = SpaceWorkspaceBridge.cinemaMediaObjectId(state.cinemaState)
+                val current = state.cinemaState
                 val cinemaWindowDesired = WorkspaceContainerId.CINEMA_PLAYER_PLANAR in desiredAux
-                if (media != null && media.stableKey == playback.objectId.stableKey && cinemaWindowDesired) {
+                val cinemaMatches = current.positionMs == playback.positionMs &&
+                    current.durationMs == playback.durationMs &&
+                    !current.isPlaying
+                if (media != null && media.stableKey == playback.objectId.stableKey && cinemaWindowDesired && !cinemaMatches) {
                     actions += WorkspaceAction.UpdateCinemaState { cinema ->
                         cinema.copy(
                             positionMs = playback.positionMs,
@@ -338,5 +514,72 @@ class SpaceLayoutLifecycleCoordinator {
             }
             return builder.toString()
         }
+
+        /**
+         * Geometry that never fit the stored bounds (`x = -1`, `x = 1921`, `Int.MAX_VALUE`) is
+         * rejected at this entry instead of being clamped into a plausible-looking window, so
+         * such a rect can never reach a restored layout or a retained snapshot.
+         */
+        private fun hasOutOfBoundsGeometry(layout: SpaceLayout): Boolean {
+            val bounds = layout.bounds
+            if (!bounds.isValid) return true
+            val rects = layout.windows.map { it.rect } + layout.closedWindows.map { it.rect }
+            return rects.any { rect ->
+                rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 ||
+                    rect.x.toLong() + rect.width.toLong() > bounds.width.toLong() ||
+                    rect.y.toLong() + rect.height.toLong() > bounds.height.toLong()
+            }
+        }
+
+        private fun hasSafeIdentity(snapshot: SpaceSnapshot): Boolean {
+            if (hasUnsafeChars(snapshot.snapshotId) || hasUnsafeChars(snapshot.sceneId)) return false
+            val identities = buildList {
+                snapshot.pendingDecision?.let { add(it.requestId) }
+                snapshot.selectedObject?.let { add(it.source); add(it.id) }
+                snapshot.playback?.objectId?.let { add(it.source); add(it.id) }
+                snapshot.layout.windows.forEach { add(it.containerId); add(it.objectId.source); add(it.objectId.id) }
+                snapshot.layout.closedWindows.forEach { add(it.containerId); add(it.objectId.source); add(it.objectId.id) }
+                snapshot.layout.wings.forEach { wing -> wing.objectId?.let { add(it.source); add(it.id) } }
+            }
+            return identities.none { hasUnsafeChars(it) }
+        }
     }
+}
+
+/** Identity of one leave-capture request; an identical repeat never captures a second time. */
+private data class LeaveRequest(
+    val state: WorkspaceState,
+    val snapshotId: String,
+    val trigger: SpaceLeaveTrigger,
+    val nowMs: Long,
+    val ttlMs: Long,
+    val pendingDecision: PendingDecision?,
+    val bounds: SpaceLayoutBounds,
+)
+
+/** A decision is only real when its digest is a strict 64-character hex SHA-256. */
+private fun PendingDecision.isStrictlyValid(): Boolean =
+    requestId.isNotBlank() &&
+        !hasUnsafeChars(requestId) &&
+        isStrictSha256Hex(payloadSha256)
+
+private fun isStrictSha256Hex(value: String): Boolean =
+    value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
+
+/** NUL, C0/C1/DEL control characters and unpaired UTF-16 surrogates never belong in an identity. */
+private fun hasUnsafeChars(value: String): Boolean {
+    var index = 0
+    while (index < value.length) {
+        val ch = value[index]
+        if (Character.isISOControl(ch)) return true
+        if (ch.isHighSurrogate()) {
+            val next = value.getOrNull(index + 1)
+            if (next == null || !next.isLowSurrogate()) return true
+            index += 2
+            continue
+        }
+        if (ch.isLowSurrogate()) return true
+        index += 1
+    }
+    return false
 }

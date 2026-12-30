@@ -3,6 +3,7 @@ package com.spatialworkbench.agentworkbench.spatialkit
 import com.spatialworkbench.agentworkbench.platform.SpaceSnapshotLoadResult
 import com.spatialworkbench.agentworkbench.workspace.CinemaPlaybackState
 import com.spatialworkbench.agentworkbench.workspace.PendingDecision
+import com.spatialworkbench.agentworkbench.workspace.ReentryAvailability
 import com.spatialworkbench.agentworkbench.workspace.ReentryStatus
 import com.spatialworkbench.agentworkbench.workspace.SpaceDecodeFailure
 import com.spatialworkbench.agentworkbench.workspace.SpaceLeaveTrigger
@@ -356,6 +357,58 @@ class SpaceLifecycleControllerTest {
         assertEquals(WingSlotModule.ENVIRONMENT_CONTROLS, restored.rightWingModule)
         assertTrue(restored.leftWingVisible)
         assertTrue(restored.rightWingVisible)
+    }
+
+    @Test
+    fun nestedLeaveCallbacksInsideTheSaveCallbackCaptureAndWriteExactlyOnce() {
+        val state = workspaceWithState()
+        val coordinator = SpaceLayoutLifecycleCoordinator()
+        var captures = 0
+        var writes = 0
+        lateinit var controller: SpaceLifecycleController
+        controller = SpaceLifecycleController(
+            loadSnapshot = { SpaceSnapshotLoadResult.Absent },
+            saveSnapshot = { _ ->
+                writes += 1
+                // The preference write re-enters the same leave path twice while it is still
+                // writing: neither nested call may capture or write again.
+                controller.onLifecycleEvent(SpaceLifecycleEvent.PAUSE)
+                controller.onLifecycleEvent(SpaceLifecycleEvent.STOP)
+            },
+            captureSnapshot = { trigger, timestamp, snapshotId, pendingDecision ->
+                captures += 1
+                coordinator.captureLeaveSnapshot(
+                    state = state,
+                    snapshotId = snapshotId,
+                    trigger = trigger,
+                    nowMs = timestamp,
+                    pendingDecision = pendingDecision,
+                )
+            },
+            pendingDecision = { null },
+            hostOnline = { true },
+            resolveAvailability = { _, online ->
+                if (online) ReentryAvailability.ONLINE else ReentryAvailability.OFFLINE
+            },
+            reenter = { snapshot, availability, timestamp -> coordinator.reenter(state, snapshot, availability, timestamp) },
+            actionsForReentry = { emptyList() },
+            degradedActions = { emptyList() },
+            applyActions = { },
+            markDegraded = { },
+            nowMs = { nowMs },
+        )
+
+        controller.onPrefsRestored()
+        controller.onLifecycleEvent(SpaceLifecycleEvent.PAUSE)
+        assertEquals(1, captures)
+        assertEquals(1, writes)
+        assertEquals(1, coordinator.leaveCaptureCount)
+
+        // The guard is reset in `finally`: a later leave captures and writes normally again.
+        controller.onLifecycleEvent(SpaceLifecycleEvent.RESUME)
+        controller.onLifecycleEvent(SpaceLifecycleEvent.STOP)
+        assertEquals(2, captures)
+        assertEquals(2, writes)
     }
 
     @Test

@@ -68,6 +68,13 @@ class SpaceLifecycleController(
 
     private var lastSavedFingerprint: SpaceSnapshot? = null
 
+    /**
+     * Re-entrancy guard for the leave-save path. A `saveSnapshot` callback that re-enters
+     * another leave (nested PAUSE/STOP) must not capture or write a second time; the guard is
+     * always cleared in `finally`, so a throwing callback cannot wedge the next leave.
+     */
+    private var savingLeaveSnapshot = false
+
     /** Syncs the current lifecycle state when the observer attaches, then re-enters if ready. */
     fun syncResumed(isResumed: Boolean) {
         resumed = isResumed
@@ -112,17 +119,33 @@ class SpaceLifecycleController(
 
     fun saveLeaveSnapshot(trigger: SpaceLeaveTrigger) {
         if (!prefsRestored) return
-        val now = nowMs()
-        val snapshot = captureSnapshot(trigger, now, snapshotId(trigger, now), pendingDecision())
-        val fingerprint = snapshot.copy(
-            snapshotId = "",
-            trigger = SpaceLeaveTrigger.HOME,
-            capturedAtMs = 0L,
-            expiresAtMs = 0L,
-        )
-        if (fingerprint == lastSavedFingerprint) return
-        saveSnapshot(snapshot)
-        lastSavedFingerprint = fingerprint
+        if (savingLeaveSnapshot) return
+        savingLeaveSnapshot = true
+        try {
+            val now = nowMs()
+            // The state snapshot is captured and copied before the callback runs, so a callback
+            // that mutates workspace state (or re-enters another leave) cannot change what is
+            // written, and a nested leave is intercepted by the guard above.
+            val captured = captureSnapshot(trigger, now, snapshotId(trigger, now), pendingDecision())
+            val snapshot = captured.copy(
+                layout = captured.layout.copy(
+                    windows = captured.layout.windows.toList(),
+                    wings = captured.layout.wings.toList(),
+                    closedWindows = captured.layout.closedWindows.toList(),
+                ),
+            )
+            val fingerprint = snapshot.copy(
+                snapshotId = "",
+                trigger = SpaceLeaveTrigger.HOME,
+                capturedAtMs = 0L,
+                expiresAtMs = 0L,
+            )
+            if (fingerprint == lastSavedFingerprint) return
+            saveSnapshot(snapshot)
+            lastSavedFingerprint = fingerprint
+        } finally {
+            savingLeaveSnapshot = false
+        }
     }
 
     fun reenterNow() {

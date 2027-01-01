@@ -1,6 +1,5 @@
 package com.spatialworkbench.agentworkbench.content
 
-import android.os.Bundle
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -829,9 +828,11 @@ fun DetachedWingWindow(side: WingSlotSide) {
                         action = sceneAction,
                         dispatch = { SpatialWorkspaceStore.dispatch(it) },
                         openWindowContainer = { baseId, tag ->
-                            navigator.openWindowContainer(baseId, tag, Bundle().apply { putInt("STREAM_INDEX", 1) })
+                            navigator.openWindowContainer(baseId, tag, restoreWindowBundle(baseId, tag))
                         },
-                        closeWindowContainer = { baseId -> navigator.closeWindowContainer(baseId) },
+                        closeWindowContainer = { baseId, tag ->
+                            navigator.closeWindowContainer(baseId, windowRestoreCloseTag(baseId, tag))
+                        },
                     )
                 }
                 val style = if (targetMode == StageImmersionMode.MIXED) StageStyle.Mixed else StageStyle.Full

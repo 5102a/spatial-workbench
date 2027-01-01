@@ -12,6 +12,8 @@ import com.spatialworkbench.agentworkbench.workspace.SpaceLayout
 import com.spatialworkbench.agentworkbench.workspace.SpaceLayoutBounds
 import com.spatialworkbench.agentworkbench.workspace.SpaceLeaveSnapshotFactory
 import com.spatialworkbench.agentworkbench.workspace.SpaceLeaveTrigger
+import com.spatialworkbench.agentworkbench.workspace.SpaceOfflineRestore
+import com.spatialworkbench.agentworkbench.workspace.SpaceOfflineRestoreResult
 import com.spatialworkbench.agentworkbench.workspace.SpaceReentryEngine
 import com.spatialworkbench.agentworkbench.workspace.SpaceReentryRequest
 import com.spatialworkbench.agentworkbench.workspace.SpaceReentryResult
@@ -20,6 +22,7 @@ import com.spatialworkbench.agentworkbench.workspace.SpaceSceneState
 import com.spatialworkbench.agentworkbench.workspace.SpaceSceneSwitch
 import com.spatialworkbench.agentworkbench.workspace.SpaceSnapshot
 import com.spatialworkbench.agentworkbench.workspace.SpaceSnapshotCodec
+import com.spatialworkbench.agentworkbench.workspace.SpaceWindowInstanceId
 import com.spatialworkbench.agentworkbench.workspace.SpaceWorkspaceBridge
 import com.spatialworkbench.agentworkbench.workspace.SpatialObjectId
 import com.spatialworkbench.agentworkbench.workspace.SpatialObjectKind
@@ -89,6 +92,14 @@ class SpaceLayoutLifecycleCoordinator {
     private val mutableUiState = MutableStateFlow(SpaceReentryUiState())
     val uiState: StateFlow<SpaceReentryUiState> = mutableUiState.asStateFlow()
 
+    /**
+     * Offline classification computed on the latest offline re-entry through
+     * [SpaceOfflineRestore]: which retained windows are remote-backed and which local bindings
+     * stay usable. `null` on every non-offline round.
+     */
+    var lastOfflineRestore: SpaceOfflineRestoreResult? = null
+        private set
+
     fun captureLeaveSnapshot(
         state: WorkspaceState,
         snapshotId: String,
@@ -109,7 +120,7 @@ class SpaceLayoutLifecycleCoordinator {
     private fun captureLeave(request: LeaveRequest, counted: Boolean = true): SpaceSnapshot {
         inLeaveSave = true
         try {
-            val snapshot = SpaceWorkspaceBridge.captureSnapshot(
+            val snapshot = SpaceWorkspaceBridge.captureInstanceSnapshot(
                 state = request.state,
                 snapshotId = request.snapshotId,
                 trigger = request.trigger,
@@ -228,6 +239,14 @@ class SpaceLayoutLifecycleCoordinator {
         SpaceWorkspaceBridge.cinemaMediaObjectId(state.cinemaState)
             ?.takeIf { it.isValid }
             ?.let { objects += it }
+        // Every live container instance, including tagged `base:tag` instances, contributes its
+        // own `sw-inst/v1` object. Without this an offline restore or online re-entry would only
+        // see the base business object and could never match a tagged window's own binding.
+        state.openWindowIds.forEach { containerId ->
+            SpaceWorkspaceBridge.instanceObjectId(state, containerId)
+                ?.takeIf { it.isValid }
+                ?.let { objects += it }
+        }
         return objects
     }
 
@@ -245,6 +264,16 @@ class SpaceLayoutLifecycleCoordinator {
         if (!hasSafeIdentity(prepared) || hasOutOfBoundsGeometry(prepared.layout)) {
             return unsafeResult(snapshot, availability)
         }
+        val offlineRestore = if (
+            availability == ReentryAvailability.OFFLINE &&
+            prepared.isComplete &&
+            !prepared.isExpired(nowMs)
+        ) {
+            SpaceOfflineRestore.restore(prepared, available)
+        } else {
+            null
+        }
+        lastOfflineRestore = offlineRestore
         val result = SpaceReentryEngine.reenter(
             session,
             SpaceReentryRequest(
@@ -285,6 +314,7 @@ class SpaceLayoutLifecycleCoordinator {
     }
 
     private fun unsafeResult(snapshot: SpaceSnapshot, availability: ReentryAvailability): SpaceReentryResult {
+        lastOfflineRestore = null
         val outcome = ReentryOutcome(
             status = ReentryStatus.DEGRADED_SAFE_DEFAULT,
             online = availability != ReentryAvailability.OFFLINE,
@@ -342,6 +372,7 @@ class SpaceLayoutLifecycleCoordinator {
         session = SpaceReentrySession()
         lastInputFingerprint = null
         livePendingDecision = null
+        lastOfflineRestore = null
         mutableUiState.value = SpaceReentryUiState(
             status = null,
             online = false,
@@ -360,11 +391,12 @@ class SpaceLayoutLifecycleCoordinator {
         bounds: SpaceLayoutBounds = SpaceLayoutBounds(),
         pendingDecision: PendingDecision? = null,
     ): SpaceSceneState {
+        val layout = SpaceWorkspaceBridge.captureInstanceLayout(state, bounds)
         val current = SpaceSceneState(
             activeSceneId = state.activeEnvironmentPackId,
-            layout = SpaceWorkspaceBridge.captureLayout(state, bounds),
+            layout = layout,
             selectedObject = SpaceWorkspaceBridge.captureSelection(state),
-            playback = SpaceWorkspaceBridge.capturePlayback(state),
+            playback = SpaceWorkspaceBridge.capturePlayback(state, layout),
             pendingDecision = pendingDecision,
             preservedScenes = sceneState?.preservedScenes ?: emptyMap(),
         )
@@ -382,6 +414,7 @@ class SpaceLayoutLifecycleCoordinator {
         lastLeaveSnapshot = null
         inLeaveSave = false
         leaveCaptureCount = 0
+        lastOfflineRestore = null
         mutableUiState.value = SpaceReentryUiState()
     }
 
@@ -419,6 +452,13 @@ class SpaceLayoutLifecycleCoordinator {
         fun actionsForDegradedState(state: WorkspaceState): List<WorkspaceAction> =
             safeDefaultActions(state, SpaceLayout.safeDefault(SpaceLayoutBounds()))
 
+        /** Base container of a parseable container id, or `null` for malformed ids. */
+        private fun restorableBaseContainer(containerId: String): String? {
+            val base = SpaceWindowInstanceId.parse(containerId)?.baseContainerId ?: return null
+            if (base == WorkspaceContainerId.MAIN_PLANAR || base !in RESTORABLE_CONTAINER_IDS) return null
+            return base
+        }
+
         private fun safeDefaultActions(state: WorkspaceState, safeLayout: SpaceLayout): List<WorkspaceAction> {
             val actions = mutableListOf<WorkspaceAction>()
             state.openWindowIds
@@ -436,18 +476,21 @@ class SpaceLayoutLifecycleCoordinator {
             playback: PlaybackCheckpoint?,
         ): List<WorkspaceAction> {
             val actions = mutableListOf<WorkspaceAction>()
+            // Tagged instances (`base:tag`) resolve to their base container; only a parseable
+            // instance id is ever restorable, so a malformed container is dropped, not guessed.
             val desiredAux = layout.windows
                 .map { it.containerId }
-                .filter { it in RESTORABLE_CONTAINER_IDS && it != WorkspaceContainerId.MAIN_PLANAR }
+                .filter { containerId -> restorableBaseContainer(containerId) != null }
                 .toSortedSet()
             state.openWindowIds
                 .filter { it != WorkspaceContainerId.MAIN_PLANAR && it !in desiredAux }
                 .sorted()
                 .forEach { actions += WorkspaceAction.CloseAuxWindow(it) }
             desiredAux.filter { it !in state.openWindowIds }.forEach { containerId ->
+                val base = restorableBaseContainer(containerId)
                 actions += WorkspaceAction.OpenAuxWindow(
                     containerId = containerId,
-                    form = if (containerId == WorkspaceContainerId.ASSET_PREVIEW_VOLUMETRIC) {
+                    form = if (base == WorkspaceContainerId.ASSET_PREVIEW_VOLUMETRIC) {
                         WorkspaceContainerForm.VOLUMETRIC
                     } else {
                         WorkspaceContainerForm.PLANAR
@@ -466,11 +509,16 @@ class SpaceLayoutLifecycleCoordinator {
             if (playback != null && playback.isValid) {
                 val media = SpaceWorkspaceBridge.cinemaMediaObjectId(state.cinemaState)
                 val current = state.cinemaState
-                val cinemaWindowDesired = WorkspaceContainerId.CINEMA_PLAYER_PLANAR in desiredAux
+                val cinemaWindowDesired = desiredAux.any {
+                    restorableBaseContainer(it) == WorkspaceContainerId.CINEMA_PLAYER_PLANAR
+                }
                 val cinemaMatches = current.positionMs == playback.positionMs &&
                     current.durationMs == playback.durationMs &&
                     !current.isPlaying
-                if (media != null && media.stableKey == playback.objectId.stableKey && cinemaWindowDesired && !cinemaMatches) {
+                // The checkpoint is bound to the window's own object (an `sw-inst/v1` binding
+                // for tagged cinema instances); the runtime media identity is its base object.
+                val checkpointBase = SpaceWorkspaceBridge.baseObjectId(playback.objectId)
+                if (media != null && media.stableKey == checkpointBase.stableKey && cinemaWindowDesired && !cinemaMatches) {
                     actions += WorkspaceAction.UpdateCinemaState { cinema ->
                         cinema.copy(
                             positionMs = playback.positionMs,

@@ -18,6 +18,7 @@ class ReviewPersistenceCodecTest {
         assertTrue(workspace.registerWork(remoteWork) is WorkRegistrationResult.Accepted)
         assertTrue(workspace.linkRemoteTask("task-remote-1", "agent-1") is TaskLinkResult.Linked)
         ReviewFixtures.openV1(workspace)
+        assertTrue(workspace.setContentRect(ReviewFixtures.VERSION_V1, 1280, 720) is ContentRectResult.Bound)
 
         val region = SpatialTarget.Region(0.11111111f, 0.22222222f, 0.8888889f, 0.9999999f)
         val point = SpatialTarget.Point(0.12345679f, 0.8765432f)
@@ -240,6 +241,98 @@ class ReviewPersistenceCodecTest {
         issueId: String,
         transform: (ReviewIssue) -> ReviewIssue,
     ): ReviewState = copy(issues = issues.map { if (it.issueId == issueId) transform(it) else it })
+
+    @Test
+    fun legacySnapshotWithWhitespacePaddedVersionIdStillDecodesButNewRegistrationRejectsIt() {
+        val paddedId = " work-demo@v1 "
+        val unpaddedId = "work-demo@v2"
+        val legacyWork = WorkRecord(
+            workId = "work-legacy",
+            title = "旧快照作品",
+            versions = listOf(
+                ReviewFixtures.localVersion(
+                    workId = "work-legacy",
+                    versionId = paddedId,
+                    versionNumber = 1,
+                ),
+                ReviewFixtures.localVersion(
+                    workId = "work-legacy",
+                    versionId = unpaddedId,
+                    versionNumber = 2,
+                ),
+            ),
+        )
+        val legacyIssue = ReviewIssue(
+            issueId = "issue-1",
+            versionId = paddedId,
+            timeMs = 100L,
+            spatial = null,
+            text = "旧快照意见",
+            createdAtMs = 1_000L,
+            updatedAtMs = 1_000L,
+            revision = 1,
+        )
+        val legacyState = ReviewState(
+            works = listOf(legacyWork),
+            selectedWorkId = "work-legacy",
+            selectedVersionId = paddedId,
+            viewedVersionIds = listOf(paddedId),
+            issues = listOf(legacyIssue),
+            nextIssueSeq = 2,
+        )
+        val legacyJson = ReviewStateCodec.encode(legacyState)
+        assertTrue(legacyJson.contains("\"versionId\":\"$paddedId\""))
+
+        // Decode keeps the legacy padded id verbatim: no trimming, no merging, no null package.
+        val decoded = ReviewStateCodec.decode(legacyJson)
+        assertEquals(legacyState, decoded)
+        val restored = ReviewWorkspace.fromJson(legacyJson, clock = { 20_000L })
+        assertNotNull(restored)
+        restored!!
+        assertEquals(legacyState, restored.exportState())
+        assertEquals(listOf(paddedId, unpaddedId), restored.listVersions("work-legacy").map { it.versionId })
+        assertEquals(paddedId, restored.selectedVersionId())
+        assertEquals(1, restored.issuesForVersion(paddedId).size)
+        assertNull(restored.version(paddedId.trim()))
+        assertEquals(paddedId, restored.version(paddedId)?.versionId)
+
+        // New registrations of a padded versionId remain strictly rejected.
+        for (badId in listOf("work-padded@v1 ", " work-padded@v1", "\twork-padded@v2")) {
+            val rejected = restored.registerWork(
+                WorkRecord(
+                    workId = "work-padded",
+                    title = "新注册空白版本",
+                    versions = listOf(
+                        ReviewFixtures.localVersion(
+                            workId = "work-padded",
+                            versionId = badId,
+                            versionNumber = 1,
+                        ),
+                    ),
+                ),
+            )
+            assertTrue(rejected is WorkRegistrationResult.Rejected)
+            assertEquals(CatalogError.INVALID_WORK, (rejected as WorkRegistrationResult.Rejected).error)
+            assertTrue(rejected.detail.contains("whitespace"))
+        }
+        assertTrue(restored.listWorks().none { it.workId == "work-padded" })
+        // Registering an id that collides verbatim with the legacy padded id is still rejected.
+        val colliding = restored.registerWork(
+            WorkRecord(
+                workId = "work-padded",
+                title = "新注册空白版本",
+                versions = listOf(
+                    ReviewFixtures.localVersion(
+                        workId = "work-padded",
+                        versionId = paddedId,
+                        versionNumber = 1,
+                    ),
+                ),
+            ),
+        )
+        assertTrue(colliding is WorkRegistrationResult.Rejected)
+        assertEquals(CatalogError.DUPLICATE_VERSION_ID, (colliding as WorkRegistrationResult.Rejected).error)
+    }
 
     @Test
     fun decodeRejectsStructurallyInconsistentStates() {
@@ -505,5 +598,90 @@ class ReviewPersistenceCodecTest {
                 ),
             ),
         )
+    }
+
+    @Test
+    fun legacyPaddedVersionIdStaysReadableButNeverBindsOrSubmits() {
+        val paddedId = " work-demo@v1 "
+        val legacyState = ReviewState(
+            works = listOf(
+                WorkRecord(
+                    workId = "work-legacy",
+                    title = "旧快照作品",
+                    versions = listOf(
+                        ReviewFixtures.localVersion(
+                            workId = "work-legacy",
+                            versionId = paddedId,
+                            versionNumber = 1,
+                        ),
+                    ),
+                ),
+            ),
+            selectedWorkId = "work-legacy",
+            selectedVersionId = paddedId,
+            viewedVersionIds = listOf(paddedId),
+            issues = listOf(
+                ReviewIssue(
+                    issueId = "issue-1",
+                    versionId = paddedId,
+                    timeMs = 100L,
+                    spatial = null,
+                    text = "旧快照意见",
+                    createdAtMs = 1_000L,
+                    updatedAtMs = 1_000L,
+                    revision = 1,
+                ),
+            ),
+            nextIssueSeq = 2,
+        )
+        val restored = ReviewWorkspace.fromJson(ReviewStateCodec.encode(legacyState))
+        assertNotNull(restored)
+        restored!!
+
+        // Read-only lookups by the original (padded) id keep working.
+        assertEquals(paddedId, restored.version(paddedId)?.versionId)
+        assertEquals(1, restored.issuesForVersion(paddedId).size)
+
+        // A new binding is refused, so `Bound` and `canSubmitIssue` can never disagree with submit.
+        val binding = restored.setContentRect(paddedId, 1280, 720)
+        assertTrue(binding is ContentRectResult.Rejected)
+        assertEquals(IssueInputError.VERSION_ID_INVALID, (binding as ContentRectResult.Rejected).error)
+        assertNull(restored.contentRectFor(paddedId))
+
+        val ui = ReviewWorkspaceUiController(workspace = restored)
+        assertEquals(false, ui.uiState.versionIdBindable)
+        assertEquals(false, ui.uiState.spatialBindingAvailable)
+        ui.setUseRegion(true)
+        ui.updateDraftText("旧快照区域意见")
+        assertEquals(false, ui.uiState.canSubmitIssue)
+        assertEquals(false, ui.submitIssue())
+        assertTrue(ui.setContentRect(paddedId, 1280, 720) is ContentRectResult.Rejected)
+        assertEquals(false, ui.uiState.canSubmitIssue)
+        assertEquals(false, ui.submitIssue())
+        assertEquals(1, ui.uiState.issueViews.size)
+    }
+
+    @Test
+    fun legacySnapshotWithIllegalRemoteIdentifiersStillDecodesReadOnly() {
+        val work = WorkRecord(
+            workId = "work-remote-legacy",
+            title = "旧远端作品",
+            versions = listOf(
+                ReviewFixtures.remoteVersion(
+                    workId = "work-remote-legacy",
+                    versionId = "work-remote-legacy@v1",
+                    taskId = "task\u200B",
+                    agentId = "agent\u200B",
+                ),
+            ),
+        )
+        val restored = ReviewWorkspace.fromJson(ReviewStateCodec.encode(ReviewState(works = listOf(work))))
+        assertNotNull("legacy remote ids must stay decodable", restored)
+        val origin = restored!!.version("work-remote-legacy@v1")!!.origin as ReviewOrigin.RemoteTask
+        assertEquals("task\u200B", origin.taskId)
+        assertEquals("agent\u200B", origin.agentId)
+
+        // The same ids never enter the catalog as a new registration.
+        assertTrue(ReviewWorkspace().registerWork(work) is WorkRegistrationResult.Rejected)
     }
 }

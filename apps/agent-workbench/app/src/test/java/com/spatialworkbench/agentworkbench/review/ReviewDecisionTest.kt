@@ -3,6 +3,8 @@ package com.spatialworkbench.agentworkbench.review
 import java.io.File
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -225,6 +227,7 @@ class ReviewDecisionTest {
                 sideEffects = sideEffects,
             )
             ReviewFixtures.openV1(workspace)
+            assertTrue(workspace.setContentRect(ReviewFixtures.VERSION_V1, 1280, 720) is ContentRectResult.Bound)
             val issue = workspace.submitIssue(
                 IssueDraft(
                     ReviewFixtures.VERSION_V1,
@@ -345,5 +348,179 @@ class ReviewDecisionTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun repeatedDecisionAndReopenStayIdempotentAndNeverInheritAcrossVersions() {
+        var now = 90_000L
+        val dispatch = CountingDispatchPort()
+        val sideEffects = CountingSideEffects()
+        val workspace = ReviewFixtures.workspaceWithTwoVersions(
+            clock = { now },
+            dispatch = dispatch,
+            sideEffects = sideEffects,
+        )
+        assertTrue(workspace.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V1) is ReviewOpenResult.Opened)
+
+        val first = workspace.setHumanDecision(
+            ReviewFixtures.VERSION_V1,
+            ReviewDecisionStatus.APPROVED,
+            ReviewFixtures.explicitHumanTrigger(),
+            note = "首次通过",
+        )
+        assertTrue(first is ReviewDecisionResult.Accepted)
+        first as ReviewDecisionResult.Accepted
+        assertFalse(first.reused)
+        assertEquals(1, first.decision.revision)
+        assertEquals(90_000L, first.decision.decidedAtMs)
+        assertEquals("首次通过", first.decision.note)
+
+        now = 91_000L
+        // An exact replay (same status, note equal after trimming) is idempotent.
+        val repeat = workspace.setHumanDecision(
+            ReviewFixtures.VERSION_V1,
+            ReviewDecisionStatus.APPROVED,
+            ReviewFixtures.explicitHumanTrigger(),
+            note = " 首次通过 ",
+        )
+        assertTrue(repeat is ReviewDecisionResult.Accepted)
+        repeat as ReviewDecisionResult.Accepted
+        assertTrue(repeat.reused)
+        assertEquals(first.decision, repeat.decision)
+        assertEquals(1, repeat.decision.revision)
+        assertEquals(90_000L, repeat.decision.decidedAtMs)
+        assertEquals("首次通过", repeat.decision.note)
+        assertEquals(1, workspace.decisions().size)
+
+        // A changed note under the same status is a new human revision, never a dropped edit.
+        val amended = workspace.setHumanDecision(
+            ReviewFixtures.VERSION_V1,
+            ReviewDecisionStatus.APPROVED,
+            ReviewFixtures.explicitHumanTrigger(),
+            note = "补充：音量偏小",
+        )
+        assertTrue(amended is ReviewDecisionResult.Accepted)
+        amended as ReviewDecisionResult.Accepted
+        assertFalse(amended.reused)
+        assertEquals(2, amended.decision.revision)
+        assertEquals(91_000L, amended.decision.decidedAtMs)
+        assertEquals("补充：音量偏小", amended.decision.note)
+        assertEquals(amended.decision, workspace.decisionFor(ReviewFixtures.VERSION_V1))
+        assertEquals(1, workspace.decisions().size)
+
+        // Clearing the note again is a revision too; replaying the cleared state is idempotent.
+        now = 92_000L
+        val cleared = workspace.setHumanDecision(
+            ReviewFixtures.VERSION_V1,
+            ReviewDecisionStatus.APPROVED,
+            ReviewFixtures.explicitHumanTrigger(),
+            note = "   ",
+        )
+        assertTrue(cleared is ReviewDecisionResult.Accepted && !cleared.reused)
+        assertEquals(3, (cleared as ReviewDecisionResult.Accepted).decision.revision)
+        assertNull(cleared.decision.note)
+        val clearedReplay = workspace.setHumanDecision(
+            ReviewFixtures.VERSION_V1,
+            ReviewDecisionStatus.APPROVED,
+            ReviewFixtures.explicitHumanTrigger(),
+        )
+        assertTrue(clearedReplay is ReviewDecisionResult.Accepted && clearedReplay.reused)
+        assertEquals(cleared.decision, (clearedReplay as ReviewDecisionResult.Accepted).decision)
+        assertEquals(3, workspace.decisionFor(ReviewFixtures.VERSION_V1).revision)
+
+        // Same-round packaging of repeated approvals also stays single-request.
+        assertTrue(workspace.openVersion(ReviewFixtures.WORK_ID, ReviewFixtures.VERSION_V2) is ReviewOpenResult.Opened)
+        val v2Initial = workspace.decisionFor(ReviewFixtures.VERSION_V2)
+        assertEquals(ReviewDecisionStatus.PENDING_REVIEW, v2Initial.status)
+        assertEquals(0, v2Initial.revision)
+        assertNull(v2Initial.actor)
+        assertEquals(ReviewDecisionStatus.APPROVED, workspace.decisionFor(ReviewFixtures.VERSION_V1).status)
+
+        val v2Approve = workspace.setHumanDecision(
+            ReviewFixtures.VERSION_V2,
+            ReviewDecisionStatus.APPROVED,
+            ReviewFixtures.explicitHumanTrigger(),
+        )
+        assertTrue(v2Approve is ReviewDecisionResult.Accepted)
+        val v2Repeat = workspace.setHumanDecision(
+            ReviewFixtures.VERSION_V2,
+            ReviewDecisionStatus.APPROVED,
+            ReviewFixtures.explicitHumanTrigger(),
+        )
+        assertTrue(v2Repeat is ReviewDecisionResult.Accepted)
+        assertTrue((v2Repeat as ReviewDecisionResult.Accepted).reused)
+        assertEquals(1, v2Repeat.decision.revision)
+        assertEquals(2, workspace.decisions().size)
+
+        // Automated reports never flip or inherit a decision when versions switch.
+        val report = workspace.recordAutomatedQualityReport(
+            ReviewFixtures.VERSION_V1,
+            "auto-v1",
+            "自动报告不能代替人工",
+        )
+        assertTrue(report is AutomatedReportResult.Accepted)
+        assertEquals(
+            ReviewDecisionStatus.APPROVED,
+            (report as AutomatedReportResult.Accepted).humanDecision.status,
+        )
+        assertEquals(0, dispatch.calls)
+        assertEquals(0, sideEffects.totalCalls)
+        assertEquals(0, sideEffects.publishCount)
+
+        // Cold reload: both versions keep their own decision and neither inherits the other's.
+        val reloaded = ReviewWorkspace.fromJson(
+            workspace.toJson(),
+            clock = { now },
+            remoteDispatch = dispatch,
+            sideEffects = sideEffects,
+        )
+        assertNotNull(reloaded)
+        reloaded!!
+        assertEquals(ReviewDecisionStatus.APPROVED, reloaded.decisionFor(ReviewFixtures.VERSION_V1).status)
+        assertEquals(ReviewDecisionStatus.APPROVED, reloaded.decisionFor(ReviewFixtures.VERSION_V2).status)
+        // The amended revision, not the first one, survives the reload.
+        assertEquals(3, reloaded.decisionFor(ReviewFixtures.VERSION_V1).revision)
+        assertNull(reloaded.decisionFor(ReviewFixtures.VERSION_V1).note)
+        assertEquals(92_000L, reloaded.decisionFor(ReviewFixtures.VERSION_V1).decidedAtMs)
+        assertEquals(1, reloaded.decisionFor(ReviewFixtures.VERSION_V2).revision)
+        val reloadedReplay = reloaded.setHumanDecision(
+            ReviewFixtures.VERSION_V1,
+            ReviewDecisionStatus.APPROVED,
+            ReviewFixtures.explicitHumanTrigger(),
+        )
+        assertTrue(reloadedReplay is ReviewDecisionResult.Accepted && reloadedReplay.reused)
+        now = 99_000L
+        val reloadedAmend = reloaded.setHumanDecision(
+            ReviewFixtures.VERSION_V1,
+            ReviewDecisionStatus.APPROVED,
+            ReviewFixtures.explicitHumanTrigger(),
+            note = "重开后补充",
+        )
+        assertTrue(reloadedAmend is ReviewDecisionResult.Accepted && !reloadedAmend.reused)
+        assertEquals(4, (reloadedAmend as ReviewDecisionResult.Accepted).decision.revision)
+        assertEquals("重开后补充", reloadedAmend.decision.note)
+
+        // A fresh third version added after approval never inherits an approved state.
+        val v3 = ReviewFixtures.localVersion(
+            workId = ReviewFixtures.WORK_ID,
+            versionId = "work-demo@v3",
+            versionNumber = 3,
+            previousVersionId = ReviewFixtures.VERSION_V2,
+            durationMs = 5_000L,
+        )
+        val reloadedState = reloaded.exportState()
+        val work = reloadedState.works.single()
+        val expanded = reloadedState.copy(works = listOf(work.copy(versions = work.versions + v3)))
+        val withV3 = ReviewWorkspace(expanded, clock = { now }, remoteDispatch = dispatch, sideEffects = sideEffects)
+        val v3Decision = withV3.decisionFor("work-demo@v3")
+        assertEquals(ReviewDecisionStatus.PENDING_REVIEW, v3Decision.status)
+        assertEquals(0, v3Decision.revision)
+        assertNull(v3Decision.actor)
+        assertEquals(
+            ReviewDecisionStatus.APPROVED,
+            withV3.decisionFor(ReviewFixtures.VERSION_V1).status,
+        )
+        assertEquals(0, sideEffects.totalCalls)
+        assertEquals(0, dispatch.calls)
     }
 }

@@ -50,6 +50,10 @@ object SpatialWorkspaceStore {
     private val mutableAetherHost = MutableStateFlow(AetherPairedHostSummary())
     val aetherHost: StateFlow<AetherPairedHostSummary> = mutableAetherHost.asStateFlow()
 
+    private val aetherHostLock = Any()
+    private var baseAetherHost = AetherPairedHostSummary()
+    private val aetherHostSlots = LinkedHashMap<String, AetherPairedHostSummary>()
+
     private val spaceLayoutCoordinator = SpaceLayoutLifecycleCoordinator()
     val spaceReentry: StateFlow<SpaceReentryUiState> = spaceLayoutCoordinator.uiState
 
@@ -77,7 +81,54 @@ object SpatialWorkspaceStore {
     }
 
     fun updateAetherHost(transform: (AetherPairedHostSummary) -> AetherPairedHostSummary) {
-        mutableAetherHost.update(transform)
+        synchronized(aetherHostLock) {
+            baseAetherHost = transform(baseAetherHost)
+            publishAetherHostAggregate()
+        }
+    }
+
+    /**
+     * Registers one stream slot's connection summary. The public [aetherHost] aggregate reports
+     * `connected` only while at least one slot (or the base pairing entry) is connected, so a
+     * single disconnecting or connecting window never flips the whole workbench offline.
+     */
+    fun updateAetherHostSlot(
+        slotId: String,
+        transform: (AetherPairedHostSummary) -> AetherPairedHostSummary,
+    ) {
+        synchronized(aetherHostLock) {
+            val seed = aetherHostSlots.remove(slotId) ?: baseAetherHost.copy(
+                connected = false,
+                connecting = false,
+            )
+            // Re-insert so iteration order tracks the most recently updated slot.
+            aetherHostSlots[slotId] = transform(seed)
+            publishAetherHostAggregate()
+        }
+    }
+
+    fun clearAetherHostSlot(slotId: String) {
+        synchronized(aetherHostLock) {
+            if (aetherHostSlots.remove(slotId) != null) publishAetherHostAggregate()
+        }
+    }
+
+    private fun publishAetherHostAggregate() {
+        val slots = aetherHostSlots.values
+        val anySlotConnected = slots.any { it.connected }
+        val anySlotConnecting = slots.any { it.connecting }
+        val connected = baseAetherHost.connected || anySlotConnected
+        val connecting = !connected && (baseAetherHost.connecting || anySlotConnecting)
+        val primarySlot = slots.lastOrNull { it.connected }
+            ?: slots.lastOrNull { it.connecting }
+            ?: slots.lastOrNull { it.hostId.isNotBlank() || it.hostName.isNotBlank() || it.directAddr.isNotBlank() }
+        mutableAetherHost.value = baseAetherHost.copy(
+            hostId = primarySlot?.hostId?.takeIf { it.isNotBlank() } ?: baseAetherHost.hostId,
+            hostName = primarySlot?.hostName?.takeIf { it.isNotBlank() } ?: baseAetherHost.hostName,
+            directAddr = primarySlot?.directAddr?.takeIf { it.isNotBlank() } ?: baseAetherHost.directAddr,
+            connected = connected,
+            connecting = connecting,
+        )
     }
 
     fun pendingSpaceDecision(pendingApprovalId: String? = null): PendingDecision? =
@@ -148,7 +199,11 @@ object SpatialWorkspaceStore {
     fun reset(initialState: WorkspaceState = WorkspaceState.initial()) {
         mutableState.value = initialState
         mutableLoading.value = null
-        mutableAetherHost.value = AetherPairedHostSummary()
+        synchronized(aetherHostLock) {
+            baseAetherHost = AetherPairedHostSummary()
+            aetherHostSlots.clear()
+            mutableAetherHost.value = AetherPairedHostSummary()
+        }
         spaceLayoutCoordinator.reset()
     }
 }

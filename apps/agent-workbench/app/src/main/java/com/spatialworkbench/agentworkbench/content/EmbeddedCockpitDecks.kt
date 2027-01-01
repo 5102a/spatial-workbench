@@ -428,7 +428,7 @@ fun EmbeddedAetherDesktopDeck(
             pointerHovered = false
             rightClickFlash = false
         }
-        SpatialWorkspaceStore.updateAetherHost {
+        SpatialWorkspaceStore.updateAetherHostSlot(slotId) {
             it.copy(
                 hostId = aetherState.hostId.ifBlank { restoredTarget.hostId },
                 hostName = aetherState.hostName.ifBlank { restoredTarget.hostName.ifBlank { it.hostName } },
@@ -453,6 +453,7 @@ fun EmbeddedAetherDesktopDeck(
 
     DisposableEffect(slotId) {
         onDispose {
+            SpatialWorkspaceStore.clearAetherHostSlot(slotId)
             aetherSlot?.releaseHeldInputs()
             aetherSlot?.disconnect()
             val ownedSurface = activeSurfaceRef

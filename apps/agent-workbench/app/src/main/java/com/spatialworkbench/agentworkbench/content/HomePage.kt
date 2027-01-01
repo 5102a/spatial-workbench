@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.Activity
 import android.content.ContextWrapper
 import android.content.pm.PackageManager
-import android.os.Bundle
 import android.util.Log
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -549,9 +548,11 @@ fun HomePage() {
             action = action,
             dispatch = { SpatialWorkspaceStore.dispatch(it) },
             openWindowContainer = { baseId, tag ->
-                latestNavigator.openWindowContainer(baseId, tag, Bundle().apply { putInt("STREAM_INDEX", 1) })
+                latestNavigator.openWindowContainer(baseId, tag, restoreWindowBundle(baseId, tag))
             },
-            closeWindowContainer = { baseId -> latestNavigator.closeWindowContainer(baseId) },
+            closeWindowContainer = { baseId, tag ->
+                latestNavigator.closeWindowContainer(baseId, windowRestoreCloseTag(baseId, tag))
+            },
         )
     }
 

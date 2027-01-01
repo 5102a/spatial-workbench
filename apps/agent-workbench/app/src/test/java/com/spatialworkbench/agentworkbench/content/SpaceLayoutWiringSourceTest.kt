@@ -210,7 +210,7 @@ class SpaceLayoutWiringSourceTest {
     fun dispatchSpaceRestoreActionMirrorsOnlyWindowContainerSideEffects() {
         val dispatched = mutableListOf<WorkspaceAction>()
         val opened = mutableListOf<Pair<String, String>>()
-        val closed = mutableListOf<String>()
+        val closed = mutableListOf<Pair<String, String>>()
 
         dispatchSpaceRestoreAction(
             action = WorkspaceAction.OpenAuxWindow(
@@ -219,7 +219,7 @@ class SpaceLayoutWiringSourceTest {
             ),
             dispatch = { dispatched += it },
             openWindowContainer = { base, tag -> opened += base to tag },
-            closeWindowContainer = { closed += it },
+            closeWindowContainer = { base, tag -> closed += base to tag },
         )
         assertEquals(1, dispatched.size)
         assertEquals(listOf(WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR to WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR), opened)
@@ -229,19 +229,113 @@ class SpaceLayoutWiringSourceTest {
             action = WorkspaceAction.CloseAuxWindow(WorkspaceContainerId.AUX_LOG_PLANAR),
             dispatch = { dispatched += it },
             openWindowContainer = { base, tag -> opened += base to tag },
-            closeWindowContainer = { closed += it },
+            closeWindowContainer = { base, tag -> closed += base to tag },
         )
         assertEquals(2, dispatched.size)
-        assertEquals(listOf(WorkspaceContainerId.AUX_LOG_PLANAR), closed)
+        assertEquals(listOf(WorkspaceContainerId.AUX_LOG_PLANAR to WorkspaceContainerId.AUX_LOG_PLANAR), closed)
 
         dispatchSpaceRestoreAction(
             action = WorkspaceAction.SelectAgent("agent-x"),
             dispatch = { dispatched += it },
             openWindowContainer = { base, tag -> opened += base to tag },
-            closeWindowContainer = { closed += it },
+            closeWindowContainer = { base, tag -> closed += base to tag },
         )
         assertEquals(3, dispatched.size)
         assertEquals(1, opened.size)
         assertEquals(1, closed.size)
+    }
+
+    @Test
+    fun taggedAuxiliaryWindowRestoreKeepsBaseIdAndTag() {
+        val dispatched = mutableListOf<WorkspaceAction>()
+        val opened = mutableListOf<Pair<String, String>>()
+        val closed = mutableListOf<Pair<String, String>>()
+        val secondStream = "${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-2"
+        val secondDashboard = "${WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR}:dash-3"
+
+        dispatchSpaceRestoreAction(
+            action = WorkspaceAction.OpenAuxWindow(secondStream, WorkspaceContainerForm.PLANAR),
+            dispatch = { dispatched += it },
+            openWindowContainer = { base, tag -> opened += base to tag },
+            closeWindowContainer = { base, tag -> closed += base to tag },
+        )
+        dispatchSpaceRestoreAction(
+            action = WorkspaceAction.OpenAuxWindow(secondDashboard, WorkspaceContainerForm.PLANAR),
+            dispatch = { dispatched += it },
+            openWindowContainer = { base, tag -> opened += base to tag },
+            closeWindowContainer = { base, tag -> closed += base to tag },
+        )
+        assertEquals(listOf(WorkspaceAction.OpenAuxWindow(secondStream, WorkspaceContainerForm.PLANAR), WorkspaceAction.OpenAuxWindow(secondDashboard, WorkspaceContainerForm.PLANAR)), dispatched)
+        assertEquals(
+            listOf(
+                WorkspaceContainerId.AUX_LOG_PLANAR to "stream-2",
+                WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR to "dash-3",
+            ),
+            opened,
+        )
+        assertTrue(closed.isEmpty())
+
+        dispatchSpaceRestoreAction(
+            action = WorkspaceAction.CloseAuxWindow(secondStream),
+            dispatch = { dispatched += it },
+            openWindowContainer = { base, tag -> opened += base to tag },
+            closeWindowContainer = { base, tag -> closed += base to tag },
+        )
+        assertEquals(listOf(WorkspaceContainerId.AUX_LOG_PLANAR to "stream-2"), closed)
+        assertEquals(2, opened.size)
+    }
+
+    @Test
+    fun windowRestoreExtrasDeriveSlotIndexFromInstanceTag() {
+        assertEquals(
+            mapOf(STREAM_INDEX_KEY to 2),
+            windowRestoreExtras(WorkspaceContainerId.AUX_LOG_PLANAR, "stream-2"),
+        )
+        assertEquals(
+            mapOf(STREAM_INDEX_KEY to 1),
+            windowRestoreExtras(WorkspaceContainerId.AUX_LOG_PLANAR, WorkspaceContainerId.AUX_LOG_PLANAR),
+        )
+        assertEquals(
+            mapOf(STREAM_INDEX_KEY to 1),
+            windowRestoreExtras(WorkspaceContainerId.AUX_LOG_PLANAR, "stream-0"),
+        )
+        assertEquals(
+            mapOf(STREAM_INDEX_KEY to 1),
+            windowRestoreExtras(WorkspaceContainerId.AUX_LOG_PLANAR, "stream-abc"),
+        )
+        assertEquals(
+            mapOf(STREAM_INDEX_KEY to 1),
+            windowRestoreExtras(WorkspaceContainerId.AUX_LOG_PLANAR, "stream-"),
+        )
+        assertEquals(
+            mapOf(PANEL_INDEX_KEY to 3),
+            windowRestoreExtras(WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR, "dash-3"),
+        )
+        assertEquals(
+            mapOf(PANEL_INDEX_KEY to 1),
+            windowRestoreExtras(WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR, "stream-3"),
+        )
+        assertTrue(windowRestoreExtras(WorkspaceContainerId.CINEMA_PLAYER_PLANAR, "stream-2").isEmpty())
+        assertTrue(windowRestoreExtras(WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR, "dash-2").isEmpty())
+    }
+
+    @Test
+    fun windowRestoreCloseTagOnlyCarriesTaggedInstances() {
+        assertEquals("stream-2", windowRestoreCloseTag(WorkspaceContainerId.AUX_LOG_PLANAR, "stream-2"))
+        assertEquals("dash-3", windowRestoreCloseTag(WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR, "dash-3"))
+        assertNull(windowRestoreCloseTag(WorkspaceContainerId.AUX_LOG_PLANAR, WorkspaceContainerId.AUX_LOG_PLANAR))
+        assertNull(windowRestoreCloseTag(WorkspaceContainerId.AUX_LOG_PLANAR, ""))
+        assertNull(windowRestoreCloseTag(WorkspaceContainerId.AUX_LOG_PLANAR, " "))
+    }
+
+    @Test
+    fun restoreWiringPassesDerivedExtrasAndTagInsteadOfFixedStreamIndex() {
+        val home = readSource("src/main/java/com/spatialworkbench/agentworkbench/content/HomePage.kt")
+        val cockpit = readSource("src/main/java/com/spatialworkbench/agentworkbench/content/CockpitWingPanels.kt")
+        for (source in listOf(home, cockpit)) {
+            assertFalse(source.contains("putInt(\"STREAM_INDEX\", 1)"))
+            assertTrue(source.contains("restoreWindowBundle(baseId, tag)"))
+            assertTrue(source.contains("windowRestoreCloseTag(baseId, tag)"))
+        }
     }
 }

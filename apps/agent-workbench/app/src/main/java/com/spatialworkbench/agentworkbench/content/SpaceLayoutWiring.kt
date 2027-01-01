@@ -1,5 +1,6 @@
 package com.spatialworkbench.agentworkbench.content
 
+import android.os.Bundle
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +27,7 @@ import com.spatialworkbench.agentworkbench.workspace.ReentryDegradeReason
 import com.spatialworkbench.agentworkbench.workspace.ReentryStatus
 import com.spatialworkbench.agentworkbench.workspace.SpaceDecodeFailure
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceAction
+import com.spatialworkbench.agentworkbench.workspace.WorkspaceContainerId
 
 /**
  * Applies a restored workspace action through the reducer and mirrors the existing OS container
@@ -36,21 +38,68 @@ internal fun dispatchSpaceRestoreAction(
     action: WorkspaceAction,
     dispatch: (WorkspaceAction) -> Unit,
     openWindowContainer: (baseId: String, tag: String) -> Unit,
-    closeWindowContainer: (baseId: String) -> Unit,
+    closeWindowContainer: (baseId: String, tag: String) -> Unit,
 ) {
     dispatch(action)
     when (action) {
         is WorkspaceAction.OpenAuxWindow -> {
-            val baseId = action.containerId.substringBefore(":")
-            val tag = action.containerId.substringAfter(":", missingDelimiterValue = baseId)
+            val (baseId, tag) = splitWindowContainerId(action.containerId)
             openWindowContainer(baseId, tag)
         }
 
-        is WorkspaceAction.CloseAuxWindow ->
-            closeWindowContainer(action.containerId.substringBefore(":"))
+        is WorkspaceAction.CloseAuxWindow -> {
+            val (baseId, tag) = splitWindowContainerId(action.containerId)
+            closeWindowContainer(baseId, tag)
+        }
 
         else -> Unit
     }
+}
+
+private fun splitWindowContainerId(containerId: String): Pair<String, String> {
+    val baseId = containerId.substringBefore(":")
+    val tag = containerId.substringAfter(":", missingDelimiterValue = baseId)
+    return baseId to tag
+}
+
+internal const val STREAM_INDEX_KEY = "STREAM_INDEX"
+internal const val PANEL_INDEX_KEY = "PANEL_INDEX"
+private const val DEFAULT_STREAM_TAG_PREFIX = "stream"
+private const val DEFAULT_DASHBOARD_TAG_PREFIX = "dash"
+
+/**
+ * Restore-time window creation extras derived from the container instance identity, so tagged
+ * instances such as `...:stream-2` or `...:dash-3` reopen with their own slot index instead of
+ * collapsing onto index 1. Unknown containers get no extras; malformed tags fall back to 1.
+ */
+internal fun windowRestoreExtras(baseId: String, tag: String): Map<String, Int> = when (baseId) {
+    WorkspaceContainerId.AUX_LOG_PLANAR ->
+        mapOf(STREAM_INDEX_KEY to taggedWindowIndex(tag, DEFAULT_STREAM_TAG_PREFIX))
+
+    WorkspaceContainerId.VISUAL_DASHBOARD_PLANAR ->
+        mapOf(PANEL_INDEX_KEY to taggedWindowIndex(tag, DEFAULT_DASHBOARD_TAG_PREFIX))
+
+    else -> emptyMap()
+}
+
+internal fun restoreWindowBundle(baseId: String, tag: String): Bundle =
+    Bundle().apply {
+        windowRestoreExtras(baseId, tag).forEach { (key, value) -> putInt(key, value) }
+    }
+
+/**
+ * Tag handed to `SpatialNavigator.closeWindowContainer` for a restored container id. Untagged
+ * containers keep sending a null tag (the default) instead of their own base id.
+ */
+internal fun windowRestoreCloseTag(baseId: String, tag: String): String? =
+    tag.takeIf { it.isNotBlank() && it != baseId }
+
+private fun taggedWindowIndex(tag: String, prefix: String): Int {
+    val prefixWithDash = "$prefix-"
+    if (!tag.startsWith(prefixWithDash)) return 1
+    val suffix = tag.removePrefix(prefixWithDash)
+    if (suffix.isEmpty() || !suffix.all { it in '0'..'9' }) return 1
+    return suffix.toIntOrNull()?.takeIf { it >= 1 } ?: 1
 }
 
 internal fun formatSpacePlaybackPosition(positionMs: Long, durationMs: Long): String {

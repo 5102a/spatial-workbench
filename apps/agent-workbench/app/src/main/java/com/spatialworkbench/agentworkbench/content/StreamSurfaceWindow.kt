@@ -437,7 +437,7 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
         if (!isConnected) {
             releaseRemoteInputState()
         }
-        SpatialWorkspaceStore.updateAetherHost {
+        SpatialWorkspaceStore.updateAetherHostSlot(slotId) {
             it.copy(
                 hostId = aetherState.hostId.ifBlank { hostInputDraft },
                 hostName = aetherState.hostName.ifBlank { restoredTarget.hostName.ifBlank { it.hostName } },
@@ -457,6 +457,7 @@ fun StreamSurfaceWindow(bundle: Bundle? = null) {
     DisposableEffect(slotId) {
         SpatialEyeGazeMonitor.acquire()
         onDispose {
+            SpatialWorkspaceStore.clearAetherHostSlot(slotId)
             SpatialEyeGazeMonitor.release()
             releaseRemoteInputState()
             aetherSlot?.disconnect()

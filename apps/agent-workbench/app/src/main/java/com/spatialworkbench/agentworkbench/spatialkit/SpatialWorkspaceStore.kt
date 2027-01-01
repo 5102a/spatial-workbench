@@ -6,6 +6,7 @@ import com.spatialworkbench.agentworkbench.workspace.ReentryOutcome
 import com.spatialworkbench.agentworkbench.workspace.SpaceDecodeFailure
 import com.spatialworkbench.agentworkbench.workspace.SpaceLayoutBounds
 import com.spatialworkbench.agentworkbench.workspace.SpaceLeaveTrigger
+import com.spatialworkbench.agentworkbench.workspace.SpaceOfflineRestoreResult
 import com.spatialworkbench.agentworkbench.workspace.SpaceReentryResult
 import com.spatialworkbench.agentworkbench.workspace.SpaceSceneState
 import com.spatialworkbench.agentworkbench.workspace.SpaceSnapshot
@@ -171,6 +172,9 @@ object SpatialWorkspaceStore {
         availability = availability,
         nowMs = nowMs,
     )
+
+    /** Last offline restore classification (`SpaceOfflineRestore`), or `null` after a non-offline round. */
+    fun spaceOfflineRestore(): SpaceOfflineRestoreResult? = spaceLayoutCoordinator.lastOfflineRestore
 
     fun spaceReentryActions(outcome: ReentryOutcome): List<WorkspaceAction> =
         SpaceLayoutLifecycleCoordinator.actionsForReentry(mutableState.value, outcome)

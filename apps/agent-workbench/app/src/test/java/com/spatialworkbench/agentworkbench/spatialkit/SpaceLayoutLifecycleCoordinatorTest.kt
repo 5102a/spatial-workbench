@@ -11,6 +11,7 @@ import com.spatialworkbench.agentworkbench.workspace.ReentryDegradeReason
 import com.spatialworkbench.agentworkbench.workspace.ReentryStatus
 import com.spatialworkbench.agentworkbench.workspace.SpaceDecodeFailure
 import com.spatialworkbench.agentworkbench.workspace.SpaceLeaveTrigger
+import com.spatialworkbench.agentworkbench.workspace.SpaceOfflineRestore
 import com.spatialworkbench.agentworkbench.workspace.SpaceReentryEffect
 import com.spatialworkbench.agentworkbench.workspace.SpaceReentryEngine
 import com.spatialworkbench.agentworkbench.workspace.SpaceReentryRequest
@@ -26,6 +27,7 @@ import com.spatialworkbench.agentworkbench.workspace.WorkspaceReducer
 import com.spatialworkbench.agentworkbench.workspace.WorkspaceState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -1322,5 +1324,254 @@ class SpaceLayoutLifecycleCoordinatorTest {
             SpaceLayoutLifecycleCoordinator.actionsForReentry(target, retry.outcome)
                 .any { it is WorkspaceAction.OpenAuxWindow },
         )
+    }
+
+    // --- Tagged `sw-inst/v1` instances: capture, availability and offline restore wiring ---
+
+    @Test
+    fun taggedInstancesCaptureAsDistinctInstanceObjectsAndAreAvailable() {
+        val coordinator = SpaceLayoutLifecycleCoordinator()
+        val firstStream = "${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-1"
+        val secondStream = "${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-2"
+        val state = WorkspaceState.initial().copy(
+            openWindowIds = linkedSetOf(
+                WorkspaceContainerId.MAIN_PLANAR,
+                firstStream,
+                secondStream,
+                WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR,
+            ),
+        )
+        val snapshot = capture(coordinator, state)
+        val firstObject = SpaceWorkspaceBridge.instanceObjectId(state, firstStream)!!
+        val secondObject = SpaceWorkspaceBridge.instanceObjectId(state, secondStream)!!
+        assertTrue(firstObject.id.startsWith(SpaceWorkspaceBridge.INSTANCE_OBJECT_ID_PREFIX))
+        assertNotEquals(firstObject, secondObject)
+        assertEquals(firstObject, snapshot.layout.window(firstStream)?.objectId)
+        assertEquals(secondObject, snapshot.layout.window(secondStream)?.objectId)
+        assertNotEquals(
+            SpaceWorkspaceBridge.containerObjectId(state, WorkspaceContainerId.AUX_LOG_PLANAR),
+            firstObject,
+        )
+        // The legacy capture path binds the very same `sw-inst/v1` object for each tagged window.
+        assertEquals(
+            snapshot.layout.windows.map { it.containerId to it.objectId }.toSet(),
+            SpaceWorkspaceBridge.captureLayout(state).windows.map { it.containerId to it.objectId }.toSet(),
+        )
+
+        val available = coordinator.availableObjects(state)
+        assertTrue(available.contains(firstObject))
+        assertTrue(available.contains(secondObject))
+        assertTrue(available.contains(SpaceWorkspaceBridge.agentObjectId(state.activeAgentId)))
+        assertTrue(available.contains(SpaceWorkspaceBridge.containerObjectId(state, WorkspaceContainerId.DEVTOOLS_CONSOLE_PLANAR)))
+
+        // Closed instances do not leak into availability.
+        val closed = state.copy(openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, firstStream))
+        val closedAvailable = coordinator.availableObjects(closed)
+        assertTrue(closedAvailable.contains(firstObject))
+        assertFalse(closedAvailable.contains(secondObject))
+    }
+
+    @Test
+    fun onlineReentryRestoresTaggedInstancesThroughTheirOwnBindings() {
+        val coordinator = SpaceLayoutLifecycleCoordinator()
+        val firstStream = "${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-1"
+        val secondStream = "${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-2"
+        val taggedCinema = "${WorkspaceContainerId.CINEMA_PLAYER_PLANAR}:late-night"
+        val cinema = CinemaPlaybackState(
+            positionMs = 2_400L,
+            durationMs = 6_000L,
+            isPlaying = true,
+            sourceUrl = "https://cdn.example.test/tagged.mp4",
+        )
+        val state = WorkspaceState.initial().copy(
+            openWindowIds = linkedSetOf(
+                WorkspaceContainerId.MAIN_PLANAR,
+                firstStream,
+                secondStream,
+                taggedCinema,
+            ),
+            cinemaState = cinema,
+        )
+        val snapshot = capture(coordinator, state)
+        assertEquals(
+            SpaceWorkspaceBridge.instanceObjectId(state, taggedCinema),
+            snapshot.playback?.objectId,
+        )
+        // A fresh process only has the base containers open; the tagged windows come back from
+        // the snapshot layout through their base business objects and are reopened by their own
+        // tagged ids, never collapsed onto an untagged base container.
+        val target = WorkspaceState.initial().copy(cinemaState = cinema.copy(isPlaying = false, positionMs = 0L))
+        val outcome = coordinator.reenter(
+            state = target,
+            snapshot = snapshot,
+            availability = ReentryAvailability.ONLINE,
+            nowMs = nowMs + 1_000L,
+        ).outcome
+        assertEquals(ReentryStatus.RESTORED, outcome.status)
+        assertEquals(
+            setOf(WorkspaceContainerId.MAIN_PLANAR, firstStream, secondStream, taggedCinema),
+            outcome.layout.windows.map { it.containerId }.toSet(),
+        )
+        val actions = SpaceLayoutLifecycleCoordinator.actionsForReentry(target, outcome)
+        val opened = actions.filterIsInstance<WorkspaceAction.OpenAuxWindow>().map { it.containerId }
+        assertEquals(listOf(firstStream, secondStream, taggedCinema), opened)
+        val restored = reduced(target, actions)
+        assertEquals(state.openWindowIds, restored.openWindowIds)
+
+        // Once the runtime reports the tagged cinema instance as open, its instance object is in
+        // availableObjects and the instance-bound playback checkpoint is restored without auto-play.
+        val liveTarget = target.copy(
+            openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, taggedCinema),
+        )
+        assertTrue(
+            coordinator.availableObjects(liveTarget).contains(
+                SpaceWorkspaceBridge.instanceObjectId(liveTarget, taggedCinema),
+            ),
+        )
+        val liveOutcome = coordinator.reenter(
+            state = liveTarget,
+            snapshot = snapshot,
+            availability = ReentryAvailability.ONLINE,
+            nowMs = nowMs + 1_500L,
+        ).outcome
+        assertEquals(ReentryStatus.RESTORED, liveOutcome.status)
+        assertEquals(snapshot.playback, liveOutcome.playback)
+        val liveActions = SpaceLayoutLifecycleCoordinator.actionsForReentry(liveTarget, liveOutcome)
+        assertTrue(liveActions.any { it is WorkspaceAction.UpdateCinemaState })
+        val liveRestored = reduced(liveTarget, liveActions)
+        assertEquals(2_400L, liveRestored.cinemaState.positionMs)
+        assertEquals(6_000L, liveRestored.cinemaState.durationMs)
+        assertFalse(liveRestored.cinemaState.isPlaying)
+
+        // A tagged instance missing from the leave layout is opened by its own tagged id and the
+        // untagged base container id is never substituted for it.
+        val partialTarget = WorkspaceState.initial().copy(
+            openWindowIds = setOf(WorkspaceContainerId.MAIN_PLANAR, firstStream),
+        )
+        val partial = coordinator.reenter(
+            state = partialTarget,
+            snapshot = snapshot,
+            availability = ReentryAvailability.ONLINE,
+            nowMs = nowMs + 2_000L,
+        ).outcome
+        val partialActions = SpaceLayoutLifecycleCoordinator.actionsForReentry(partialTarget, partial)
+        assertEquals(
+            listOf(secondStream),
+            partialActions.filterIsInstance<WorkspaceAction.OpenAuxWindow>().map { it.containerId },
+        )
+        assertTrue(partialActions.none { it is WorkspaceAction.CloseAuxWindow })
+    }
+
+    @Test
+    fun offlineReentryConnectsSpaceOfflineRestoreForTaggedInstances() {
+        val coordinator = SpaceLayoutLifecycleCoordinator()
+        val taggedStream = "${WorkspaceContainerId.AUX_LOG_PLANAR}:stream-2"
+        val taggedCinema = "${WorkspaceContainerId.CINEMA_PLAYER_PLANAR}:late-night"
+        val localUrl = "content://media/external/video/12"
+        val state = WorkspaceState.initial().copy(
+            openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, taggedStream, taggedCinema),
+            cinemaState = CinemaPlaybackState(
+                positionMs = 2_400L,
+                durationMs = 6_000L,
+                sourceUrl = localUrl,
+            ),
+        )
+        val snapshot = capture(coordinator, state)
+        val streamObject = SpaceWorkspaceBridge.instanceObjectId(state, taggedStream)!!
+        val cinemaObject = SpaceWorkspaceBridge.instanceObjectId(state, taggedCinema)!!
+        assertEquals(streamObject, snapshot.layout.window(taggedStream)?.objectId)
+        assertEquals(cinemaObject, snapshot.layout.window(taggedCinema)?.objectId)
+        assertEquals(cinemaObject, snapshot.playback?.objectId)
+
+        val target = state.copy(openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR))
+        val outcome = coordinator.reenter(
+            state = target,
+            snapshot = snapshot,
+            availability = ReentryAvailability.OFFLINE,
+            nowMs = nowMs + 1_000L,
+        ).outcome
+        assertEquals(ReentryStatus.OFFLINE_RETAINED, outcome.status)
+        assertTrue(SpaceLayoutLifecycleCoordinator.actionsForReentry(target, outcome).isEmpty())
+
+        val expected = SpaceOfflineRestore.restore(snapshot, coordinator.availableObjects(target))
+        assertEquals(cinemaObject, expected.localObjects.single())
+        assertTrue(expected.offlineObjects.contains(streamObject))
+        assertEquals(cinemaObject, expected.playback?.objectId)
+        assertEquals(2_400L, expected.playback?.positionMs)
+        assertEquals(
+            setOf(WorkspaceContainerId.MAIN_PLANAR, taggedStream, taggedCinema),
+            expected.layout.windows.map { it.containerId }.toSet(),
+        )
+        // Availability comes from the live runtime, not the snapshot: with only MAIN open only
+        // the base business objects are offered, and the offline restore still keeps each tagged
+        // window bound through its own instance binding.
+        val baseAvailable = coordinator.availableObjects(target)
+        assertTrue(baseAvailable.contains(SpaceWorkspaceBridge.cinemaMediaObjectId(target.cinemaState)))
+        assertTrue(baseAvailable.contains(SpaceWorkspaceBridge.containerObjectId(target, WorkspaceContainerId.AUX_LOG_PLANAR)))
+        assertFalse(baseAvailable.contains(cinemaObject))
+        assertFalse(baseAvailable.contains(streamObject))
+
+        // Once the runtime reports the tagged instances as open, their `sw-inst/v1` objects join
+        // `availableObjects` and the instance-bound bindings stay restorable unchanged.
+        val liveTarget = target.copy(
+            openWindowIds = linkedSetOf(WorkspaceContainerId.MAIN_PLANAR, taggedStream, taggedCinema),
+        )
+        val liveAvailable = coordinator.availableObjects(liveTarget)
+        assertTrue(liveAvailable.contains(cinemaObject))
+        assertTrue(liveAvailable.contains(streamObject))
+        assertEquals(expected, SpaceOfflineRestore.restore(snapshot, liveAvailable))
+
+        // The store exposes the same offline classification for the latest offline round.
+        try {
+            SpatialWorkspaceStore.reset()
+            SpatialWorkspaceStore.dispatch(WorkspaceAction.OpenAuxWindow(taggedStream, WorkspaceContainerForm.PLANAR))
+            val storeObject = SpaceWorkspaceBridge.instanceObjectId(
+                WorkspaceState.initial().copy(openWindowIds = setOf(taggedStream)),
+                taggedStream,
+            )!!
+            val storeSnapshot = SpatialWorkspaceStore.captureSpaceLeaveSnapshot(
+                trigger = SpaceLeaveTrigger.BACKGROUND,
+                nowMs = nowMs,
+                snapshotId = "leave-tagged-store",
+            )
+            assertEquals(storeObject, storeSnapshot.layout.window(taggedStream)?.objectId)
+            SpatialWorkspaceStore.reenterSpace(storeSnapshot, ReentryAvailability.OFFLINE, nowMs + 1_000L)
+            val storeOffline = SpatialWorkspaceStore.spaceOfflineRestore()
+            assertNotNull(storeOffline)
+            assertTrue(storeOffline!!.offlineObjects.contains(storeObject))
+            assertEquals(storeObject, storeOffline.layout.window(taggedStream)?.objectId)
+            assertTrue(SpatialWorkspaceStore.spaceAvailableObjects().contains(storeObject))
+            SpatialWorkspaceStore.reset()
+            assertNull(SpatialWorkspaceStore.spaceOfflineRestore())
+        } finally {
+            SpatialWorkspaceStore.reset()
+        }
+
+        val recorded = coordinator.lastOfflineRestore
+        assertNotNull(recorded)
+        assertEquals(expected.localObjects, recorded!!.localObjects)
+        assertEquals(expected.offlineObjects, recorded.offlineObjects)
+        assertEquals(expected.layout, recorded.layout)
+        assertEquals(expected.playback, recorded.playback)
+
+        // A non-offline round clears the offline classification again.
+        coordinator.reenter(target, snapshot, ReentryAvailability.ONLINE, nowMs + 2_000L)
+        assertNull(coordinator.lastOfflineRestore)
+
+        // An expired snapshot is never reported as an offline-restorable layout.
+        val expired = coordinator.reenter(
+            state = target,
+            snapshot = snapshot,
+            availability = ReentryAvailability.OFFLINE,
+            nowMs = nowMs + 31L * 60L * 1000L,
+        ).outcome
+        assertEquals(ReentryStatus.DEGRADED_SAFE_DEFAULT, expired.status)
+        assertNull(coordinator.lastOfflineRestore)
+
+        // Objects offered by the runtime but not bound to an open container are never classified.
+        val withoutInstanceUrl = target.copy(cinemaState = target.cinemaState.copy(sourceUrl = "https://cdn.example.test/other.mp4"))
+        val otherRestore = SpaceOfflineRestore.restore(snapshot, coordinator.availableObjects(withoutInstanceUrl))
+        assertNull(otherRestore.layout.window(taggedCinema))
+        assertNull(otherRestore.playback)
     }
 }
